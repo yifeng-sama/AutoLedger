@@ -96,7 +96,7 @@ fun ManualAddDialog(
                         onClick = onOpenHistoryImport,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("多截图批量导入历史账本（自动去重 · 冲突对比）", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("多截图导入历史账本 / 撤回导入", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

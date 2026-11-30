@@ -23,7 +23,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -33,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -51,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.autoledger.data.BackendClient
+import com.autoledger.data.HistoryImportBatchItem
 import com.autoledger.data.HistoryImportCommitDecision
 import com.autoledger.data.HistoryImportPreviewItem
 import com.autoledger.data.HistoryImportPreviewResult
@@ -150,6 +154,7 @@ fun HistoryImportDialog(
     val scope = rememberCoroutineScope()
     val sem = LocalLedgerColors.current
 
+    var dialogTab by remember { mutableIntStateOf(0) } // 0=导入新截图, 1=导入记录/撤回
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var targetOwner by remember { mutableStateOf(defaultOwner) }
     var useLlm by remember { mutableStateOf(prefs.llmEnabled) }
@@ -158,10 +163,59 @@ fun HistoryImportDialog(
     var progressText by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
+    var batches by remember { mutableStateOf<List<HistoryImportBatchItem>>(emptyList()) }
+    var loadingBatches by remember { mutableStateOf(false) }
+    var confirmRollbackBatch by remember { mutableStateOf<HistoryImportBatchItem?>(null) }
+
     var preview by remember { mutableStateOf<HistoryImportPreviewResult?>(null) }
     // itemKey -> "insert" | "overwrite" | "keep_existing" | "keep_both" | "skip"
     val decisionMap = remember { mutableStateMapOf<String, String>() }
     var filterTab by remember { mutableIntStateOf(0) } // 0=全部, 1=冲突待选, 2=新增, 3=已存在
+
+    fun refreshBatches() {
+        loadingBatches = true
+        scope.launch(Dispatchers.IO) {
+            val (list, err) = BackendClient(prefs).fetchHistoryImportBatches()
+            withContext(Dispatchers.Main) {
+                loadingBatches = false
+                if (list != null) {
+                    batches = list
+                } else if (dialogTab == 1 && !err.isNullOrBlank()) {
+                    errorMsg = err
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshBatches()
+    }
+
+    fun executeRollback(batch: HistoryImportBatchItem) {
+        isBusy = true
+        progressText = "正在撤回该批导入并还原账本..."
+        errorMsg = null
+        scope.launch(Dispatchers.IO) {
+            val (res, err) = BackendClient(prefs).rollbackHistoryImportBatch(batch.batchKey)
+            withContext(Dispatchers.Main) {
+                isBusy = false
+                progressText = ""
+                if (res != null) {
+                    val msg = buildString {
+                        append("已撤回导入：删除新增 ${res.deletedInserted} 笔")
+                        if (res.restoredOverwritten > 0) {
+                            append("，还原被覆盖记录 ${res.restoredOverwritten} 笔")
+                        }
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    onImportCompleted()
+                    refreshBatches()
+                } else {
+                    errorMsg = err ?: "撤回导入失败"
+                }
+            }
+        }
+    }
 
     val pickImagesLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents()
@@ -239,7 +293,7 @@ fun HistoryImportDialog(
                 if (res != null) {
                     Toast.makeText(
                         context,
-                        "导入完成：新增 ${res.inserted} 笔，覆盖 ${res.overwritten} 笔，跳过 ${res.skipped} 笔",
+                        "导入完成：新增 ${res.inserted} 笔，覆盖 ${res.overwritten} 笔（可随时在「导入记录」撤回）",
                         Toast.LENGTH_LONG
                     ).show()
                     onImportCompleted()
@@ -273,9 +327,13 @@ fun HistoryImportDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("多截图导入历史账本", style = PulseType.titleSmall, color = sem.textPrimary)
+                        Text("历史账本导入与撤回", style = PulseType.titleSmall, color = sem.textPrimary)
                         Text(
-                            text = if (preview == null) "自动跨图去重 · 冲突逐条选择保留哪个版本" else "请核对去重与冲突项，确认后一键入库",
+                            text = when {
+                                dialogTab == 1 -> "按批次无损撤回：删除新增项并完整还原被覆盖记录"
+                                preview == null -> "自动跨图去重 · 冲突逐条选择保留哪个版本"
+                                else -> "请核对去重与冲突项，确认后一键入库"
+                            },
                             style = PulseType.meta,
                             color = sem.textMuted
                         )
@@ -285,6 +343,31 @@ fun HistoryImportDialog(
                     }
                 }
                 HorizontalDivider(color = sem.divider, thickness = 0.75.dp)
+
+                val rollbackableCount = batches.count { it.canRollback }
+                if (preview == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(sem.cardBg)
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        PulseSegmentedToggle(
+                            options = listOf(
+                                "导入新截图",
+                                if (rollbackableCount > 0) "导入记录/撤回($rollbackableCount)" else "导入记录/撤回"
+                            ),
+                            selected = dialogTab,
+                            onSelect = { idx ->
+                                dialogTab = idx
+                                errorMsg = null
+                                if (idx == 1) refreshBatches()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    HorizontalDivider(color = sem.divider, thickness = 0.75.dp)
+                }
 
                 if (isBusy) {
                     Column(
@@ -312,7 +395,62 @@ fun HistoryImportDialog(
                 }
 
                 val curPreview = preview
-                if (curPreview == null) {
+                if (curPreview == null && dialogTab == 1) {
+                    // === 历史导入记录与一键撤回 ===
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "共 ${batches.size} 个导入批次（${rollbackableCount} 个可撤回）",
+                                style = PulseType.meta,
+                                color = sem.textMuted
+                            )
+                            TextButton(enabled = !isBusy && !loadingBatches, onClick = ::refreshBatches) {
+                                Text(if (loadingBatches) "刷新中..." else "刷新列表")
+                            }
+                        }
+
+                        if (batches.isEmpty() && !loadingBatches) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "暂无手动导入的历史账本批次",
+                                    style = PulseType.body,
+                                    color = sem.textMuted
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(batches, key = { it.batchKey }) { batch ->
+                                    ImportBatchRollbackCard(
+                                        batch = batch,
+                                        custodyName = custodyName,
+                                        enabled = !isBusy,
+                                        onRequestRollback = { confirmRollbackBatch = batch }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (curPreview == null) {
                     // === Step 1: 批量选图 ===
                     Column(
                         modifier = Modifier
@@ -616,6 +754,151 @@ fun HistoryImportDialog(
                     }
                 }
             }
+        }
+    }
+
+    val pendingRb = confirmRollbackBatch
+    if (pendingRb != null) {
+        AlertDialog(
+            onDismissRequest = { confirmRollbackBatch = null },
+            title = { Text("确认撤回该批手动导入？") },
+            text = {
+                val detail = buildString {
+                    append("导入时间：${fmtImportTime(pendingRb.createdAt)}\n")
+                    if (pendingRb.activeInsertedCount > 0) {
+                        append("• 将删除本次新增的 ${pendingRb.activeInsertedCount} 笔账单\n")
+                    }
+                    if (pendingRb.overwrittenCount > 0) {
+                        append("• 将把本次覆盖的 ${pendingRb.overwrittenCount} 笔旧账单完整还原为导入前原貌\n")
+                    }
+                    if (pendingRb.sampleMerchants.isNotEmpty()) {
+                        append("涉及商户：${pendingRb.sampleMerchants.joinToString("、")}\n")
+                    }
+                    append("\n不会影响其他自动记账或手动单笔记账记录。")
+                }
+                Text(detail, style = PulseType.body)
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = sem.dangerText,
+                        contentColor = sem.cardBg
+                    ),
+                    onClick = {
+                        confirmRollbackBatch = null
+                        executeRollback(pendingRb)
+                    }
+                ) {
+                    Text("确认撤回")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRollbackBatch = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ImportBatchRollbackCard(
+    batch: HistoryImportBatchItem,
+    custodyName: String,
+    enabled: Boolean,
+    onRequestRollback: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val ownerLabel = if (batch.owner == "custody") custodyName.take(6) else "我的账本"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(sem.cardBg)
+            .border(
+                width = 0.75.dp,
+                color = if (batch.canRollback) sem.divider else sem.divider.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = fmtImportTime(batch.createdAt),
+                    style = PulseType.rowTitle,
+                    color = if (batch.isReverted) sem.textMuted else sem.textPrimary
+                )
+                PulseStatusPill(
+                    text = ownerLabel,
+                    tone = if (batch.owner == "custody") PulsePillTone.Shared else PulsePillTone.Neutral
+                )
+                if (batch.isLegacy) {
+                    PulseStatusPill(text = "历史批次", tone = PulsePillTone.Warn)
+                }
+            }
+            if (batch.isReverted) {
+                PulseStatusPill(text = "已撤回", tone = PulsePillTone.Neutral)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val stats = buildList {
+                if (batch.insertedCount > 0) add("新增 ${batch.insertedCount} 笔")
+                if (batch.overwrittenCount > 0) add("覆盖 ${batch.overwrittenCount} 笔")
+                if (batch.skippedCount > 0) add("跳过 ${batch.skippedCount} 笔")
+            }.joinToString(" · ").ifBlank { "无写入变更" }
+            Text(
+                text = stats,
+                style = PulseType.meta,
+                color = sem.textSecondary
+            )
+            if (batch.totalAmountCents > 0L) {
+                PulseAmountText(
+                    cents = batch.totalAmountCents,
+                    style = PulseType.rowAmount,
+                    color = if (batch.isReverted) sem.textMuted else sem.textPrimary
+                )
+            }
+        }
+
+        if (batch.sampleMerchants.isNotEmpty()) {
+            Text(
+                text = "商户：${batch.sampleMerchants.joinToString("、")}${if (batch.insertedCount + batch.overwrittenCount > batch.sampleMerchants.size) " 等" else ""}",
+                style = PulseType.meta,
+                color = sem.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (batch.canRollback) {
+            OutlinedButton(
+                enabled = enabled,
+                onClick = onRequestRollback,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("一键撤回此批导入", color = sem.dangerText)
+            }
+        } else if (batch.isReverted && batch.revertedAt > 0L) {
+            Text(
+                text = "已于 ${fmtImportTime(batch.revertedAt)} 撤回还原",
+                style = PulseType.meta,
+                color = sem.textMuted
+            )
         }
     }
 }

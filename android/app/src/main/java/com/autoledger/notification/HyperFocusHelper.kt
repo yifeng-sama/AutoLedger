@@ -4,10 +4,19 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import com.autoledger.R
 import com.autoledger.data.LocalTransaction
 import org.json.JSONArray
@@ -15,8 +24,9 @@ import org.json.JSONObject
 
 /**
  * 小米澎湃 OS (HyperOS 2 焦点通知 / HyperOS 3 超级岛 HyperIsland) 原生协议封装。
- * 严格遵循 miui.focus.param (param_v2 + param_island + baseInfo + textButton)、
- * miui.focus.pics 与 miui.focus.actions 规范；在非小米设备或未授权设备上安全降级为标准通知。
+ * 严格遵循 miui.focus.param (param_v2 + param_island + baseInfo + picInfo + textButton)、
+ * miui.focus.pics（Bitmap 实体图标，规避跨进程 adaptive-icon 解析失败）、miui.focus.actions
+ * 及 miui.island.firstFloat / miui.enableFloat 规范；非小米或未授权设备安全降级。
  */
 object HyperFocusHelper {
 
@@ -28,6 +38,7 @@ object HyperFocusHelper {
     private const val ACTION_OTP_DISMISS_KEY = "miui.focus.action_otp_dismiss"
     private const val ACTION_PICKUP_DONE_KEY = "miui.focus.action_pickup_done"
     private const val ACTION_PICKUP_OPEN_KEY = "miui.focus.action_pickup_open"
+    private const val FOCUS_PROTOCOL_SETTING = "notification_focus_protocol"
 
     fun isXiaomiFamily(): Boolean {
         return Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) ||
@@ -47,14 +58,71 @@ object HyperFocusHelper {
         }
     }
 
+    /**
+     * 使用公开 Settings.System API 读取澎湃焦点协议版本（不受 Android 14~16 隐藏 API 限制）：
+     * - HyperOS 3 超级岛设备返回 >= 3
+     * - HyperOS 1/2 焦点通知设备返回 1 或 2
+     * - 非澎湃设备返回 0
+     */
+    fun getFocusProtocolVersion(context: Context): Int {
+        return try {
+            Settings.System.getInt(context.contentResolver, FOCUS_PROTOCOL_SETTING, 0)
+        } catch (_: Exception) {
+            0
+        }
+    }
+
     @SuppressLint("PrivateApi")
-    fun isSupportSuperIsland(): Boolean {
+    fun isSupportSuperIsland(context: Context? = null): Boolean {
+        if (context != null && getFocusProtocolVersion(context) >= 3) {
+            return true
+        }
         return try {
             val cls = Class.forName("android.os.SystemProperties")
             val method = cls.getDeclaredMethod("getBoolean", String::class.java, Boolean::class.java)
             (method.invoke(null, "persist.sys.feature.island", false) as? Boolean) ?: false
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * 将应用图标（XML adaptive-icon）渲染为圆角 Bitmap Icon，避免澎湃 SystemUI 跨进程加载 XML 失败。
+     */
+    private fun createRoundedAppIcon(context: Context, sizePx: Int = 128, cornerRadius: Float = 28f): Icon {
+        return try {
+            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+                ?: return Icon.createWithResource(context, R.mipmap.ic_launcher)
+            val src = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val srcCanvas = Canvas(src)
+            drawable.setBounds(0, 0, sizePx, sizePx)
+            drawable.draw(srcCanvas)
+
+            val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val outCanvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            outCanvas.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), cornerRadius, cornerRadius, paint)
+            Icon.createWithBitmap(out)
+        } catch (_: Exception) {
+            Icon.createWithResource(context, R.mipmap.ic_launcher)
+        }
+    }
+
+    private fun createActionBitmapIcon(context: Context, tintColor: Int = 0xFFFFFFFF.toInt(), sizePx: Int = 64): Icon {
+        return try {
+            val drawable = ContextCompat.getDrawable(context, R.drawable.ic_notification)?.mutate()
+                ?: return Icon.createWithResource(context, R.drawable.ic_notification)
+            val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val pad = (sizePx * 0.12f).toInt()
+            drawable.setBounds(pad, pad, sizePx - pad, sizePx - pad)
+            drawable.setColorFilter(tintColor, PorterDuff.Mode.SRC_IN)
+            drawable.draw(canvas)
+            Icon.createWithBitmap(bmp)
+        } catch (_: Exception) {
+            Icon.createWithResource(context, R.drawable.ic_notification)
         }
     }
 
@@ -68,7 +136,7 @@ object HyperFocusHelper {
         undoPi: PendingIntent,
         targetExtras: Bundle
     ) {
-        val protocolVersion = if (isSupportSuperIsland()) 3 else 1
+        val protocolVersion = if (isSupportSuperIsland(context)) 3 else 1
         val focusJson = buildFocusParamJson(
             channel = tx.channel,
             direction = tx.direction,
@@ -81,8 +149,8 @@ object HyperFocusHelper {
             protocolVersion = protocolVersion
         )
 
-        val appIcon = Icon.createWithResource(context, R.mipmap.ic_launcher)
-        val notifIcon = Icon.createWithResource(context, R.drawable.ic_notification)
+        val appIcon = createRoundedAppIcon(context)
+        val notifIcon = createActionBitmapIcon(context)
 
         val picsBundle = Bundle().apply {
             putParcelable(PIC_APP_KEY, appIcon)
@@ -107,6 +175,9 @@ object HyperFocusHelper {
         targetExtras.putBundle("miui.focus.actions", actionsBundle)
         targetExtras.putString("miui.focus.param", focusJson)
         targetExtras.putString("miui.focus.ticker", title)
+        targetExtras.putBoolean("miui.island.updateNoFloat", false)
+        targetExtras.putBoolean("miui.island.firstFloat", true)
+        targetExtras.putBoolean("miui.enableFloat", true)
     }
 
     internal fun buildFocusParamJson(
@@ -145,7 +216,6 @@ object HyperFocusHelper {
             put("title", title)
             put("subTitle", category)
             put("content", body.replace("\n", " · "))
-            put("picFunction", PIC_APP_KEY)
             put("colorTitle", accentLight)
             put("colorTitleDark", accentDark)
             put("showDivider", true)
@@ -243,6 +313,7 @@ object HyperFocusHelper {
         val paramIsland = JSONObject().apply {
             put("islandProperty", 1)
             put("islandPriority", 2)
+            put("islandOrder", false)
             put("islandTimeout", 180)
             put("dismissIsland", false)
             put("needCloseAnimation", true)
@@ -255,14 +326,16 @@ object HyperFocusHelper {
             put("protocol", protocolVersion)
             put("business", "autoledger_pay")
             put("updatable", true)
+            put("reopen", "close")
             put("ticker", "$channelLabel $sign¥$amountText")
             put("tickerPic", PIC_APP_KEY)
             put("enableFloat", true)
             put("isShowNotification", true)
             put("islandFirstFloat", true)
-            put("timeout", 180_000L)
+            put("timeout", 3) // 单位：分钟
             put("aodTitle", "$channelLabel $sign¥$amountText")
             put("aodPic", PIC_APP_KEY)
+            put("picInfo", JSONObject().apply { put("type", 1); put("pic", PIC_APP_KEY) })
             put("baseInfo", baseInfo)
             put("textButton", textButtons)
             put("param_island", paramIsland)
@@ -270,17 +343,12 @@ object HyperFocusHelper {
 
         return JSONObject().apply {
             put("param_v2", paramV2)
-            put("title", title)
-            put("content", body)
-            put("colorTitle", accentLight)
             put("isShowNotification", true)
         }.toString()
     }
 
     /**
-     * 加密验证码到达澎湃 OS 焦点通知 + 超级岛协议：
-     * 强制 enableFloat=true + islandFirstFloat=true，在支持的澎湃 OS 设备上秒级弹出超级岛与悬浮焦点卡片，
-     * 直接提供「拉取解码复制」（拉起透明轻浮窗写入剪贴板）与「不拉取·关闭」两个操作按钮。
+     * 加密验证码到达澎湃 OS 焦点通知 + 超级岛协议。
      */
     fun attachOtpHyperFocusExtras(
         context: Context,
@@ -292,7 +360,7 @@ object HyperFocusHelper {
         dismissPi: PendingIntent,
         targetExtras: Bundle
     ) {
-        val protocolVersion = if (isSupportSuperIsland()) 3 else 1
+        val protocolVersion = if (isSupportSuperIsland(context)) 3 else 1
         val focusJson = buildOtpFocusParamJson(
             sourceDevice = sourceDevice,
             remainingSeconds = remainingSeconds,
@@ -301,8 +369,8 @@ object HyperFocusHelper {
             protocolVersion = protocolVersion
         )
 
-        val appIcon = Icon.createWithResource(context, R.mipmap.ic_launcher)
-        val notifIcon = Icon.createWithResource(context, R.drawable.ic_notification)
+        val appIcon = createRoundedAppIcon(context)
+        val notifIcon = createActionBitmapIcon(context)
 
         val picsBundle = Bundle().apply {
             putParcelable(PIC_APP_KEY, appIcon)
@@ -322,6 +390,9 @@ object HyperFocusHelper {
         targetExtras.putBundle("miui.focus.actions", actionsBundle)
         targetExtras.putString("miui.focus.param", focusJson)
         targetExtras.putString("miui.focus.ticker", title)
+        targetExtras.putBoolean("miui.island.updateNoFloat", false)
+        targetExtras.putBoolean("miui.island.firstFloat", true)
+        targetExtras.putBoolean("miui.enableFloat", true)
     }
 
     internal fun buildOtpFocusParamJson(
@@ -335,13 +406,13 @@ object HyperFocusHelper {
         val accentDark = "#2DD4BF"
         val shortSource = sourceDevice.ifBlank { "发件机" }.take(10)
         val ttlSec = remainingSeconds.coerceIn(30, 600)
+        val ttlMin = ((ttlSec + 59) / 60).coerceAtLeast(1)
 
         val baseInfo = JSONObject().apply {
             put("type", 1)
             put("title", title)
             put("subTitle", "ChaCha20加密")
             put("content", body.replace("\n", " · "))
-            put("picFunction", PIC_APP_KEY)
             put("colorTitle", accentLight)
             put("colorTitleDark", accentDark)
             put("showDivider", true)
@@ -356,7 +427,7 @@ object HyperFocusHelper {
                     put("actionBgColorDark", "#0F766E")
                     put("actionTitleColor", "#FFFFFF")
                     put("actionTitleColorDark", "#FFFFFF")
-                    put("actionIntentType", 1) // Activity -> OtpQuickPullActivity（确保剪贴板可写）
+                    put("actionIntentType", 1)
                     put("actionIntent", ACTION_OTP_PULL_KEY)
                     put("action", ACTION_OTP_PULL_KEY)
                 }
@@ -369,7 +440,7 @@ object HyperFocusHelper {
                     put("actionBgColorDark", "#334155")
                     put("actionTitleColor", "#334155")
                     put("actionTitleColorDark", "#E2E8F0")
-                    put("actionIntentType", 2) // Broadcast -> 关闭通知不拉取
+                    put("actionIntentType", 2)
                     put("actionIntent", ACTION_OTP_DISMISS_KEY)
                     put("action", ACTION_OTP_DISMISS_KEY)
                 }
@@ -398,17 +469,11 @@ object HyperFocusHelper {
                 }
             )
             put(
-                "imageTextInfoRight",
+                "textInfo",
                 JSONObject().apply {
-                    put("type", 2)
-                    put(
-                        "textInfo",
-                        JSONObject().apply {
-                            put("title", "待拉取")
-                            put("content", "${ttlSec}s销毁")
-                            put("showHighlightColor", true)
-                        }
-                    )
+                    put("title", "待拉取")
+                    put("content", "${ttlSec}s销毁")
+                    put("showHighlightColor", true)
                 }
             )
         }
@@ -426,6 +491,7 @@ object HyperFocusHelper {
         val paramIsland = JSONObject().apply {
             put("islandProperty", 1)
             put("islandPriority", 2)
+            put("islandOrder", false)
             put("islandTimeout", ttlSec)
             put("dismissIsland", false)
             put("needCloseAnimation", true)
@@ -438,14 +504,16 @@ object HyperFocusHelper {
             put("protocol", protocolVersion)
             put("business", "autoledger_otp")
             put("updatable", true)
-            put("ticker", "🔐 $shortSource 新加密验证码")
+            put("reopen", "close")
+            put("ticker", "新验证码 · $shortSource")
             put("tickerPic", PIC_APP_KEY)
             put("enableFloat", true)
             put("isShowNotification", true)
             put("islandFirstFloat", true)
-            put("timeout", ttlSec * 1000L)
-            put("aodTitle", "🔐 新加密验证码")
+            put("timeout", ttlMin) // 单位：分钟
+            put("aodTitle", "新加密验证码")
             put("aodPic", PIC_APP_KEY)
+            put("picInfo", JSONObject().apply { put("type", 1); put("pic", PIC_APP_KEY) })
             put("baseInfo", baseInfo)
             put("textButton", textButtons)
             put("param_island", paramIsland)
@@ -453,17 +521,15 @@ object HyperFocusHelper {
 
         return JSONObject().apply {
             put("param_v2", paramV2)
-            put("title", title)
-            put("content", body)
-            put("colorTitle", accentLight)
             put("isShowNotification", true)
         }.toString()
     }
 
     /**
      * 未取快递常驻澎湃 OS 焦点通知 + 超级岛 (HyperIsland) 协议：
-     * - 设置超长驻留超时与 dismissIsland=false，保持未取快递一直在岛上可见，直到全部标记已取后自动消除；
-     * - 展开卡片直接提供「标记已取」与「查看全部」两个按钮，可在岛上直接销核取件码。
+     * - 采用标准 V3 LEFT_TEXT 布局（左侧 imageTextInfoLeft + 右侧 bigIslandArea.textInfo）与 Bitmap 图标；
+     * - 完整写入 miui.island.firstFloat / miui.island.updateNoFloat / miui.enableFloat；
+     * - 展开卡片直接提供「标记已取」与「打开首页/全部」按钮，并配置 reopen="close" 防止点完消岛。
      */
     fun attachPickupHyperFocusExtras(
         context: Context,
@@ -477,7 +543,7 @@ object HyperFocusHelper {
         openHomePi: PendingIntent,
         targetExtras: Bundle
     ) {
-        val protocolVersion = if (isSupportSuperIsland()) 3 else 1
+        val protocolVersion = if (isSupportSuperIsland(context)) 3 else 1
         val focusJson = buildPickupFocusParamJson(
             primaryCode = primaryCode,
             primaryStation = primaryStation,
@@ -488,8 +554,8 @@ object HyperFocusHelper {
             protocolVersion = protocolVersion
         )
 
-        val appIcon = Icon.createWithResource(context, R.mipmap.ic_launcher)
-        val notifIcon = Icon.createWithResource(context, R.drawable.ic_notification)
+        val appIcon = createRoundedAppIcon(context)
+        val notifIcon = createActionBitmapIcon(context)
 
         val picsBundle = Bundle().apply {
             putParcelable(PIC_APP_KEY, appIcon)
@@ -508,7 +574,10 @@ object HyperFocusHelper {
         targetExtras.putBundle("miui.focus.pics", picsBundle)
         targetExtras.putBundle("miui.focus.actions", actionsBundle)
         targetExtras.putString("miui.focus.param", focusJson)
-        targetExtras.putString("miui.focus.ticker", title)
+        targetExtras.putString("miui.focus.ticker", "取件码 $primaryCode")
+        targetExtras.putBoolean("miui.island.updateNoFloat", !enableFloat)
+        targetExtras.putBoolean("miui.island.firstFloat", enableFloat)
+        targetExtras.putBoolean("miui.enableFloat", enableFloat)
     }
 
     internal fun buildPickupFocusParamJson(
@@ -530,8 +599,7 @@ object HyperFocusHelper {
             put("type", 1)
             put("title", title)
             put("subTitle", if (count > 1) "${count}件待取" else "待取快递")
-            put("content", body.replace("\n", " · "))
-            put("picFunction", PIC_APP_KEY)
+            put("content", body.replace("\n", " · ").take(96))
             put("colorTitle", accentLight)
             put("colorTitleDark", accentDark)
             put("showDivider", true)
@@ -546,7 +614,7 @@ object HyperFocusHelper {
                     put("actionBgColorDark", "#15803D")
                     put("actionTitleColor", "#FFFFFF")
                     put("actionTitleColorDark", "#FFFFFF")
-                    put("actionIntentType", 2) // Broadcast -> 直接标记已取并刷新/关闭超级岛
+                    put("actionIntentType", 2)
                     put("actionIntent", ACTION_PICKUP_DONE_KEY)
                     put("action", ACTION_PICKUP_DONE_KEY)
                 }
@@ -559,7 +627,7 @@ object HyperFocusHelper {
                     put("actionBgColorDark", "#C2410C")
                     put("actionTitleColor", "#FFFFFF")
                     put("actionTitleColorDark", "#FFFFFF")
-                    put("actionIntentType", 1) // Activity -> MainActivity 首页
+                    put("actionIntentType", 1)
                     put("actionIntent", ACTION_PICKUP_OPEN_KEY)
                     put("action", ACTION_PICKUP_OPEN_KEY)
                 }
@@ -587,18 +655,13 @@ object HyperFocusHelper {
                     )
                 }
             )
+            // 采用官方 V3 LEFT_TEXT 模板：右侧直接使用 bigIslandArea.textInfo 展示高亮取件码
             put(
-                "imageTextInfoRight",
+                "textInfo",
                 JSONObject().apply {
-                    put("type", 2)
-                    put(
-                        "textInfo",
-                        JSONObject().apply {
-                            put("title", shortCode)
-                            put("content", if (count > 1) "+${count - 1}件" else "未取")
-                            put("showHighlightColor", true)
-                        }
-                    )
+                    put("title", shortCode)
+                    put("content", if (count > 1) "+${count - 1}件" else "未取")
+                    put("showHighlightColor", true)
                 }
             )
         }
@@ -613,13 +676,13 @@ object HyperFocusHelper {
             )
         }
 
-        // HyperOS 规范：param_v2.timeout 单位为分钟（720 = 12小时），param_island.islandTimeout 单位为秒（43200 = 12小时），
-        // 后台周期同步与长轮询会自动续期，全部标记已取后由客户端立即 cancel 消岛。
+        // HyperOS 规范：param_v2.timeout 单位为分钟（720 = 12小时上限），param_island.islandTimeout 单位为秒（43200 = 12小时）
         val persistentIslandSec = 12 * 3600
         val persistentCardMin = 12 * 60
         val paramIsland = JSONObject().apply {
             put("islandProperty", 1)
             put("islandPriority", 2)
+            put("islandOrder", false)
             put("islandTimeout", persistentIslandSec)
             put("dismissIsland", false)
             put("needCloseAnimation", true)
@@ -632,6 +695,7 @@ object HyperFocusHelper {
             put("protocol", protocolVersion)
             put("business", "autoledger_pickup")
             put("updatable", true)
+            put("reopen", "close")
             put("ticker", "取件码 $shortCode")
             put("tickerPic", PIC_APP_KEY)
             put("enableFloat", enableFloat)
@@ -640,6 +704,7 @@ object HyperFocusHelper {
             put("timeout", persistentCardMin)
             put("aodTitle", "待取 $shortCode")
             put("aodPic", PIC_APP_KEY)
+            put("picInfo", JSONObject().apply { put("type", 1); put("pic", PIC_APP_KEY) })
             put("baseInfo", baseInfo)
             put("textButton", textButtons)
             put("param_island", paramIsland)
@@ -647,9 +712,6 @@ object HyperFocusHelper {
 
         return JSONObject().apply {
             put("param_v2", paramV2)
-            put("title", title)
-            put("content", body)
-            put("colorTitle", accentLight)
             put("isShowNotification", true)
         }.toString()
     }

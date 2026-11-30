@@ -1448,12 +1448,85 @@ class BackendClient(private val prefs: Prefs) {
                     HistoryImportCommitResult(
                         inserted = root.optInt("inserted", 0),
                         overwritten = root.optInt("overwritten", 0),
-                        skipped = root.optInt("skipped", 0)
+                        skipped = root.optInt("skipped", 0),
+                        batchKey = root.optString("batch_key", "")
                     ) to null
                 }
             }
         } catch (e: Exception) {
             null to (e.message ?: "提交导入失败")
+        }
+    }
+
+    fun fetchHistoryImportBatches(limit: Int = 30): Pair<List<HistoryImportBatchItem>?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/import/batches?limit=$limit").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val root = JSONObject(raw)
+                    val arr = root.optJSONArray("items") ?: JSONArray()
+                    val list = mutableListOf<HistoryImportBatchItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val mArr = o.optJSONArray("sample_merchants") ?: JSONArray()
+                        val merchants = mutableListOf<String>()
+                        for (j in 0 until mArr.length()) {
+                            val m = mArr.optString(j, "").trim()
+                            if (m.isNotEmpty()) merchants.add(m)
+                        }
+                        list.add(
+                            HistoryImportBatchItem(
+                                id = o.optLong("id", 0L),
+                                batchKey = o.optString("batch_key", ""),
+                                owner = o.optString("owner", "me"),
+                                insertedCount = o.optInt("inserted_count", 0),
+                                activeInsertedCount = o.optInt("active_inserted_count", 0),
+                                overwrittenCount = o.optInt("overwritten_count", 0),
+                                skippedCount = o.optInt("skipped_count", 0),
+                                totalAmountCents = o.optLong("total_amount_cents", 0L),
+                                sampleMerchants = merchants,
+                                isReverted = o.optBoolean("is_reverted", false),
+                                revertedAt = o.optLong("reverted_at", 0L),
+                                createdAt = o.optLong("created_at", 0L),
+                                isLegacy = o.optBoolean("is_legacy", false),
+                                canRollback = o.optBoolean("can_rollback", false)
+                            )
+                        )
+                    }
+                    list to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "获取导入批次失败")
+        }
+    }
+
+    fun rollbackHistoryImportBatch(batchKey: String): Pair<HistoryImportRollbackResult?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val cleanKey = batchKey.trim()
+        if (cleanKey.isBlank()) return null to "批次标识为空"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/import/batches/$cleanKey/rollback")
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val root = JSONObject(raw)
+                    HistoryImportRollbackResult(
+                        batchKey = root.optString("batch_key", cleanKey),
+                        deletedInserted = root.optInt("deleted_inserted", 0),
+                        restoredOverwritten = root.optInt("restored_overwritten", 0),
+                        isLegacy = root.optBoolean("is_legacy", false)
+                    ) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "撤回导入失败")
         }
     }
 

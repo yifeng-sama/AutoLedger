@@ -8,14 +8,14 @@ plugins {
 
 android {
     namespace = "com.autoledger"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "cn.personal.autoledger"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 30
-        versionName = "2.1.6"
+        targetSdk = 36
+        versionCode = 35
+        versionName = "2.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

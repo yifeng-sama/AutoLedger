@@ -1,6 +1,8 @@
 package com.autoledger.notification
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,6 +13,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -22,14 +25,24 @@ import com.autoledger.R
 import com.autoledger.data.LocalTransaction
 import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.Prefs
+import com.autoledger.service.PickupLiveService
 
 object LedgerNotificationHelper {
 
     const val CHANNEL_ID_CAPTURE = "auto_ledger_capture_v2"
     const val CHANNEL_ID_SUB_REMIND = "auto_ledger_sub_remind_v1"
     const val CHANNEL_ID_OTP = "auto_ledger_otp_v1"
-    const val CHANNEL_ID_PICKUP_LIVE = "auto_ledger_pickup_live_v1"
+    const val CHANNEL_ID_PICKUP_LIVE = "auto_ledger_pickup_live_v2"
     const val PICKUP_LIVE_NOTIF_ID = 95_001
+    private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
+    private const val SAMSUNG_NOWBAR_GATE_KEY = "enable_notification_nowbar_test"
+
+    enum class NowBarGateState {
+        ENABLED,
+        DISABLED,
+        DEVELOPER_OPTIONS_OFF,
+        NOT_APPLICABLE
+    }
     const val KEY_TEXT_REPLY = "key_purpose_reply"
     const val ACTION_CONFIRM_TX = "cn.personal.autoledger.ACTION_CONFIRM_TX"
     const val ACTION_REPLY_PURPOSE = "cn.personal.autoledger.ACTION_REPLY_PURPOSE"
@@ -92,8 +105,6 @@ object LedgerNotificationHelper {
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = "有未取快递时常驻状态栏左上角实时胶囊与澎湃超级岛，全部标记已取后自动消失"
-                setSound(null, null)
-                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(pickupLiveChannel)
@@ -102,6 +113,7 @@ object LedgerNotificationHelper {
 
     fun cancelPickupLiveNotification(context: Context) {
         lastPickupLiveSignature = ""
+        PickupLiveService.stop(context)
         NotificationManagerCompat.from(context).cancel(PICKUP_LIVE_NOTIF_ID)
     }
 
@@ -116,30 +128,73 @@ object LedgerNotificationHelper {
 
     /** Android 16+ 检查系统是否允许本应用发送 Promoted Ongoing / Live Updates 实时状态栏胶囊 */
     fun canPostPromotedNotifications(context: Context): Boolean? {
+        if (Build.VERSION.SDK_INT < 36) return null
         return try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val m = nm.javaClass.getMethod("canPostPromotedNotifications")
-            m.invoke(nm) as? Boolean
+            nm.canPostPromotedNotifications()
         } catch (_: Exception) {
-            null // Android 15 及以下无此 API
+            null
+        }
+    }
+
+    /**
+     * 检测系统 Now Bar / 第三方实时胶囊隐藏门控开关：Settings.Secure["enable_notification_nowbar_test"]。
+     * 该开关在部分 Android 16 稳定版默认关闭（即使应用已开启全部实时通知权限，关闭时左上角胶囊与 Now Bar 仍不显示）。
+     */
+    fun getNowBarGateState(context: Context): NowBarGateState {
+        if (Build.VERSION.SDK_INT < 36) return NowBarGateState.NOT_APPLICABLE
+        return try {
+            val resolver = context.contentResolver
+            val value = Settings.Secure.getInt(resolver, SAMSUNG_NOWBAR_GATE_KEY, -1)
+            if (value < 0) return NowBarGateState.NOT_APPLICABLE
+            if (value > 0) return NowBarGateState.ENABLED
+            val devEnabled = Settings.Global.getInt(
+                resolver,
+                Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
+                0
+            )
+            if (devEnabled == 0) NowBarGateState.DEVELOPER_OPTIONS_OFF else NowBarGateState.DISABLED
+        } catch (_: Exception) {
+            NowBarGateState.NOT_APPLICABLE
+        }
+    }
+
+    /** 一键跳转到系统开发者选项（或关于手机页以解锁开发者选项） */
+    fun openNowBarGateSettings(context: Context) {
+        val state = getNowBarGateState(context)
+        val primaryAction = when (state) {
+            NowBarGateState.DEVELOPER_OPTIONS_OFF -> Settings.ACTION_DEVICE_INFO_SETTINGS
+            else -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+        }
+        try {
+            context.startActivity(Intent(primaryAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (_: Exception) {
+        }
+        try {
+            context.startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
         }
     }
 
     /** 一键跳转到系统实时通知 / Live Updates 授权页（旧系统自动回落至应用通知设置页） */
     fun openPromotedNotificationSettings(context: Context) {
         val pkg = context.packageName
-        val promoIntent = Intent("android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS").apply {
-            putExtra("android.provider.extra.APP_PACKAGE", pkg)
-            data = android.net.Uri.fromParts("package", pkg, null)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= 36) {
+            val promoIntent = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                if (promoIntent.resolveActivity(context.packageManager) != null) {
+                    context.startActivity(promoIntent)
+                    return
+                }
+            } catch (_: Exception) {
+            }
         }
-        try {
-            context.startActivity(promoIntent)
-            return
-        } catch (_: Exception) {
-        }
-        val fallback = Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, pkg)
+        val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
@@ -148,64 +203,178 @@ object LedgerNotificationHelper {
         }
     }
 
+    fun isDeviceKeyguardLocked(context: Context): Boolean {
+        return try {
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            km?.isKeyguardLocked == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
-     * 同步刷新「待取快递」常驻超级岛（HyperOS）与状态栏左上角实时胶囊（Android 16 Live Updates / Now Bar）：
-     * - 严格按厂商通道隔离扩展字段：澎湃设备只注入 miui.focus.*，非澎湃设备注入标准 Live Updates + Now Bar 字段；
-     * - 严禁对 Promoted Ongoing 通知调用 setColorized(true)（否则 Android 16 hasPromotableCharacteristics 会判定不合规）；
-     * - 通过 activeNotifications 检查避免重复刷屏，同时确保首次上岛/内容变化/被划掉后能立即重新拉起。
+     * 计算胶囊显示等效字宽（中文/全角计 2，ASCII 计 1）。
      */
-    fun syncPickupLiveNotification(
+    internal fun displayGlyphWidth(text: String): Int {
+        var w = 0
+        for (ch in text) {
+            w += if (ch.code > 0x7F) 2 else 1
+        }
+        return w
+    }
+
+    /**
+     * 锁屏底部胶囊第二行：精炼为最多 4 个清晰汉字（如「多多驿站」「菜鸟驿站」「南院店」「2件待取」），
+     * 无需滚动即可完整展示，绝不出现截断乱字。
+     */
+    internal fun lockScreenFourCharLabel(station: String, carrier: String, unpickedCount: Int): String {
+        if (unpickedCount > 1) {
+            return if (unpickedCount <= 9) "${unpickedCount}件待取" else "多件待取"
+        }
+        val st = station.trim()
+        val cr = carrier.trim()
+        val combined = "$st $cr"
+        val exactFourKeywords = listOf(
+            "多多驿站", "菜鸟驿站", "兔喜生活", "妈妈驿站",
+            "丰巢快递", "丰巢货柜", "小兵驿站", "熊猫快收",
+            "京东驿站", "顺丰驿站", "圆通驿站", "申通驿站",
+            "中通驿站", "韵达驿站", "极兔驿站", "邮政驿站",
+            "快递驿站"
+        )
+        for (kw in exactFourKeywords) {
+            if (combined.contains(kw)) return kw
+        }
+        when {
+            combined.contains("多多") -> return "多多驿站"
+            combined.contains("菜鸟") -> return "菜鸟驿站"
+            combined.contains("丰巢") -> return "丰巢货柜"
+            combined.contains("京东") -> return "京东驿站"
+            combined.contains("驿小哥") -> return "驿小哥店"
+        }
+        // 去掉冗长的学校/社区前缀，只留简洁末尾店名（<= 4字）
+        val stripped = st
+            .replace(Regex("^.*?(?:大学|学院|校区|小区|社区|花园|广场|大厦|科技园|工业园)"), "")
+            .replace(Regex("[\\s·•\\-—()（）【】\\[\\]]+"), "")
+            .trim()
+        if (stripped.isNotEmpty() && stripped.length <= 4) {
+            return stripped
+        }
+        val brands = listOf("顺丰", "京东", "圆通", "申通", "中通", "韵达", "极兔", "邮政", "德邦", "菜鸟")
+        for (b in brands) {
+            if (combined.contains(b)) return "${b}快递"
+        }
+        val cleanSt = st.replace(Regex("[\\s·•\\-—()（）【】\\[\\]]+"), "")
+        if (cleanSt.isNotEmpty()) {
+            return cleanSt.take(4)
+        }
+        return "待取快递"
+    }
+
+    /**
+     * 解锁态顶部状态栏小胶囊：只保留取件码本身（不含驿站名或其他文字）；
+     * - 宽度 <= 9 字时直接完整静态展示（无需滚动）；
+     * - 超过 9 字时生成仅针对取件码的平滑往返（ping-pong）滑动帧，绝不混入中文截断。
+     */
+    internal fun buildCodeOnlyPingPongFrames(primaryCode: String, maxGlyphWidth: Int = 9): List<String> {
+        val code = primaryCode.trim().replace(" ", "").ifBlank { "待取件" }
+        if (displayGlyphWidth(code) <= maxGlyphWidth) {
+            return listOf(code)
+        }
+        val forward = mutableListOf<String>()
+        var start = 0
+        while (start < code.length) {
+            val sb = StringBuilder()
+            var w = 0
+            var idx = start
+            while (idx < code.length) {
+                val ch = code[idx]
+                val cw = if (ch.code > 0x7F) 2 else 1
+                if (w + cw > maxGlyphWidth) break
+                sb.append(ch)
+                w += cw
+                idx++
+            }
+            val frame = sb.toString()
+            if (frame.isNotEmpty() && forward.lastOrNull() != frame) {
+                forward.add(frame)
+            }
+            if (idx >= code.length) break
+            start++
+        }
+        if (forward.size <= 1) return forward.ifEmpty { listOf(code.take(maxGlyphWidth)) }
+        // 往返平滑滑动：A -> B -> C -> B（无缝衔接回到 A）
+        val cycle = ArrayList<String>(forward.size * 2 - 2)
+        cycle.addAll(forward)
+        for (i in (forward.size - 2) downTo 1) {
+            cycle.add(forward[i])
+        }
+        return cycle
+    }
+
+    /**
+     * 构建极简无进度条、无遮挡大图标的 Android 16 Promoted Ongoing（自动适配 API 36.0/36.1+）+ 小米澎湃双栈通知：
+     * - 标题仅保留取件码（锁屏底部第一行完整不省略）；
+     * - 锁屏态芯片为精炼 4 字标签（完整不滚动）；解锁态小胶囊仅保留取件码（超长时仅取件码平滑往返滑动）；
+     * - 完整驿站名、快递公司与多件列表仅在点击展开大面板后展示。
+     */
+    @SuppressLint("NewApi")
+    fun buildPickupLiveNotificationOrNull(
         context: Context,
         items: List<PickupCodeItem>,
-        alertOnNew: Boolean = false,
-        forceRepush: Boolean = false
+        shouldSoundAlert: Boolean,
+        enableHyperFloat: Boolean,
+        activeIndex: Int = 0,
+        chipTextOverride: String? = null,
+        isLockedOverride: Boolean? = null
     ): Notification? {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
         val unpicked = items.filter { !it.isPicked }
-        if (!prefs.pickupLiveCapsuleEnabled || unpicked.isEmpty()) {
-            cancelPickupLiveNotification(appCtx)
-            return null
-        }
+        if (!prefs.pickupLiveCapsuleEnabled || unpicked.isEmpty()) return null
         if (!canPostNotifications(appCtx)) return null
         ensureChannels(appCtx)
 
-        val primary = unpicked.first()
         val count = unpicked.size
-        val signature = unpicked.joinToString("|") { "${it.id}:${it.localId}:${it.code}:${it.station}" }
-        val alreadyActive = isPickupLiveCurrentlyPosted(appCtx)
-        if (!forceRepush && alreadyActive && signature == lastPickupLiveSignature) {
-            return null
-        }
-        val isFirstOrChanged = !alreadyActive || signature != lastPickupLiveSignature || forceRepush
-        val shouldSoundAlert = alertOnNew && isFirstOrChanged
-        lastPickupLiveSignature = signature
-
+        val safeIdx = ((activeIndex % count) + count) % count
+        val primary = unpicked[safeIdx]
+        val cleanCode = primary.code.trim().ifBlank { "待取件" }
         val primaryStation = primary.station.ifBlank { primary.carrier }.ifBlank { "快递驿站" }
-        val title = if (count == 1) {
-            "待取快递 · ${primary.code}"
+        val carrierSuffix = if (primary.carrier.isNotBlank() && !primaryStation.contains(primary.carrier)) {
+            " · ${primary.carrier}"
         } else {
-            "待取 ${count} 件 · ${primary.code}"
+            ""
         }
+
+        // 第一行仅保留取件码，确保锁屏底部胶囊与展开标题都不被省略号截断
+        val title = cleanCode
         val shortBody = if (count == 1) {
-            primaryStation
+            "$primaryStation$carrierSuffix"
         } else {
-            "$primaryStation 等 ${count} 件未取"
+            "$primaryStation$carrierSuffix · 共 ${count} 件未取"
         }
-        val expandedBody = buildString {
-            unpicked.take(5).forEachIndexed { idx, item ->
-                if (idx > 0) append("\n")
-                val loc = item.station.ifBlank { item.carrier }.ifBlank { "快递驿站" }
-                append("${item.code} · $loc")
-            }
-            if (count > 5) {
-                append("\n还有 ${count - 5} 件未取，点开首页查看全部")
-            }
-        }
-        val chipText = if (count == 1) {
-            primary.code.trim().take(10)
+        val expandedBody = if (count == 1) {
+            "$primaryStation$carrierSuffix"
         } else {
-            "${count}件 ${primary.code.trim().take(6)}"
+            buildString {
+                unpicked.take(5).forEachIndexed { idx, item ->
+                    if (idx > 0) append("\n")
+                    val loc = item.station.ifBlank { item.carrier }.ifBlank { "快递驿站" }
+                    val marker = if (idx == safeIdx) "▸ " else ""
+                    append("$marker${item.code} · $loc")
+                }
+                if (count > 5) {
+                    append("\n还有 ${count - 5} 件未取，点开首页查看全部")
+                }
+            }
+        }
+
+        val isXiaomi = HyperFocusHelper.isXiaomiFamily()
+        val locked = isLockedOverride ?: isDeviceKeyguardLocked(appCtx)
+        val tickerText = cleanCode
+        val chipText = chipTextOverride ?: when {
+            isXiaomi -> cleanCode.replace(" ", "").take(12)
+            locked -> lockScreenFourCharLabel(primary.station, primary.carrier, count)
+            else -> buildCodeOnlyPingPongFrames(cleanCode).first()
         }
 
         val openIntent = Intent(appCtx, MainActivity::class.java).apply {
@@ -233,97 +402,149 @@ object LedgerNotificationHelper {
         )
 
         val accentColor = 0xFFEA580C.toInt()
-        val isXiaomi = HyperFocusHelper.isXiaomiFamily()
-        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val targetChannel = if (isXiaomi) CHANNEL_ID_CAPTURE else CHANNEL_ID_PICKUP_LIVE
+        val notifIcon = Icon.createWithResource(appCtx, R.drawable.ic_notification)
 
-        val notification: Notification = if (isXiaomi) {
-            // 小米澎湃 OS 专用通道：复用已授权焦点/超级岛的 CHANNEL_ID_CAPTURE，只注入纯净 miui.focus.*，绝不混入异厂商字段！
-            val extraBundle = Bundle()
-            if (prefs.enableHyperFocus) {
-                HyperFocusHelper.attachPickupHyperFocusExtras(
-                    context = appCtx,
-                    primaryCode = primary.code,
-                    primaryStation = primaryStation,
-                    unpickedCount = count,
-                    title = title,
-                    body = expandedBody,
-                    enableFloat = isFirstOrChanged,
-                    markPickedPi = markPickedPi,
-                    openHomePi = openPi,
-                    targetExtras = extraBundle
-                )
-            }
-            NotificationCompat.Builder(appCtx, CHANNEL_ID_CAPTURE)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(title)
-                .setContentText(shortBody)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(expandedBody))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setOnlyAlertOnce(!shouldSoundAlert)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setColor(accentColor)
-                .setShowWhen(true)
-                .setWhen(primary.receivedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
-                .setContentIntent(openPi)
-                .addAction(0, "标记已取", markPickedPi)
-                .addAction(0, if (count > 1) "查看全部($count)" else "打开首页", openPi)
-                .addExtras(extraBundle)
-                .build()
-        } else {
-            // Android 16+ 原生 Live Updates & 系统实时胶囊 / Now Bar 通道（严格不设置 setColorized(true) 以满足 hasPromotableCharacteristics！）
-            val notifIcon = Icon.createWithResource(appCtx, R.drawable.ic_notification)
-            val extraBundle = Bundle().apply {
-                putBoolean("android.requestPromotedOngoing", true)
-                putCharSequence("android.shortCriticalText", chipText)
-                putInt("android.ongoingActivityNoti.style", 1)
-                putString("android.ongoingActivityNoti.primaryInfo", title)
-                putString("android.ongoingActivityNoti.secondaryInfo", shortBody)
-                putString("android.ongoingActivityNoti.chipExpandedText", chipText)
-                putInt("android.ongoingActivityNoti.chipBgColor", accentColor)
-                putParcelable("android.ongoingActivityNoti.chipIcon", notifIcon)
-                putString("android.ongoingActivityNoti.nowbarPrimaryInfo", title)
-                putString("android.ongoingActivityNoti.nowbarSecondaryInfo", shortBody)
-            }
-
-            val builder = Notification.Builder(appCtx, CHANNEL_ID_PICKUP_LIVE)
-                .setSmallIcon(notifIcon)
-                .setContentTitle(title)
-                .setContentText(shortBody)
-                .setStyle(Notification.BigTextStyle().bigText(expandedBody))
-                .setCategory(Notification.CATEGORY_PROGRESS)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setOnlyAlertOnce(!shouldSoundAlert)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setColor(accentColor)
-                .setShowWhen(true)
-                .setWhen(primary.receivedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
-                .setContentIntent(openPi)
-                .addAction(Notification.Action.Builder(notifIcon, "标记已取", markPickedPi).build())
-                .addAction(Notification.Action.Builder(notifIcon, if (count > 1) "查看全部($count)" else "打开首页", openPi).build())
-                .addExtras(extraBundle)
-
-            try {
-                builder.javaClass.getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
-                    .invoke(builder, true)
-            } catch (_: Exception) {
-            }
-            try {
-                builder.javaClass.getMethod("setShortCriticalText", CharSequence::class.java)
-                    .invoke(builder, chipText)
-            } catch (_: Exception) {
-            }
-            builder.build()
+        val hyperExtras = Bundle()
+        if (isXiaomi && prefs.enableHyperFocus) {
+            HyperFocusHelper.attachPickupHyperFocusExtras(
+                context = appCtx,
+                primaryCode = primary.code,
+                primaryStation = primaryStation,
+                unpickedCount = count,
+                title = title,
+                body = expandedBody,
+                enableFloat = enableHyperFloat,
+                markPickedPi = markPickedPi,
+                openHomePi = openPi,
+                targetExtras = hyperExtras
+            )
         }
 
-        nm.notify(PICKUP_LIVE_NOTIF_ID, notification)
+        if (Build.VERSION.SDK_INT >= 36) {
+            fun buildApi36(useColorized: Boolean, useBigText: Boolean): Notification {
+                val extras = Bundle().apply {
+                    putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
+                    if (!hyperExtras.isEmpty) putAll(hyperExtras)
+                }
+
+                val markAction = Notification.Action.Builder(notifIcon, "标记已取", markPickedPi)
+                    .setAuthenticationRequired(false)
+                    .build()
+                val openAction = Notification.Action.Builder(
+                    notifIcon,
+                    if (count > 1) "全部(${count}件)" else "打开首页",
+                    openPi
+                ).build()
+
+                val builder = Notification.Builder(appCtx, targetChannel)
+                    .setSmallIcon(notifIcon)
+                    .setContentTitle(title)
+                    .setContentText(shortBody)
+                    .setTicker(tickerText)
+                    .setCategory(Notification.CATEGORY_PROGRESS)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setOnlyAlertOnce(!shouldSoundAlert)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setColor(accentColor)
+                    .setColorized(useColorized)
+                    .setShowWhen(false)
+                    .setShortCriticalText(chipText)
+                    .setContentIntent(openPi)
+                    .addAction(markAction)
+                    .addAction(openAction)
+                    .addExtras(extras)
+
+                if (useBigText) {
+                    builder.setStyle(Notification.BigTextStyle().bigText(expandedBody))
+                }
+
+                // API 36.1+ 原生 setter 兼容调用
+                runCatching {
+                    builder.javaClass.getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
+                        .invoke(builder, true)
+                }
+                return builder.build()
+            }
+
+            // 严禁再使用 ProgressStyle（无多余进度条），按 BigText -> 标准样式自动探测 API 36.1+ / 36.0 合规判据
+            val candidates = sequenceOf(
+                buildApi36(useColorized = false, useBigText = true),
+                buildApi36(useColorized = true, useBigText = true),
+                buildApi36(useColorized = false, useBigText = false),
+                buildApi36(useColorized = true, useBigText = false)
+            )
+            return candidates.firstOrNull { it.hasPromotableCharacteristics() }
+                ?: buildApi36(useColorized = false, useBigText = true)
+        }
+
+        // Android 15 及以下：清爽无进度条、无遮挡大图标的常驻卡片 + 澎湃超级岛扩展
+        return NotificationCompat.Builder(appCtx, targetChannel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(shortBody)
+            .setTicker(tickerText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedBody))
+            .setPriority(if (isXiaomi) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(!shouldSoundAlert)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setColor(accentColor)
+            .setShowWhen(false)
+            .setContentIntent(openPi)
+            .addAction(0, "标记已取", markPickedPi)
+            .addAction(0, if (count > 1) "全部($count)" else "打开首页", openPi)
+            .apply { if (!hyperExtras.isEmpty) addExtras(hyperExtras) }
+            .build()
+    }
+
+    /**
+     * 同步刷新「待取快递」常驻超级岛（HyperOS）与状态栏左上角实时胶囊（Android 16 Live Updates / Now Bar）：
+     * - 通过 specialUse 前台服务（PickupLiveService）挂载常驻通知，并在多件未取时自动亮屏轮播；
+     * - 全部标记已取或关闭开关后立即停掉服务并清除通知。
+     */
+    fun syncPickupLiveNotification(
+        context: Context,
+        items: List<PickupCodeItem>,
+        alertOnNew: Boolean = false,
+        forceRepush: Boolean = false
+    ): Notification? {
+        val appCtx = context.applicationContext
+        val prefs = Prefs(appCtx)
+        val unpicked = items.filter { !it.isPicked }
+        if (!prefs.pickupLiveCapsuleEnabled || unpicked.isEmpty()) {
+            cancelPickupLiveNotification(appCtx)
+            return null
+        }
+        if (!canPostNotifications(appCtx)) return null
+        ensureChannels(appCtx)
+
+        val signature = unpicked.joinToString("|") { "${it.id}:${it.localId}:${it.code}:${it.station}" }
+        val alreadyActive = isPickupLiveCurrentlyPosted(appCtx)
+        if (!forceRepush && alreadyActive && PickupLiveService.isRunning && signature == lastPickupLiveSignature) {
+            return null
+        }
+        val isFirstOrChanged = !alreadyActive || signature != lastPickupLiveSignature || forceRepush
+        val shouldSoundAlert = alertOnNew && isFirstOrChanged
+        lastPickupLiveSignature = signature
+
+        val notification = buildPickupLiveNotificationOrNull(
+            context = appCtx,
+            items = items,
+            shouldSoundAlert = shouldSoundAlert,
+            enableHyperFloat = isFirstOrChanged,
+            activeIndex = 0
+        ) ?: return null
+
+        PickupLiveService.startOrUpdate(appCtx, notification, items)
         return notification
     }
 
     /** 供设置页一键实测并输出本机超级岛 / 左上角状态栏胶囊的真实系统诊断报告 */
+    @SuppressLint("NewApi")
     fun diagnoseAndPushPickupLiveNotification(context: Context, items: List<PickupCodeItem>): String {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
@@ -349,36 +570,66 @@ object LedgerNotificationHelper {
         if (!hasNotifPerm) {
             return "❌ 尚未授予「通知权限 (POST_NOTIFICATIONS)」，请先在系统通知设置中允许通知。"
         }
-        val prevEnabled = prefs.pickupLiveCapsuleEnabled
-        if (!prevEnabled) prefs.pickupLiveCapsuleEnabled = true
+        if (!prefs.pickupLiveCapsuleEnabled) prefs.pickupLiveCapsuleEnabled = true
         val notif = syncPickupLiveNotification(appCtx, testItems, alertOnNew = true, forceRepush = true)
+
+        // 等待 SystemUI 150ms 落盘后再回查真实 activeNotifications 标记
+        runCatching { Thread.sleep(150L) }
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val posted = runCatching { nm.activeNotifications.firstOrNull { it.id == PICKUP_LIVE_NOTIF_ID } }.getOrNull()
+        val targetChannelId = if (isXiaomi) CHANNEL_ID_CAPTURE else CHANNEL_ID_PICKUP_LIVE
+        val channelImp = runCatching { nm.getNotificationChannel(targetChannelId)?.importance }.getOrNull()
 
         val sb = StringBuilder()
         sb.append(if (unpicked.isNotEmpty()) "✅ 已强推真实未取快递（${unpicked.size} 件）\n" else "✅ 已推送模拟取件码测试卡片\n")
-        sb.append("• 系统版本：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
-        if (isXiaomi) {
-            val focusOk = HyperFocusHelper.hasSystemFocusPermission(appCtx)
-            val islandOk = HyperFocusHelper.isSupportSuperIsland()
-            sb.append("• 澎湃焦点权限：${if (focusOk) "✅ 已授权" else "❌ 未授权（需在 LSPosed/HyperFocus 或系统通知中开启焦点通知）"}\n")
-            sb.append("• 超级岛特性：${if (islandOk) "✅ 支持 (protocol=3)" else "⚠️ 焦点卡片模式 (protocol=1)"}\n")
-            sb.append("• 应用内超级岛开关：${if (prefs.enableHyperFocus) "✅ 已开" else "❌ 已关（请打开下方超级岛开关）"}")
-        } else {
+        sb.append("• 设备系统：${Build.MANUFACTURER} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
+        sb.append("• 前台挂载：${if (PickupLiveService.isRunning) "✅ 前台服务运行中" else "ℹ️ 标准常驻通道"} | 渠道级别：${channelImportanceLabel(channelImp)}\n")
+
+        if (Build.VERSION.SDK_INT >= 36) {
             val canPromote = canPostPromotedNotifications(appCtx)
-            val hasChars: Boolean? = try {
-                notif?.javaClass?.getMethod("hasPromotableCharacteristics")?.invoke(notif) as? Boolean
-            } catch (_: Exception) {
-                null
-            }
-            sb.append("• 系统实时胶囊授权：${when (canPromote) {
-                true -> "✅ 已允许"
-                false -> "❌ 未允许（请点「去开系统实时胶囊权限」或在开发者选项开启「为所有应用开启实时通知」）"
-                null -> "ℹ️ 当前为 Android ${Build.VERSION.RELEASE}，已注入状态栏胶囊/Now Bar 协议（若未进左上角胶囊，请在系统「开发者选项」开启「为所有应用开启实时通知」）"
+            val hasChars = notif?.hasPromotableCharacteristics()
+            val promotedFlag = posted?.notification?.flags?.and(Notification.FLAG_PROMOTED_ONGOING) ?: 0
+            val postedChip = posted?.notification?.shortCriticalText
+            sb.append("• Android 16 实时胶囊授权：${if (canPromote == true) "✅ 已允许" else "❌ 未允许（请点「系统胶囊/通知权限」开启）"}\n")
+            sb.append("• 通知结构合规校验：${if (hasChars == true) "✅ 通过 (无进度条清爽样式)" else "❌ 未通过"}\n")
+            sb.append("• 系统实发胶囊标记：${when {
+                posted == null -> "⚠️ 未查到在栏通知"
+                promotedFlag != 0 -> "✅ FLAG_PROMOTED_ONGOING 生效（胶囊字：「${postedChip ?: ""}」）"
+                else -> "❌ 未获提升（仅普通通知）"
             }}\n")
-            if (hasChars != null) {
-                sb.append("• 通知实时胶囊合规校验：${if (hasChars) "✅ 通过" else "❌ 未通过"}")
-            }
+        }
+
+        val hasNowBarFeature = runCatching {
+            appCtx.packageManager.hasSystemFeature("com.samsung.feature.nowbar")
+        }.getOrDefault(false)
+        val nowBarGate = getNowBarGateState(appCtx)
+        if (hasNowBarFeature || nowBarGate != NowBarGateState.NOT_APPLICABLE) {
+            sb.append("• Now Bar / 左上角胶囊门控：${when (nowBarGate) {
+                NowBarGateState.ENABLED -> "✅ 已开启「所有应用的实时通知」"
+                NowBarGateState.DISABLED -> "❌ 未开启！请在「开发者选项」打开「所有应用的实时通知 / Live notifications for all apps」（系统默认关闭，不开则左上角胶囊不显示）"
+                NowBarGateState.DEVELOPER_OPTIONS_OFF -> "❌ 开发者选项未解锁！请先在「关于手机→软件信息」连点版本号 7 次，再开启「所有应用的实时通知」"
+                NowBarGateState.NOT_APPLICABLE -> if (Build.VERSION.SDK_INT < 36) "⚠️ 当前为 Android ${Build.VERSION.RELEASE}（Android 15 及以下未对第三方开放系统实时胶囊，需升级至 Android 16）" else "ℹ️ 已启用标准 Live Updates 协议"
+            }}\n")
+        }
+
+        if (isXiaomi) {
+            val focusProtocol = HyperFocusHelper.getFocusProtocolVersion(appCtx)
+            val focusOk = HyperFocusHelper.hasSystemFocusPermission(appCtx)
+            val islandOk = HyperFocusHelper.isSupportSuperIsland(appCtx)
+            sb.append("• 澎湃焦点协议：v$focusProtocol | 超级岛特性：${if (islandOk) "✅ 支持" else "⚠️ 仅焦点卡片"}\n")
+            sb.append("• 澎湃焦点白名单 (canShowFocus)：${if (focusOk) "✅ 已放行" else "❌ 未放行（小米国行默认拦截第三方 miui.focus.param；Root 机请检查 LSPosed 模块作用域是否勾选「系统界面」+「AutoLedger」并重启系统界面）"}\n")
+            sb.append("• 应用内超级岛开关：${if (prefs.enableHyperFocus) "✅ 已开" else "❌ 已关"}")
         }
         return sb.toString().trim()
+    }
+
+    private fun channelImportanceLabel(imp: Int?): String = when (imp) {
+        NotificationManager.IMPORTANCE_HIGH -> "高 (HIGH)"
+        NotificationManager.IMPORTANCE_DEFAULT -> "中 (DEFAULT)"
+        NotificationManager.IMPORTANCE_LOW -> "低 (LOW，建议调为中/高)"
+        NotificationManager.IMPORTANCE_MIN -> "❌ 最低 (MIN，会拦截胶囊！)"
+        NotificationManager.IMPORTANCE_NONE -> "❌ 已屏蔽 (NONE)"
+        else -> "未知($imp)"
     }
 
     fun otpNotificationId(otpId: String): Int = 92_000 + ((otpId.hashCode() and 0x0FFF))

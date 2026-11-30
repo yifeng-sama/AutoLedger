@@ -911,7 +911,32 @@ data class HistoryImportCommitDecision(
 data class HistoryImportCommitResult(
     val inserted: Int,
     val overwritten: Int,
-    val skipped: Int
+    val skipped: Int,
+    val batchKey: String = ""
+)
+
+data class HistoryImportBatchItem(
+    val id: Long,
+    val batchKey: String,
+    val owner: String,
+    val insertedCount: Int,
+    val activeInsertedCount: Int,
+    val overwrittenCount: Int,
+    val skippedCount: Int,
+    val totalAmountCents: Long,
+    val sampleMerchants: List<String>,
+    val isReverted: Boolean,
+    val revertedAt: Long,
+    val createdAt: Long,
+    val isLegacy: Boolean,
+    val canRollback: Boolean
+)
+
+data class HistoryImportRollbackResult(
+    val batchKey: String,
+    val deletedInserted: Int,
+    val restoredOverwritten: Int,
+    val isLegacy: Boolean
 )
 
 class OverviewCache(context: Context) {

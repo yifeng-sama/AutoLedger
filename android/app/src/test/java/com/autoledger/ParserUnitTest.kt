@@ -1,6 +1,7 @@
 package com.autoledger
 
 import com.autoledger.notification.HyperFocusHelper
+import com.autoledger.notification.LedgerNotificationHelper
 import com.autoledger.parser.BankSmsParser
 import com.autoledger.parser.PaymentScreenParser
 import com.autoledger.parser.SubscriptionOcrParser
@@ -150,6 +151,54 @@ class ParserUnitTest {
         assertEquals("麦当劳", big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("title"))
         assertEquals("-¥38.50", big.getJSONObject("imageTextInfoRight").getJSONObject("textInfo").getString("title"))
         assertEquals("miui.focus.pic_app", island.getJSONObject("smallIslandArea").getJSONObject("picInfo").getString("pic"))
+        assertEquals(3, paramV2.getInt("timeout"))
+        assertEquals("close", paramV2.getString("reopen"))
+    }
+
+    @Test
+    fun testPickupLiveIslandPayloadAndChipText() {
+        val rawJson = HyperFocusHelper.buildPickupFocusParamJson(
+            primaryCode = "8-2-1024",
+            primaryStation = "示例菜鸟驿站",
+            unpickedCount = 2,
+            title = "2件待取 · 8-2-1024",
+            body = "8-2-1024 · 示例菜鸟驿站\nT9988 · 示例服务站",
+            enableFloat = true,
+            protocolVersion = 3
+        )
+        assertTrue(rawJson.toByteArray(Charsets.UTF_8).size < 3072)
+        val paramV2 = JSONObject(rawJson).getJSONObject("param_v2")
+        assertEquals(3, paramV2.getInt("protocol"))
+        assertEquals(720, paramV2.getInt("timeout"))
+        assertEquals("close", paramV2.getString("reopen"))
+        assertEquals("miui.focus.pic_app", paramV2.getJSONObject("picInfo").getString("pic"))
+        val island = paramV2.getJSONObject("param_island")
+        assertEquals(43200, island.getInt("islandTimeout"))
+        assertEquals(false, island.getBoolean("islandOrder"))
+        val big = island.getJSONObject("bigIslandArea")
+        assertEquals("示例菜鸟驿站", big.getJSONObject("imageTextInfoLeft").getJSONObject("textInfo").getString("title"))
+        assertEquals("8-2-1024", big.getJSONObject("textInfo").getString("title"))
+        assertEquals("+1件", big.getJSONObject("textInfo").getString("content"))
+
+        // 锁屏第二行 4 字极简标签验证
+        assertEquals("多多驿站", LedgerNotificationHelper.lockScreenFourCharLabel("示例大学南院多多驿站", "圆通", 1))
+        assertEquals("南院店", LedgerNotificationHelper.lockScreenFourCharLabel("示例大学南院店", "顺丰", 1))
+        assertEquals("京东驿站", LedgerNotificationHelper.lockScreenFourCharLabel("京东快递服务站", "京东", 1))
+        assertEquals("菜鸟驿站", LedgerNotificationHelper.lockScreenFourCharLabel("东门菜鸟驿站", "菜鸟", 1))
+        assertEquals("2件待取", LedgerNotificationHelper.lockScreenFourCharLabel("示例驿站", "顺丰", 2))
+        assertEquals("待取快递", LedgerNotificationHelper.lockScreenFourCharLabel("", "", 1))
+
+        // 解锁后小胶囊仅保留取件码（<=9 静态，>9 往返平滑帧）
+        assertEquals(listOf("T9988"), LedgerNotificationHelper.buildCodeOnlyPingPongFrames("T9988", 9))
+        assertEquals(listOf("8-2-1024"), LedgerNotificationHelper.buildCodeOnlyPingPongFrames("8-2-1024", 9))
+        assertEquals(
+            listOf("B12-3-567", "12-3-5678"),
+            LedgerNotificationHelper.buildCodeOnlyPingPongFrames("B12-3-5678", 9)
+        )
+        assertEquals(
+            listOf("B12-34-56", "12-34-567", "2-34-5678", "12-34-567"),
+            LedgerNotificationHelper.buildCodeOnlyPingPongFrames("B12-34-5678", 9)
+        )
     }
 
     @Test

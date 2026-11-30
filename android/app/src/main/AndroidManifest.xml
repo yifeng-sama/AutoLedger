@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -23,12 +25,17 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AutoLedger"
         android:usesCleartextTraffic="true"
-        tools:targetApi="35">
+        tools:targetApi="36">
 
-        <!-- 支持状态栏实时胶囊 / Live Notifications（Now Bar / Promoted Ongoing） -->
-        <meta-data
-            android:name="com.samsung.android.support.ongoing_activity"
-            android:value="true" />
+        <!-- 未取快递常驻前景服务（specialUse，支持 Android 16 Live Updates / Now Bar / 澎湃超级岛稳定常驻） -->
+        <service
+            android:name=".service.PickupLiveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps unpicked parcel pickup codes visible on the live status bar capsule and Super Island until marked picked." />
+        </service>
 
         <activity
             android:name=".MainActivity"

@@ -433,9 +433,9 @@ private fun AppearanceAndConnectionSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("多截图导入历史账本", style = PulseType.rowTitle, color = sem.textPrimary)
+                    Text("多截图导入历史账本 / 撤回", style = PulseType.rowTitle, color = sem.textPrimary)
                     Text(
-                        text = "多图自动去重合并 · 与现有账单冲突可逐条选保留版本",
+                        text = "多图去重合并 · 冲突选版本 · 支持一键撤回已导入账本",
                         style = PulseType.meta,
                         color = sem.textMuted,
                         maxLines = 1,
@@ -1147,7 +1147,9 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
     }
     val isXiaomi = remember { HyperFocusHelper.isXiaomiFamily() }
     val hyperFocusGranted = remember(refreshTick) { HyperFocusHelper.hasSystemFocusPermission(context) }
-    val hyperIslandSupported = remember { HyperFocusHelper.isSupportSuperIsland() }
+    val hyperIslandSupported = remember(refreshTick) { HyperFocusHelper.isSupportSuperIsland(context) }
+    val promotedNotifAllowed = remember(refreshTick) { LedgerNotificationHelper.canPostPromotedNotifications(context) }
+    val nowBarGateState = remember(refreshTick) { LedgerNotificationHelper.getNowBarGateState(context) }
 
     fun syncLocalSwitchesFromPrefs() {
         watchWechat = prefs.watchWechat
@@ -1271,6 +1273,37 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
                 }
             )
         )
+        if (promotedNotifAllowed != null) {
+            add(
+                PermissionCheckItem(
+                    title = "系统实时胶囊通知 (Live Updates)",
+                    desc = if (promotedNotifAllowed) {
+                        "已允许常驻状态栏胶囊与实况卡片"
+                    } else {
+                        "需在系统实时通知设置中允许本应用展示实时状态栏胶囊"
+                    },
+                    granted = promotedNotifAllowed,
+                    onGrant = { LedgerNotificationHelper.openPromotedNotificationSettings(context) }
+                )
+            )
+        }
+        if (nowBarGateState == LedgerNotificationHelper.NowBarGateState.DISABLED ||
+            nowBarGateState == LedgerNotificationHelper.NowBarGateState.DEVELOPER_OPTIONS_OFF
+        ) {
+            add(
+                PermissionCheckItem(
+                    title = "左上角胶囊 / Now Bar 门控",
+                    desc = if (nowBarGateState == LedgerNotificationHelper.NowBarGateState.DEVELOPER_OPTIONS_OFF) {
+                        "系统默认隐藏第三方胶囊：请先点「关于手机→版本号 7 次」解锁开发者选项，再开「所有应用的实时通知」"
+                    } else {
+                        "系统默认关闭第三方胶囊：点此直达「开发者选项」开启「所有应用的实时通知 / Live notifications for all apps」"
+                    },
+                    granted = false,
+                    critical = true,
+                    onGrant = { LedgerNotificationHelper.openNowBarGateSettings(context) }
+                )
+            )
+        }
         if (isXiaomi || enableHyperFocus) {
             add(
                 PermissionCheckItem(
@@ -1278,7 +1311,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
                     desc = if (hyperFocusGranted) {
                         if (hyperIslandSupported) "支持超级岛实时展示" else "焦点卡片模式"
                     } else {
-                        "Root 设备在 LSPosed 启用 HyperFocus（勾选系统界面）即可开启焦点通知/超级岛"
+                        "国行系统默认拦截未白名单应用：Root 设备在 LSPosed 启用 HyperFocus/HyperIsland（勾选系统界面+本应用）并重启系统界面"
                     },
                     granted = hyperFocusGranted,
                     onGrant = { openAppNotificationSettings(context) }
@@ -1471,13 +1504,50 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
                     Text("系统胶囊/通知权限", style = PulseType.label, maxLines = 1, softWrap = false)
                 }
             }
+            if (nowBarGateState == LedgerNotificationHelper.NowBarGateState.DISABLED ||
+                nowBarGateState == LedgerNotificationHelper.NowBarGateState.DEVELOPER_OPTIONS_OFF
+            ) {
+                Button(
+                    onClick = { LedgerNotificationHelper.openNowBarGateSettings(context) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = if (nowBarGateState == LedgerNotificationHelper.NowBarGateState.DEVELOPER_OPTIONS_OFF) {
+                            "去「关于手机」解锁开发者选项 → 开实时通知"
+                        } else {
+                            "去「开发者选项」开「所有应用的实时通知」"
+                        },
+                        style = PulseType.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             if (pickupLiveDiagMsg.isNotBlank()) {
-                Text(
-                    text = pickupLiveDiagMsg,
-                    style = PulseType.meta,
-                    color = sem.textSecondary,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-                )
+                Column(
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = pickupLiveDiagMsg,
+                        style = PulseType.meta,
+                        color = sem.textSecondary
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("AutoLedgerLiveDiag", pickupLiveDiagMsg))
+                            Toast.makeText(context, "已复制诊断结果", Toast.LENGTH_SHORT).show()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("复制诊断结果", style = PulseType.caption)
+                    }
+                }
             }
             PulseInsetDivider(start = 16.dp)
             SettingsSwitchRow("通知栏免密/亲属卡补齐", "地铁乘车码、免密支付与亲属卡扣款", watchNotif) {
