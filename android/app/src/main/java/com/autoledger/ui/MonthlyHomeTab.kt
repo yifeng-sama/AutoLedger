@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,19 +18,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +50,7 @@ import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.ServerTransactionItem
 import com.autoledger.data.SyncState
 import com.autoledger.data.UpcomingPrechargeItem
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -58,6 +64,7 @@ private data class DayTxGroup(
     val items: List<ServerTransactionItem>
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MonthlyHomeTab(
     overview: MonthlyOverviewData?,
@@ -66,6 +73,7 @@ fun MonthlyHomeTab(
     selectedOwner: String,
     isLoading: Boolean,
     errorHint: String?,
+    onRefresh: () -> Unit = {},
     onShiftMonth: (Int) -> Unit,
     onSwitchOwner: (String) -> Unit,
     onOpenBudgetDialog: () -> Unit,
@@ -137,428 +145,514 @@ fun MonthlyHomeTab(
     val curDayOfMonth = if (isCurrentMonth) todayCal.get(Calendar.DAY_OF_MONTH).coerceIn(1, daysInMonth) else daysInMonth
     val paceFrac: Float? = if (isCurrentMonth) curDayOfMonth.toFloat() / daysInMonth.toFloat() else null
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val showStatusLine = isLoading || overview?.isFromCache == true || (overview?.overlaidLocalCount ?: 0) > 0 || !errorHint.isNullOrBlank()
+    val hasUnpickedPickup = remember(pickupCodes) { pickupCodes.any { !it.isPicked } }
+
+    PullToRefreshBox(
+        isRefreshing = isLoading,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        // 0. 仅离线/加载/待传时显示的轻量状态条
-        val showStatusLine = isLoading || overview?.isFromCache == true || (overview?.overlaidLocalCount ?: 0) > 0 || !errorHint.isNullOrBlank()
-        if (showStatusLine) {
-            item(key = "sync_status") {
-                val statusText = when {
-                    isLoading -> "正在同步最新月账单..."
-                    overview?.isFromCache == true -> buildString {
-                        append("离线缓存")
-                        if (overview.overlaidLocalCount > 0) append(" · 含本机新记 ${overview.overlaidLocalCount} 笔")
-                        if (!errorHint.isNullOrBlank()) append(" · 联网自动刷新")
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val viewportHeight = maxHeight
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 104.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                // 0~2. 首屏全屏仪表盘（大呼吸感留白）：顶部多条通知紧凑堆叠，本月支出与待扣预付舒展占满首屏
+                item(key = "home_first_screen") {
+                    val topToHeroGap = when {
+                        showStatusLine && hasUnpickedPickup -> 24.dp
+                        showStatusLine || hasUnpickedPickup -> 30.dp
+                        else -> 38.dp
                     }
-                    (overview?.overlaidLocalCount ?: 0) > 0 -> "本机待同步 ${overview!!.overlaidLocalCount} 笔"
-                    else -> errorHint.orEmpty()
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (overview?.isFromCache == true) sem.warnBg else sem.cardBg)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SeverityGlyph(if (isLoading) LedgerSeverity.Ok else LedgerSeverity.Watch, glyphSize = 8.dp)
-                    Text(
-                        text = statusText,
-                        style = PulseType.label,
-                        color = if (overview?.isFromCache == true) sem.warnText else sem.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
+                    val heroToCardGap = if (showStatusLine && hasUnpickedPickup) 28.dp else 38.dp
 
-        // 0.5 首页置顶快递取件码卡片（收到短信自动记住，一打开 App 即可看到并一键切换「未取 / 已取」）
-        item(key = "home_pickup_codes") {
-            HomePickupCodesCard(
-                items = pickupCodes,
-                onTogglePicked = onTogglePickupPicked,
-                onClickAdd = onAddPickupCode,
-                onClickDetail = onClickPickupDetail,
-                onClearPicked = onClearPickedCodes
-            )
-        }
-
-        // 1. HeroSpend 直接落在地面 (n.bg)，无外框卡片、无装饰色条，全屏唯一 36sp 主角数字
-        item(key = "hero_spend") {
-            if (isMe) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("本月净支出", style = PulseType.meta, color = sem.textMuted)
-                        val mom = summary?.momPct
-                        val (momText, momTone) = if (mom != null) {
-                            val arrow = if (mom <= 0.0) "↓" else "↑"
-                            val tone = if (mom <= 0.0) PulsePillTone.Ok else PulsePillTone.Warn
-                            "$arrow ${String.format(Locale.US, "%.1f", kotlin.math.abs(mom))}% 较上月" to tone
-                        } else {
-                            "上月 ${formatMoneyYuan(summary?.prevMonthExpenseCents ?: 0L, whole = true)}" to PulsePillTone.Neutral
-                        }
-                        PulseStatusPill(text = momText, tone = momTone)
-                    }
-
-                    Spacer(Modifier.height(4.dp))
-                    PulseAmountText(
-                        cents = netCents,
-                        style = PulseType.amountHero,
-                        color = sem.textPrimary,
-                        quietCents = true
-                    )
-                    Text(
-                        text = "${summary?.expenseCount ?: 0} 笔交易 · ${if (isCurrentMonth) "本月第 $curDayOfMonth / $daysInMonth 天" else "共 $daysInMonth 天"}",
-                        style = PulseType.meta,
-                        color = sem.textMuted
-                    )
-
-                    Spacer(Modifier.height(16.dp))
-                    // 双段斜线预算进度条（实心=已花，45°斜线=待扣预付，2dp墨色竖线=月进度）
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onOpenBudgetDialog),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .heightIn(min = viewportHeight)
+                            .padding(top = 14.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // 顶部通知区（同步消息与快递取件码紧邻排列，无需额外空行）
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = if (budgetCents > 0L) "月预算 ${formatMoneyYuan(budgetCents, whole = true)}" else "尚未设定月预算",
-                                    style = PulseType.label,
-                                    color = sem.textSecondary
-                                )
-                                Text(
-                                    text = if (budgetCents > 0L) "编辑" else "去设置",
-                                    style = PulseType.label,
-                                    color = sem.accent
-                                )
-                            }
-                            if (budgetCents > 0L) {
-                                val pctCommit = ((netCents + preCents) * 100L / budgetCents).coerceIn(0L, 999L)
-                                Text(
-                                    text = "已占用 ${pctCommit}%",
-                                    style = PulseType.label,
-                                    color = if (netCents + preCents > budgetCents) sem.dangerText else sem.textMuted
-                                )
-                            }
-                        }
-                        if (budgetCents > 0L) {
-                            val totalUsed = netCents + preCents
-                            val tone = when {
-                                totalUsed > budgetCents -> sem.dangerText
-                                totalUsed * 10L >= budgetCents * 9L -> sem.warnText
-                                else -> sem.accent
-                            }
-                            PulseBudgetMeter(
-                                spent = netCents.toFloat() / budgetCents.toFloat(),
-                                due = preCents.toFloat() / budgetCents.toFloat(),
-                                pace = paceFrac,
-                                tone = tone
-                            )
-                        }
-                    }
+                                if (showStatusLine) {
+                                    val statusText = when {
+                                        isLoading -> "正在同步最新月账单..."
+                                        overview?.isFromCache == true -> buildString {
+                                            append("离线缓存")
+                                            if (overview.overlaidLocalCount > 0) append(" · 含本机新记 ${overview.overlaidLocalCount} 笔")
+                                            if (!errorHint.isNullOrBlank()) append(" · 联网自动刷新")
+                                        }
+                                        (overview?.overlaidLocalCount ?: 0) > 0 -> "本机待同步 ${overview!!.overlaidLocalCount} 笔"
+                                        else -> errorHint.orEmpty()
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (overview?.isFromCache == true) sem.warnBg else sem.cardBg)
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        SeverityGlyph(if (isLoading) LedgerSeverity.Ok else LedgerSeverity.Watch, glyphSize = 8.dp)
+                                        Text(
+                                            text = statusText,
+                                            style = PulseType.label,
+                                            color = if (overview?.isFromCache == true) sem.warnText else sem.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
 
-                    Spacer(Modifier.height(16.dp))
-                    // 底部三列指标图例（全部用墨色，不再乱涂警告色）
-                    val remCents = if (budgetCents > 0L) budgetCents - netCents - preCents else 0L
-                    val hasPendingReimb = (summary?.pendingReimburseCents ?: 0L) > 0L
-                    val hasReimbursed = (summary?.reimbursedCents ?: 0L) > 0L
-                    val col2Label = when {
-                        hasPendingReimb -> "待报销"
-                        hasReimbursed -> "已报销冲抵"
-                        else -> "收入 / 退款"
-                    }
-                    val col2Cents = when {
-                        hasPendingReimb -> summary!!.pendingReimburseCents
-                        hasReimbursed -> summary!!.reimbursedCents
-                        else -> summary?.incomeCents ?: 0L
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(
-                            modifier = Modifier.clickable {
-                                if (totalPreCount > 0) prechargeExpanded = !prechargeExpanded else onOpenPlannedExpenses()
-                            }
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                HatchLegendSwatch(sem.accent)
-                                Text("待扣预付", style = PulseType.label, color = sem.textMuted)
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            PulseAmountText(cents = preCents, style = PulseType.metric, color = sem.textPrimary)
-                        }
-                        Column {
-                            Text(col2Label, style = PulseType.label, color = sem.textMuted)
-                            Spacer(Modifier.height(2.dp))
-                            PulseAmountText(
-                                cents = col2Cents,
-                                style = PulseType.metric,
-                                color = sem.textPrimary,
-                                signed = !hasPendingReimb && col2Cents > 0L
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            modifier = Modifier.clickable(onClick = onOpenBudgetDialog)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                EmptyLegendSwatch()
-                                Text(
-                                    text = if (budgetCents <= 0L) "月预算" else if (remCents < 0L) "预计超支" else "预计剩余",
-                                    style = PulseType.label,
-                                    color = sem.textMuted
+                                HomePickupCodesCard(
+                                    items = pickupCodes,
+                                    onTogglePicked = onTogglePickupPicked,
+                                    onClickAdd = onAddPickupCode,
+                                    onClickDetail = onClickPickupDetail,
+                                    onClearPicked = onClearPickedCodes
                                 )
                             }
-                            Spacer(Modifier.height(2.dp))
-                            if (budgetCents <= 0L) {
-                                Text("未设定", style = PulseType.metric, color = sem.accent)
+
+                            Spacer(Modifier.height(topToHeroGap))
+
+                            // 1. HeroSpend（大呼吸感留白，直接落在地面 n.bg）
+                            if (isMe) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("本月净支出", style = PulseType.meta, color = sem.textMuted)
+                                        val mom = summary?.momPct
+                                        val (momText, momTone) = if (mom != null) {
+                                            val arrow = if (mom <= 0.0) "↓" else "↑"
+                                            val tone = if (mom <= 0.0) PulsePillTone.Ok else PulsePillTone.Warn
+                                            "$arrow ${String.format(Locale.US, "%.1f", kotlin.math.abs(mom))}% 较上月" to tone
+                                        } else {
+                                            "上月 ${formatMoneyYuan(summary?.prevMonthExpenseCents ?: 0L, whole = true)}" to PulsePillTone.Neutral
+                                        }
+                                        PulseStatusPill(text = momText, tone = momTone)
+                                    }
+
+                                    Spacer(Modifier.height(14.dp))
+                                    PulseAmountText(
+                                        cents = netCents,
+                                        style = PulseType.amountHero,
+                                        color = sem.textPrimary,
+                                        quietCents = true
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = "${summary?.expenseCount ?: 0} 笔交易 · ${if (isCurrentMonth) "本月第 $curDayOfMonth / $daysInMonth 天" else "共 $daysInMonth 天"}",
+                                        style = PulseType.meta,
+                                        color = sem.textMuted
+                                    )
+
+                                    Spacer(Modifier.height(34.dp))
+                                    // 双段斜线预算进度条（实心=已花，45°斜线=待扣预付，2dp墨色竖线=月进度）
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(onClick = onOpenBudgetDialog),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (budgetCents > 0L) "月预算 ${formatMoneyYuan(budgetCents, whole = true)}" else "尚未设定月预算",
+                                                    style = PulseType.label,
+                                                    color = sem.textSecondary
+                                                )
+                                                Text(
+                                                    text = if (budgetCents > 0L) "编辑" else "去设置",
+                                                    style = PulseType.label,
+                                                    color = sem.accent
+                                                )
+                                            }
+                                            if (budgetCents > 0L) {
+                                                val pctCommit = ((netCents + preCents) * 100L / budgetCents).coerceIn(0L, 999L)
+                                                Text(
+                                                    text = "已占用 ${pctCommit}%",
+                                                    style = PulseType.label,
+                                                    color = if (netCents + preCents > budgetCents) sem.dangerText else sem.textMuted
+                                                )
+                                            }
+                                        }
+                                        if (budgetCents > 0L) {
+                                            val totalUsed = netCents + preCents
+                                            val tone = when {
+                                                totalUsed > budgetCents -> sem.dangerText
+                                                totalUsed * 10L >= budgetCents * 9L -> sem.warnText
+                                                else -> sem.accent
+                                            }
+                                            PulseBudgetMeter(
+                                                spent = netCents.toFloat() / budgetCents.toFloat(),
+                                                due = preCents.toFloat() / budgetCents.toFloat(),
+                                                pace = paceFrac,
+                                                tone = tone
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(Modifier.height(36.dp))
+                                    // 底部三列指标图例
+                                    val remCents = if (budgetCents > 0L) budgetCents - netCents - preCents else 0L
+                                    val hasPendingReimb = (summary?.pendingReimburseCents ?: 0L) > 0L
+                                    val hasReimbursed = (summary?.reimbursedCents ?: 0L) > 0L
+                                    val col2Label = when {
+                                        hasPendingReimb -> "待报销"
+                                        hasReimbursed -> "已报销冲抵"
+                                        else -> "收入 / 退款"
+                                    }
+                                    val col2Cents = when {
+                                        hasPendingReimb -> summary!!.pendingReimburseCents
+                                        hasReimbursed -> summary!!.reimbursedCents
+                                        else -> summary?.incomeCents ?: 0L
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.clickable {
+                                                if (totalPreCount > 0) prechargeExpanded = !prechargeExpanded else onOpenPlannedExpenses()
+                                            }
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                HatchLegendSwatch(sem.accent)
+                                                Text("待扣预付", style = PulseType.label, color = sem.textMuted)
+                                            }
+                                            Spacer(Modifier.height(7.dp))
+                                            PulseAmountText(cents = preCents, style = PulseType.metric, color = sem.textPrimary)
+                                        }
+                                        Column {
+                                            Text(col2Label, style = PulseType.label, color = sem.textMuted)
+                                            Spacer(Modifier.height(7.dp))
+                                            PulseAmountText(
+                                                cents = col2Cents,
+                                                style = PulseType.metric,
+                                                color = sem.textPrimary,
+                                                signed = !hasPendingReimb && col2Cents > 0L
+                                            )
+                                        }
+                                        Column(
+                                            horizontalAlignment = Alignment.End,
+                                            modifier = Modifier.clickable(onClick = onOpenBudgetDialog)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                EmptyLegendSwatch()
+                                                Text(
+                                                    text = if (budgetCents <= 0L) "月预算" else if (remCents < 0L) "预计超支" else "预计剩余",
+                                                    style = PulseType.label,
+                                                    color = sem.textMuted
+                                                )
+                                            }
+                                            Spacer(Modifier.height(7.dp))
+                                            if (budgetCents <= 0L) {
+                                                Text("未设定", style = PulseType.metric, color = sem.accent)
+                                            } else {
+                                                PulseAmountText(
+                                                    cents = remCents,
+                                                    style = PulseType.metric,
+                                                    color = if (remCents < 0L) sem.dangerText else sem.textPrimary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                PulseAmountText(
-                                    cents = remCents,
-                                    style = PulseType.metric,
-                                    color = if (remCents < 0L) sem.dangerText else sem.textPrimary
-                                )
+                                // 亲属卡 / 代管账本 Hero（大呼吸感留白）
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 13.dp)
+                                            Text(
+                                                text = "${custody?.name ?: "亲属卡"} · 代管余额",
+                                                style = PulseType.meta,
+                                                fontWeight = FontWeight.Medium,
+                                                color = sem.custodyText
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .height(32.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(sem.custodySoftBg)
+                                                .clickable(onClick = onQuickDepositCustody)
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("+ 存入资金", style = PulseType.tab, color = sem.custodyText)
+                                        }
+                                    }
+                                    Spacer(Modifier.height(14.dp))
+                                    PulseAmountText(
+                                        cents = custody?.balanceCents ?: 0L,
+                                        style = PulseType.amountHero,
+                                        color = sem.textPrimary,
+                                        quietCents = true
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = "独立代管核算 · 不计入个人净支出",
+                                        style = PulseType.meta,
+                                        color = sem.textMuted
+                                    )
+                                    Spacer(Modifier.height(32.dp))
+                                    HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+                                    Spacer(Modifier.height(26.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column {
+                                            Text("本月代管支出", style = PulseType.label, color = sem.textMuted)
+                                            Spacer(Modifier.height(7.dp))
+                                            PulseAmountText(cents = netCents, style = PulseType.metric)
+                                        }
+                                        Column {
+                                            Text("本月存入", style = PulseType.label, color = sem.textMuted)
+                                            Spacer(Modifier.height(7.dp))
+                                            PulseAmountText(cents = custody?.monthDepositCents ?: 0L, style = PulseType.metric, signed = true)
+                                        }
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            Text("上月支出", style = PulseType.label, color = sem.textMuted)
+                                            Spacer(Modifier.height(7.dp))
+                                            PulseAmountText(cents = summary?.prevMonthExpenseCents ?: 0L, style = PulseType.metric)
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    }
-                }
-            } else {
-                // 亲属卡 / 代管账本 Hero（紫色系，紫罗兰主题下自动色移为青碧色）
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 13.dp)
-                            Text(
-                                text = "${custody?.name ?: "亲属卡"} · 代管余额",
-                                style = PulseType.meta,
-                                fontWeight = FontWeight.Medium,
-                                color = sem.custodyText
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(sem.custodySoftBg)
-                                .clickable(onClick = onQuickDepositCustody)
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("+ 存入资金", style = PulseType.tab, color = sem.custodyText)
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    PulseAmountText(
-                        cents = custody?.balanceCents ?: 0L,
-                        style = PulseType.amountHero,
-                        color = sem.textPrimary,
-                        quietCents = true
-                    )
-                    Text(
-                        text = "独立代管核算 · 不计入个人净支出",
-                        style = PulseType.meta,
-                        color = sem.textMuted
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column {
-                            Text("本月代管支出", style = PulseType.label, color = sem.textMuted)
-                            Spacer(Modifier.height(2.dp))
-                            PulseAmountText(cents = netCents, style = PulseType.metric)
-                        }
-                        Column {
-                            Text("本月存入", style = PulseType.label, color = sem.textMuted)
-                            Spacer(Modifier.height(2.dp))
-                            PulseAmountText(cents = custody?.monthDepositCents ?: 0L, style = PulseType.metric, signed = true)
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("上月支出", style = PulseType.label, color = sem.textMuted)
-                            Spacer(Modifier.height(2.dp))
-                            PulseAmountText(cents = summary?.prevMonthExpenseCents ?: 0L, style = PulseType.metric)
-                        }
-                    }
-                }
-            }
-        }
 
-        // 2. 待扣预付与亲属卡共用同一张 GroupedSurface（形状表达类型，仅 ≤ 7 天着色）
-        if (isMe) {
-            item(key = "upcoming_and_shared_surface") {
-                PulseGroupedSurface {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable {
-                                if (totalPreCount > 0) prechargeExpanded = !prechargeExpanded else onOpenPlannedExpenses()
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(
-                                text = if (totalPreCount > 0) "本月待扣与预付" else "近期预付款备忘",
-                                style = PulseType.rowTitle,
-                                color = sem.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (totalPreCount > 0) {
-                                PulseStatusPill("$totalPreCount 项", PulsePillTone.Neutral)
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (totalPreCount > 0) {
-                                PulseAmountText(cents = preCents, style = PulseType.rowAmount, color = sem.textPrimary)
-                                Icon(
-                                    imageVector = if (prechargeExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = sem.textMuted,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            } else {
-                                Text("+ 记一笔", style = PulseType.tab, color = sem.accent)
-                            }
-                        }
-                    }
+                            // 2. 待扣预付与亲属卡共用同一张 GroupedSurface（更舒展的行内留白）
+                            if (isMe) {
+                                Spacer(Modifier.height(heroToCardGap))
+                                PulseGroupedSurface {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 56.dp)
+                                            .clickable {
+                                                if (totalPreCount > 0) prechargeExpanded = !prechargeExpanded else onOpenPlannedExpenses()
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = if (totalPreCount > 0) "本月待扣与预付" else "近期预付款备忘",
+                                                style = PulseType.rowTitle,
+                                                color = sem.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (totalPreCount > 0) {
+                                                PulseStatusPill("$totalPreCount 项", PulsePillTone.Neutral)
+                                            }
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (totalPreCount > 0) {
+                                                PulseAmountText(cents = preCents, style = PulseType.rowAmount, color = sem.textPrimary)
+                                                Icon(
+                                                    imageVector = if (prechargeExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                                    contentDescription = null,
+                                                    tint = sem.textMuted,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            } else {
+                                                Text("+ 记一笔", style = PulseType.tab, color = sem.accent)
+                                            }
+                                        }
+                                    }
 
-                    if (prechargeExpanded && totalPreCount > 0) {
-                        precharges.forEach { item ->
-                            PulseInsetDivider(start = 40.dp)
-                            PrechargeCompactRow(item = item, onClick = onGoToSubscriptions)
+                                    if (prechargeExpanded && totalPreCount > 0) {
+                                        precharges.forEach { item ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            PrechargeCompactRow(item = item, onClick = onGoToSubscriptions)
+                                        }
+                                        plannedList.forEach { item ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            PlannedExpenseCompactRow(item = item, onClick = onOpenPlannedExpenses)
+                                        }
+                                        PulseInsetDivider(start = 16.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                        ) {
+                                            Text(
+                                                text = "+ 记预付款",
+                                                style = PulseType.tab,
+                                                color = sem.accent,
+                                                modifier = Modifier.clickable(onClick = onOpenPlannedExpenses)
+                                            )
+                                            Text(
+                                                text = "规划下月大类预算",
+                                                style = PulseType.tab,
+                                                color = sem.textSecondary,
+                                                modifier = Modifier.clickable(onClick = onOpenBudgetPlanner)
+                                            )
+                                        }
+                                    }
+
+                                    HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 64.dp)
+                                            .clickable { onSwitchOwner("custody") }
+                                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 13.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "${custody?.name ?: "亲属卡"}余额 ${formatMoneyYuan(custody?.balanceCents ?: 0L, whole = true)}",
+                                                    style = PulseType.rowTitle,
+                                                    color = sem.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(
+                                                    text = "本月代管支出 ${formatMoneyYuan(custody?.monthExpenseCents ?: 0L)}",
+                                                    style = PulseType.meta,
+                                                    color = sem.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .height(32.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(sem.custodySoftBg)
+                                                .clickable(onClick = onQuickDepositCustody)
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("存入", style = PulseType.tab, color = sem.custodyText)
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        plannedList.forEach { item ->
-                            PulseInsetDivider(start = 40.dp)
-                            PlannedExpenseCompactRow(item = item, onClick = onOpenPlannedExpenses)
-                        }
-                        PulseInsetDivider(start = 16.dp)
+
+                        // 首屏底部轻量上滑引导（避开右下角 + 悬浮按钮，点击平滑滚动到明细区）
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                .padding(top = 20.dp, bottom = 16.dp, end = 68.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "+ 记预付款",
-                                style = PulseType.tab,
-                                color = sem.accent,
-                                modifier = Modifier.clickable(onClick = onOpenPlannedExpenses)
-                            )
-                            Text(
-                                text = "规划下月大类预算",
-                                style = PulseType.tab,
-                                color = sem.textSecondary,
-                                modifier = Modifier.clickable(onClick = onOpenBudgetPlanner)
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clickable { onSwitchOwner("custody") }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 13.dp)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${custody?.name ?: "亲属卡"}余额 ${formatMoneyYuan(custody?.balanceCents ?: 0L, whole = true)}",
-                                    style = PulseType.rowTitle,
-                                    color = sem.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        scope.launch { listState.animateScrollToItem(1) }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "下滑查看明细",
+                                    tint = sem.accent,
+                                    modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "本月代管支出 ${formatMoneyYuan(custody?.monthExpenseCents ?: 0L)}",
-                                    style = PulseType.meta,
+                                    text = "上滑查看账单明细（${filteredTxs.size} 笔）· 分类与预算",
+                                    style = PulseType.label,
                                     color = sem.textMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(sem.custodySoftBg)
-                                .clickable(onClick = onQuickDepositCustody)
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("存入", style = PulseType.tab, color = sem.custodyText)
-                        }
                     }
                 }
-            }
-        }
 
-        // 3. 页内视图切换栏（44dp 等宽下划线）
-        item(key = "home_view_switcher") {
-            PulseSubTabRow(
-                tabs = listOf(
-                    "账单明细" to filteredTxs.size,
-                    "分类与趋势" to null,
-                    "大类预算" to null
-                ),
-                selected = homeView,
-                onSelect = { homeView = it }
-            )
-        }
+                // 3. 下滑区：页内视图切换栏（44dp 等宽下划线）
+                item(key = "home_view_switcher") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.75.dp, color = sem.divider)
+                            Text("账单与分析", style = PulseType.caption, color = sem.faint)
+                            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.75.dp, color = sem.divider)
+                        }
+                        PulseSubTabRow(
+                            tabs = listOf(
+                                "账单明细" to filteredTxs.size,
+                                "分类与趋势" to null,
+                                "大类预算" to null
+                            ),
+                            selected = homeView,
+                            onSelect = { homeView = it }
+                        )
+                    }
+                }
 
         // 筛选状态条
         if (selectedCategory != null || selectedChartDay != null) {
@@ -863,6 +957,8 @@ fun MonthlyHomeTab(
                     }
                 }
             }
+        }
+    }
         }
     }
 }

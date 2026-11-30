@@ -7,7 +7,14 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -31,8 +38,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -55,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,7 +112,6 @@ import com.autoledger.ui.MonthlyHomeTab
 import com.autoledger.ui.OtpVaultDialog
 import com.autoledger.ui.PickupCodeAddDialog
 import com.autoledger.ui.PickupCodeDetailDialog
-import com.autoledger.ui.PulseSegmentedToggle
 import com.autoledger.ui.PulseType
 import com.autoledger.ui.SettingsAndSystemTab
 import com.autoledger.ui.SubscriptionsTab
@@ -424,6 +436,33 @@ fun AutoLedgerMainScreen(
             friendLoans.count { it.enabled && !it.isPaid && it.isDueSoon }
     }
     val currentPage = pagerState.currentPage
+    var showOwnerDropdown by remember { mutableStateOf(false) }
+    val triggerManualRefresh = {
+        if (pendingCount > 0) {
+            SyncWorker.enqueueNow(context, forceAllAwaiting = true)
+        }
+        refreshTrigger++
+        Toast.makeText(
+            context,
+            if (pendingCount > 0) "已触发上传并刷新账单" else "正在刷新最新账单",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+    val isSyncingNow = isLoadingOverview || isLoadingCommitment
+    val syncRotation = if (isSyncingNow) {
+        val transition = rememberInfiniteTransition(label = "topbar_sync_spin")
+        val deg by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing)
+            ),
+            label = "topbar_sync_deg"
+        )
+        deg
+    } else {
+        0f
+    }
 
     Scaffold(
         containerColor = sem.pageBg,
@@ -509,107 +548,227 @@ fun AutoLedgerMainScreen(
                 },
                 actions = {
                     if (currentPage == 0) {
-                        val custodyLabel = (overview?.custodySummary?.name ?: "亲属卡").take(3)
-                        PulseSegmentedToggle(
-                            options = listOf("我的", custodyLabel),
-                            selected = if (selectedOwner == "me") 0 else 1,
-                            onSelect = { idx -> selectedOwner = if (idx == 0) "me" else "custody" },
-                            selectedColors = listOf(sem.textPrimary, sem.custodyText)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    if (currentPage == 2) {
-                        Box(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(sem.selectedBg)
-                                .clickable { subScanTrigger++ }
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "AI 识图",
-                                style = PulseType.tab,
-                                color = sem.onAccentContainer,
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                        val custodyFullName = overview?.custodySummary?.name ?: "亲属卡"
+                        val custodyLabel = custodyFullName.take(3)
+                        val isCustodyOwner = selectedOwner == "custody"
+                        val ownerPillShape = RoundedCornerShape(10.dp)
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .clip(ownerPillShape)
+                                    .background(if (isCustodyOwner) sem.custodySoftBg else sem.cardBg)
+                                    .border(
+                                        BorderStroke(
+                                            0.75.dp,
+                                            if (isCustodyOwner) sem.custodyText.copy(alpha = 0.42f) else sem.border
+                                        ),
+                                        ownerPillShape
+                                    )
+                                    .clickable { showOwnerDropdown = true }
+                                    .padding(start = 10.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = if (isCustodyOwner) custodyLabel else "我的",
+                                    style = PulseType.tab,
+                                    color = if (isCustodyOwner) sem.custodyText else sem.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Icon(
+                                    imageVector = if (showOwnerDropdown) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "切换账本",
+                                    tint = if (isCustodyOwner) sem.custodyText else sem.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOwnerDropdown,
+                                onDismissRequest = { showOwnerDropdown = false },
+                                containerColor = sem.raisedBg,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(0.75.dp, sem.borderStrong)
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "我的账本",
+                                            style = PulseType.body,
+                                            color = if (!isCustodyOwner) sem.textPrimary else sem.textSecondary
+                                        )
+                                    },
+                                    trailingIcon = if (!isCustodyOwner) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = sem.accent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        selectedOwner = "me"
+                                        showOwnerDropdown = false
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(sem.custodyText)
+                                            )
+                                            Text(
+                                                text = "$custodyFullName / 代管",
+                                                style = PulseType.body,
+                                                color = if (isCustodyOwner) sem.custodyText else sem.textSecondary
+                                            )
+                                        }
+                                    },
+                                    trailingIcon = if (isCustodyOwner) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = sem.custodyText,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        selectedOwner = "custody"
+                                        showOwnerDropdown = false
+                                    }
+                                )
+                            }
                         }
                         Spacer(Modifier.width(6.dp))
-                        Box(
+                    }
+                    if (currentPage == 2) {
+                        val subActionPillShape = RoundedCornerShape(10.dp)
+                        Row(
                             modifier = Modifier
                                 .padding(end = 12.dp)
                                 .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(sem.accent)
-                                .clickable { subAddTrigger++ }
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center
+                                .clip(subActionPillShape)
+                                .background(sem.cardBg)
+                                .border(BorderStroke(0.75.dp, sem.border), subActionPillShape),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                "+ 添加",
-                                style = PulseType.tab,
-                                color = sem.onAccent,
-                                maxLines = 1,
-                                softWrap = false
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .clickable { subScanTrigger++ }
+                                    .padding(horizontal = 11.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "AI 识图",
+                                    style = PulseType.tab,
+                                    color = sem.accent,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(0.75.dp)
+                                    .height(16.dp)
+                                    .background(sem.divider)
                             )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .background(sem.accent)
+                                    .clickable { subAddTrigger++ }
+                                    .padding(horizontal = 11.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "+ 添加",
+                                    style = PulseType.tab,
+                                    color = sem.onAccent,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     } else {
-                        IconButton(
-                            onClick = { showOtpVaultDialog = true },
-                            modifier = Modifier.size(38.dp)
+                        // 方案 C：一体连体双段胶囊 [🔒 | 🔄•]，与「我的 ▾」等高同描边，两侧均单击直达
+                        val pillShape = RoundedCornerShape(10.dp)
+                        Row(
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .height(32.dp)
+                                .clip(pillShape)
+                                .background(sem.cardBg)
+                                .border(BorderStroke(0.75.dp, sem.border), pillShape),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .background(if (otpStatus.count > 0) sem.selectedBg else Color.Transparent)
+                                    .clickable { showOtpVaultDialog = true }
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Icon(
                                     Icons.Default.Lock,
                                     contentDescription = "加密验证码收件箱",
                                     tint = if (otpStatus.count > 0) sem.accent else sem.textSecondary,
-                                    modifier = Modifier.size(19.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                                 if (otpStatus.count > 0) {
+                                    Text(
+                                        text = "${otpStatus.count}",
+                                        style = PulseType.caption,
+                                        color = sem.accent,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(0.75.dp)
+                                    .height(16.dp)
+                                    .background(sem.divider)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .clickable(onClick = triggerManualRefresh)
+                                    .padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        LedgerIcons.Sync,
+                                        contentDescription = "同步并刷新",
+                                        tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .graphicsLayer { rotationZ = syncRotation }
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
                                             .offset(x = 3.dp, y = (-2).dp)
-                                            .size(7.dp)
+                                            .size(6.dp)
                                             .clip(CircleShape)
-                                            .background(sem.accent)
+                                            .background(if (pendingCount > 0) sem.warnText else sem.successText)
                                     )
                                 }
-                            }
-                        }
-                        IconButton(
-                            onClick = {
-                                if (pendingCount > 0) {
-                                    SyncWorker.enqueueNow(context, forceAllAwaiting = true)
-                                }
-                                refreshTrigger++
-                                Toast.makeText(
-                                    context,
-                                    if (pendingCount > 0) "已触发上传并刷新账单" else "正在刷新最新账单",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            },
-                            modifier = Modifier
-                                .padding(end = 4.dp)
-                                .size(38.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    LedgerIcons.Sync,
-                                    contentDescription = "同步并刷新",
-                                    tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 3.dp, y = (-2).dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (pendingCount > 0) sem.warnText else sem.successText)
-                                )
                             }
                         }
                     }
@@ -762,6 +921,7 @@ fun AutoLedgerMainScreen(
                         selectedOwner = selectedOwner,
                         isLoading = isLoadingOverview,
                         errorHint = overviewError,
+                        onRefresh = triggerManualRefresh,
                         onShiftMonth = { delta -> selectedYm = OverviewParser.shiftYm(selectedYm, delta) },
                         onSwitchOwner = { selectedOwner = it },
                         onOpenBudgetDialog = { showBudgetDialog = true },
@@ -1001,6 +1161,7 @@ fun AutoLedgerMainScreen(
                         commitmentYm = commitmentYm,
                         commitmentSummary = commitmentSummary,
                         isLoadingCommitment = isLoadingCommitment,
+                        onRefresh = triggerManualRefresh,
                         subscriptions = subscriptions,
                         phonePlans = phonePlans,
                         creditBills = creditBills,

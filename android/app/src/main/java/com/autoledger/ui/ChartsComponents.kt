@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -338,10 +339,12 @@ fun DailyBarChart(
 }
 
 /**
- * 4 级量化热力月历（12% / 24% / 38% / 54% 混合）：
- * - 选中日期使用 2dp 墨色外环，绝不遮盖当日消费热力色阶；
- * - 今日以主题色下划线标出；到期提醒日右上角显示 5dp 紧急点；
- * - 底部自带 5 级热力图例，金额字号严格 ≥ 11sp。
+ * 按日均预算占比从下到上填充的月历视图：
+ * - 有月预算时，日均预算 = 月预算 / 当月天数（如 ¥3,000 / 30 天 = ¥100/天）：
+ *   - 0 < 当日花销 ≤ 日均预算：按 花销 / 日均预算 比例从格子底部向上填充主题色，并在水位线上沿绘 1.2dp 液面刻度线；
+ *   - 当日花销 > 日均预算：整格用更醒目的警示色填充，并叠加警示边框与顶部强调条（达到 2 倍及以上进一步加深）；
+ * - 未设置月预算（如代管账本或尚未配置预算）时，自动按当月最高日花销比例从下到上填充；
+ * - 选中日期使用 2dp 墨色外环，绝不遮盖当日填充状态；今日以主题色标出；到期提醒日右上角显示带描边圆点。
  */
 @Composable
 fun MonthlyCalendarGrid(
@@ -349,7 +352,8 @@ fun MonthlyCalendarGrid(
     days: List<DayStatItem>,
     selectedDay: Int?,
     onSelectDay: (Int) -> Unit,
-    dueDays: Set<Int> = emptySet()
+    dueDays: Set<Int> = emptySet(),
+    monthlyBudgetCents: Long = 0L
 ) {
     val sem = LocalLedgerColors.current
     val (year, month, daysInMonth) = OverviewParser.parseYmInfo(ym)
@@ -361,15 +365,22 @@ fun MonthlyCalendarGrid(
     val leadingBlanks = (firstDayOfWeek + 5) % 7
     val dayMap = days.associateBy { it.day }
     val maxDayExpense = days.maxOfOrNull { it.expenseCents }?.coerceAtLeast(1L) ?: 1L
+    val hasBudget = monthlyBudgetCents > 0L
+    val dailyBudgetCents = if (hasBudget) {
+        (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
+    } else {
+        0L
+    }
     val weekHeaders = listOf("一", "二", "三", "四", "五", "六", "日")
 
-    val heatColors = listOf(
-        Color.Transparent,
-        lerp(sem.cardBg, sem.accent, 0.12f),
-        lerp(sem.cardBg, sem.accent, 0.24f),
-        lerp(sem.cardBg, sem.accent, 0.38f),
-        lerp(sem.cardBg, sem.accent, 0.54f)
-    )
+    val trackBg = sem.subCardBg.copy(alpha = if (sem.isDark) 0.58f else 0.75f)
+    val normalFillColor = lerp(sem.cardBg, sem.accent, if (sem.isDark) 0.36f else 0.24f)
+    val normalWaterlineColor = sem.accent.copy(alpha = if (sem.isDark) 0.85f else 0.65f)
+    val overFillColor = lerp(sem.cardBg, sem.dangerText, if (sem.isDark) 0.44f else 0.28f)
+    val heavyOverFillColor = lerp(sem.cardBg, sem.dangerText, if (sem.isDark) 0.60f else 0.40f)
+    val overTopBarColor = sem.dangerText
+    val overBorderColor = sem.dangerText.copy(alpha = if (sem.isDark) 0.85f else 0.75f)
+    val subtleCellBorder = sem.border.copy(alpha = if (sem.isDark) 0.7f else 0.85f)
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(modifier = Modifier.fillMaxWidth()) {
@@ -409,7 +420,7 @@ fun MonthlyCalendarGrid(
                     val idx = r * 7 + c
                     val dayNum = idx - leadingBlanks + 1
                     if (dayNum !in 1..daysInMonth) {
-                        Spacer(Modifier.weight(1f).heightIn(min = 46.dp))
+                        Spacer(Modifier.weight(1f).heightIn(min = 48.dp))
                     } else {
                         val stat = dayMap[dayNum]
                         val exp = stat?.expenseCents ?: 0L
@@ -417,29 +428,59 @@ fun MonthlyCalendarGrid(
                         val isSel = selectedDay == dayNum
                         val isToday = dayNum == todayDay
                         val hasDue = dayNum in dueDays
-                        val heatLevel = when {
-                            exp <= 0L -> 0
-                            exp * 4L <= maxDayExpense -> 1
-                            exp * 2L <= maxDayExpense -> 2
-                            exp * 4L <= maxDayExpense * 3L -> 3
-                            else -> 4
+                        val rawRatio = when {
+                            exp <= 0L -> 0f
+                            hasBudget -> exp.toFloat() / dailyBudgetCents.toFloat()
+                            else -> exp.toFloat() / maxDayExpense.toFloat()
                         }
-                        val cellBg = when {
-                            heatLevel > 0 -> heatColors[heatLevel]
+                        val isOverBudget = hasBudget && exp > dailyBudgetCents
+                        val isHeavyOverBudget = hasBudget && exp >= dailyBudgetCents * 2L
+                        val fillFraction = if (exp > 0L) rawRatio.coerceIn(0.06f, 1f) else 0f
+                        val baseCellBg = when {
+                            isOverBudget -> if (isHeavyOverBudget) heavyOverFillColor else overFillColor
+                            exp > 0L -> trackBg
                             inc > 0L -> sem.successBg
-                            else -> Color.Transparent
+                            else -> trackBg
                         }
                         val cellShape = RoundedCornerShape(8.dp)
 
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 46.dp)
+                                .heightIn(min = 48.dp)
                                 .clip(cellShape)
-                                .background(cellBg)
+                                .background(baseCellBg)
+                                .drawBehind {
+                                    if (isOverBudget) {
+                                        drawRect(
+                                            color = overTopBarColor,
+                                            topLeft = Offset.Zero,
+                                            size = Size(size.width, 2.5.dp.toPx())
+                                        )
+                                    } else if (fillFraction > 0f) {
+                                        val fillHeight = size.height * fillFraction
+                                        val topY = size.height - fillHeight
+                                        drawRect(
+                                            color = normalFillColor,
+                                            topLeft = Offset(0f, topY),
+                                            size = Size(size.width, fillHeight)
+                                        )
+                                        if (fillFraction < 0.995f) {
+                                            drawRect(
+                                                color = normalWaterlineColor,
+                                                topLeft = Offset(0f, topY),
+                                                size = Size(size.width, 1.2.dp.toPx())
+                                            )
+                                        }
+                                    }
+                                }
                                 .then(
-                                    if (isSel) Modifier.border(2.dp, sem.textPrimary, cellShape)
-                                    else Modifier
+                                    when {
+                                        isSel -> Modifier.border(2.dp, sem.textPrimary, cellShape)
+                                        isOverBudget -> Modifier.border(1.dp, overBorderColor, cellShape)
+                                        exp > 0L -> Modifier.border(0.5.dp, subtleCellBorder, cellShape)
+                                        else -> Modifier
+                                    }
                                 )
                                 .clickable { onSelectDay(dayNum) }
                                 .padding(vertical = 4.dp, horizontal = 1.dp),
@@ -452,8 +493,15 @@ fun MonthlyCalendarGrid(
                                 Text(
                                     text = "$dayNum",
                                     style = dayNumStyle,
-                                    fontWeight = if (isToday || isSel || exp > 0L) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (isToday) sem.accent else sem.textPrimary,
+                                    fontWeight = when {
+                                        isOverBudget -> FontWeight.Bold
+                                        isToday || isSel || exp > 0L -> FontWeight.SemiBold
+                                        else -> FontWeight.Normal
+                                    },
+                                    color = when {
+                                        isToday && !isOverBudget -> sem.accent
+                                        else -> sem.textPrimary
+                                    },
                                     maxLines = 1,
                                     softWrap = false
                                 )
@@ -471,7 +519,8 @@ fun MonthlyCalendarGrid(
                                         Text(
                                             text = compactWholeYuan(exp),
                                             style = dayAmtStyle,
-                                            color = sem.textSecondary,
+                                            fontWeight = if (isOverBudget) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (isOverBudget) sem.textPrimary else sem.textSecondary,
                                             maxLines = 1,
                                             softWrap = false,
                                             overflow = TextOverflow.Clip
@@ -497,9 +546,10 @@ fun MonthlyCalendarGrid(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(top = 4.dp, end = 4.dp)
-                                        .size(5.dp)
+                                        .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(sem.dangerText)
+                                        .background(if (isOverBudget) sem.warnText else sem.dangerText)
+                                        .border(1.dp, sem.cardBg, CircleShape)
                                 )
                             }
                         }
@@ -508,7 +558,7 @@ fun MonthlyCalendarGrid(
             }
         }
 
-        // 底部量化热力图例
+        // 底部日均预算占比图例
         HorizontalDivider(thickness = 0.75.dp, color = sem.divider, modifier = Modifier.padding(top = 6.dp))
         Row(
             modifier = Modifier
@@ -517,26 +567,110 @@ fun MonthlyCalendarGrid(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text("少", style = PulseType.caption, color = sem.textMuted)
-                heatColors.forEachIndexed { idx, col ->
+            if (hasBudget) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(trackBg)
+                                .drawBehind {
+                                    val fillH = size.height * 0.55f
+                                    val topY = size.height - fillH
+                                    drawRect(
+                                        color = normalFillColor,
+                                        topLeft = Offset(0f, topY),
+                                        size = Size(size.width, fillH)
+                                    )
+                                    drawRect(
+                                        color = normalWaterlineColor,
+                                        topLeft = Offset(0f, topY),
+                                        size = Size(size.width, 1.2.dp.toPx())
+                                    )
+                                }
+                                .border(0.5.dp, sem.border, RoundedCornerShape(3.dp))
+                        )
+                        Text(
+                            text = "日均 ${compactDailyBudgetYuan(dailyBudgetCents)} 内按占比",
+                            style = PulseType.caption,
+                            color = sem.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(overFillColor)
+                                .drawBehind {
+                                    drawRect(
+                                        color = overTopBarColor,
+                                        topLeft = Offset.Zero,
+                                        size = Size(size.width, 2.dp.toPx())
+                                    )
+                                }
+                                .border(0.75.dp, overBorderColor, RoundedCornerShape(3.dp))
+                        )
+                        Text(
+                            text = "超日预算",
+                            style = PulseType.caption,
+                            color = sem.dangerText,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(12.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(if (idx == 0) sem.subCardBg else col)
+                            .background(trackBg)
+                            .drawBehind {
+                                val fillH = size.height * 0.55f
+                                val topY = size.height - fillH
+                                drawRect(
+                                    color = normalFillColor,
+                                    topLeft = Offset(0f, topY),
+                                    size = Size(size.width, fillH)
+                                )
+                                drawRect(
+                                    color = normalWaterlineColor,
+                                    topLeft = Offset(0f, topY),
+                                    size = Size(size.width, 1.2.dp.toPx())
+                                )
+                            }
                             .border(0.5.dp, sem.border, RoundedCornerShape(3.dp))
                     )
+                    Text(
+                        text = "未设月预算 · 按当月最高日占比",
+                        style = PulseType.caption,
+                        color = sem.textMuted,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
-                Text("多", style = PulseType.caption, color = sem.textMuted)
             }
             if (dueDays.isNotEmpty()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -544,10 +678,19 @@ fun MonthlyCalendarGrid(
                             .clip(CircleShape)
                             .background(sem.dangerText)
                     )
-                    Text("含到期提醒", style = PulseType.caption, color = sem.textMuted)
+                    Text("到期", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
                 }
             }
         }
+    }
+}
+
+private fun compactDailyBudgetYuan(cents: Long): String {
+    val yuan = cents / 100.0
+    return when {
+        cents % 100L == 0L -> "¥${cents / 100L}"
+        yuan >= 100.0 -> "¥${yuan.roundToLong()}"
+        else -> String.format(Locale.US, "¥%.1f", yuan)
     }
 }
 

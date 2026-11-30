@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.autoledger.data.BudgetPlanData
 import com.autoledger.data.MonthlyOverviewData
+import com.autoledger.data.OverviewParser
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.RecurringRuleItem
 import com.autoledger.data.ServerTransactionItem
@@ -172,12 +173,14 @@ fun CalendarAndToolsTab(
                                             softWrap = false
                                         )
                                     }
+                                    val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
                                     MonthlyCalendarGrid(
                                         ym = selectedYm,
                                         days = overview?.byDay.orEmpty(),
                                         selectedDay = selectedDay,
                                         onSelectDay = { selectedDay = it },
-                                        dueDays = dueDays
+                                        dueDays = dueDays,
+                                        monthlyBudgetCents = monthlyBudgetCents
                                     )
                                 }
                             }
@@ -195,18 +198,32 @@ fun CalendarAndToolsTab(
                                         style = PulseType.section,
                                         color = sem.textMuted
                                     )
+                                    val expCents = dayStat?.expenseCents ?: 0L
                                     val incCents = dayStat?.incomeCents ?: 0L
+                                    val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
+                                    val (_, _, daysInMonth) = OverviewParser.parseYmInfo(selectedYm)
+                                    val dailyBudgetCents = if (monthlyBudgetCents > 0L) {
+                                        (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
+                                    } else {
+                                        0L
+                                    }
+                                    val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
                                     val summaryText = buildString {
-                                        append("支 ${formatMoneyYuan(dayStat?.expenseCents ?: 0L)}")
+                                        append("支 ${formatMoneyYuan(expCents)}")
+                                        if (dailyBudgetCents > 0L && expCents > 0L) {
+                                            val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
+                                            append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
+                                        }
                                         if (incCents > 0L) append(" · 收 ${formatMoneyYuan(incCents)}")
                                         append(" · ${dayTxs.size} 笔")
                                     }
                                     Text(
                                         text = summaryText,
                                         style = PulseType.label,
-                                        color = sem.textSecondary,
+                                        color = if (isDayOverBudget) sem.dangerText else sem.textSecondary,
                                         maxLines = 1,
-                                        softWrap = false
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 if (dayTxs.isEmpty()) {

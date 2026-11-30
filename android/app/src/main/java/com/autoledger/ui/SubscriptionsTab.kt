@@ -16,35 +16,46 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +78,7 @@ import com.autoledger.data.BackendClient
 import com.autoledger.data.CreditBillItem
 import com.autoledger.data.FriendLoanItem
 import com.autoledger.data.MonthlyCommitmentSummary
+import com.autoledger.data.OverviewParser
 import com.autoledger.data.PhonePlanItem
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.Prefs
@@ -117,6 +129,7 @@ private fun defaultExpireDate(): String {
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SubscriptionsTab(
     prefs: Prefs,
@@ -124,6 +137,7 @@ fun SubscriptionsTab(
     commitmentYm: String,
     commitmentSummary: MonthlyCommitmentSummary?,
     isLoadingCommitment: Boolean,
+    onRefresh: () -> Unit = {},
     subscriptions: List<SubscriptionItem>,
     phonePlans: List<PhonePlanItem>,
     creditBills: List<CreditBillItem>,
@@ -328,334 +342,833 @@ fun SubscriptionsTab(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+    val listState = rememberLazyListState()
+    val currentYm = remember { OverviewParser.currentYm() }
+    val (_, commitmentMonthNum, _) = remember(commitmentYm) { OverviewParser.parseYmInfo(commitmentYm) }
+    val commitmentRelHint = remember(commitmentYm, currentYm) { relativeMonthHint(commitmentYm, currentYm) }
+    val nonZeroBreakdown = remember(activeCommitmentSummary.breakdown) {
+        activeCommitmentSummary.breakdown.filter { it.amountCents > 0L }
+    }
+    var commitmentItemsExpanded by remember(commitmentYm) { mutableStateOf(false) }
+    var dueSoonExpanded by remember { mutableStateOf(false) }
+
+    val totalWarnCount = dueSoonCredits.size + dueSoonFriendLoans.size + dueSoonPhones.size + dueSoonList.size
+    val totalManagedCount = creditBills.size + friendLoans.size + phonePlans.size + subscriptions.size
+
+    val topUrgentPreview = remember(dueSoonCredits, dueSoonFriendLoans, dueSoonPhones, dueSoonList) {
+        when {
+            dueSoonCredits.isNotEmpty() -> {
+                val c = dueSoonCredits.first()
+                val dayDesc = when {
+                    c.isOverdue -> "逾期 ${-c.daysUntilRepay} 天"
+                    c.daysUntilRepay == 0 -> "今日还款"
+                    else -> "${c.daysUntilRepay} 天后还款"
+                }
+                "${c.name} · $dayDesc" to (c.isOverdue || c.daysUntilRepay <= 3)
+            }
+            dueSoonFriendLoans.isNotEmpty() -> {
+                val loan = dueSoonFriendLoans.first()
+                val dayDesc = when {
+                    loan.isOverdue -> "逾期 ${-loan.daysUntilDue} 天"
+                    loan.daysUntilDue == 0 -> "今日归还"
+                    else -> "${loan.daysUntilDue} 天后归还"
+                }
+                "还 ${loan.friendName} · $dayDesc" to (loan.isOverdue || loan.daysUntilDue <= 3)
+            }
+            dueSoonPhones.isNotEmpty() -> {
+                val p = dueSoonPhones.first()
+                val dayDesc = when {
+                    p.isOverdue -> "已欠费"
+                    p.daysUntilRecharge <= 0 -> "需尽快充值"
+                    else -> "${p.daysUntilRecharge} 天后充值"
+                }
+                "${p.name} · $dayDesc" to (p.isOverdue || p.balanceAfterNextBillCents < 0L || p.daysUntilRecharge <= 3)
+            }
+            dueSoonList.isNotEmpty() -> {
+                val sub = dueSoonList.first()
+                val dayDesc = if (sub.daysLeft <= 0) "今天到期" else "${sub.daysLeft} 天后到期"
+                "${sub.name} · $dayDesc" to (sub.daysLeft <= 3)
+            }
+            else -> null
+        }
+    }
+
+    fun jumpToFilter(targetMode: Int) {
+        filterMode = targetMode
+        scope.launch { listState.animateScrollToItem(1) }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = isLoadingCommitment,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        // 1. 筛选胶囊行（全圆角 32dp，支持横向轻滑避免小屏换行，选中反色 inverseBg / onInverse）
-        item(key = "filter_pills") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val viewportHeight = maxHeight
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 48.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                val tabs = listOf(
-                    "全部" to null,
-                    "白条·月付" to creditBills.size,
-                    "朋友借账" to friendLoans.size,
-                    "话费" to phonePlans.size,
-                    "会员" to subscriptions.size
-                )
-                tabs.forEachIndexed { idx, (lbl, cnt) ->
-                    val active = filterMode == idx
-                    Box(
+                // 0. 首屏全屏大呼吸感仪表盘（与首页布局节奏完全一致：月度应付 Hero + 构成条 + 三列指标 + 双段分组卡片 + 底部上滑引导）
+                item(key = "subs_first_screen") {
+                    val hasTopNotice = loadingMessage != null || isLoadingCommitment
+                    Column(
                         modifier = Modifier
-                            .height(32.dp)
-                            .clip(CircleShape)
-                            .background(if (active) sem.inverseBg else sem.cardBg)
-                            .border(
-                                width = if (active) 0.dp else 0.75.dp,
-                                color = if (active) Color.Transparent else sem.border,
-                                shape = CircleShape
-                            )
-                            .clickable { filterMode = idx }
-                            .padding(horizontal = 11.dp),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .heightIn(min = viewportHeight)
+                            .padding(top = if (hasTopNotice) 12.dp else 20.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = lbl,
-                                style = PulseType.tab,
-                                color = if (active) sem.onInverse else sem.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            if (cnt != null) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // 顶部紧凑状态区（多条提示 8dp 紧邻排列，无空行）
+                            if (hasTopNotice) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (loadingMessage != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(sem.selectedBg)
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            SeverityGlyph(LedgerSeverity.Ok, glyphSize = 8.dp)
+                                            Text(
+                                                text = loadingMessage!!,
+                                                style = PulseType.label,
+                                                color = sem.onAccentContainer,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (isLoadingCommitment) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(sem.cardBg)
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            SeverityGlyph(LedgerSeverity.Ok, glyphSize = 8.dp)
+                                            Text(
+                                                text = "正在同步${commitmentMonthNum}月应付账单与会员状态...",
+                                                style = PulseType.label,
+                                                color = sem.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(26.dp))
+                            }
+
+                            // 1. 裸落地面 Hero（月度应付总计 + 切月胶囊 + 构成色带 + 三列核心 KPI）
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "${commitmentMonthNum}月应付总计",
+                                            style = PulseType.meta,
+                                            color = sem.textMuted,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                        PulseStatusPill(text = commitmentRelHint, tone = PulsePillTone.Neutral)
+                                    }
+
+                                    // 右上角紧凑切月胶囊：< 11月 >
+                                    val monthSwitchShape = RoundedCornerShape(10.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(monthSwitchShape)
+                                            .background(sem.cardBg)
+                                            .border(BorderStroke(0.75.dp, sem.border), monthSwitchShape)
+                                            .padding(horizontal = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        IconButton(
+                                            onClick = { onShiftCommitmentMonth(-1) },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                LedgerIcons.ChevronLeft,
+                                                contentDescription = "上个月",
+                                                tint = sem.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = formatCompactMonthBadge(commitmentYm, currentYm),
+                                            style = PulseType.tab,
+                                            color = sem.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable(enabled = commitmentYm != currentYm) { onResetCommitmentMonth() }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                        IconButton(
+                                            onClick = { onShiftCommitmentMonth(1) },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                LedgerIcons.ChevronRight,
+                                                contentDescription = "下个月",
+                                                tint = sem.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(14.dp))
+                                PulseAmountText(
+                                    cents = activeCommitmentSummary.totalDueCents,
+                                    style = PulseType.amountHero,
+                                    color = if (activeCommitmentSummary.totalDueCents > 0L) sem.textPrimary else sem.textMuted,
+                                    quietCents = true
+                                )
+                                Spacer(Modifier.height(10.dp))
                                 Text(
-                                    text = "$cnt",
-                                    style = PulseType.caption,
-                                    color = if (active) sem.onInverse.copy(alpha = 0.75f) else sem.textMuted,
+                                    text = if (activeCommitmentSummary.itemCount > 0) {
+                                        "共 ${activeCommitmentSummary.itemCount} 项待付 · 涵盖 ${nonZeroBreakdown.size} 类周期与信用账单"
+                                    } else {
+                                        "${commitmentMonthNum}月暂无已排期待付 · 点右上角箭头可预览下月"
+                                    },
+                                    style = PulseType.meta,
+                                    color = sem.textMuted,
                                     maxLines = 1,
-                                    softWrap = false
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                Spacer(Modifier.height(30.dp))
+                                // 应付构成色带条 + 图腾摘要（视觉与首页预算进度条呼应）
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (nonZeroBreakdown.isNotEmpty()) "${commitmentMonthNum}月应付构成" else "账单构成",
+                                            style = PulseType.label,
+                                            color = sem.textSecondary
+                                        )
+                                        Text(
+                                            text = "管理中 $totalManagedCount 项 · 续费 $plannedCount 项",
+                                            style = PulseType.label,
+                                            color = sem.textMuted
+                                        )
+                                    }
+
+                                    // 8dp 多段构成色带条
+                                    val barTotal = activeCommitmentSummary.totalDueCents.coerceAtLeast(1L)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(CircleShape)
+                                            .background(sem.raisedBg),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        if (nonZeroBreakdown.isNotEmpty()) {
+                                            nonZeroBreakdown.forEach { b ->
+                                                val segColor = when (b.type) {
+                                                    "credit_bill" -> sem.dangerText
+                                                    "friend_loan" -> sem.warnText
+                                                    "phone_plan" -> sem.successText
+                                                    "subscription" -> sem.accent
+                                                    else -> sem.custodyText
+                                                }
+                                                val w = (b.amountCents.toFloat() / barTotal.toFloat()).coerceAtLeast(0.04f)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(w)
+                                                        .fillMaxHeight()
+                                                        .background(segColor)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (nonZeroBreakdown.isNotEmpty()) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            nonZeroBreakdown.forEach { b ->
+                                                val dotColor = when (b.type) {
+                                                    "credit_bill" -> sem.dangerText
+                                                    "friend_loan" -> sem.warnText
+                                                    "phone_plan" -> sem.successText
+                                                    "subscription" -> sem.accent
+                                                    else -> sem.custodyText
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(dotColor)
+                                                    )
+                                                    Text(
+                                                        text = b.label,
+                                                        style = PulseType.label,
+                                                        color = sem.textMuted,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                    Text(
+                                                        text = formatMoneyYuan(b.amountCents),
+                                                        style = PulseType.label,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sem.textPrimary,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(34.dp))
+                                // 底部三列核心指标（与首页三列完全同节奏，点击直接筛选并滚至下方清单）
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Column(
+                                        modifier = Modifier.clickable {
+                                            val target = if (totalCreditOutstanding <= 0L && totalFriendLoanOutstanding > 0L) 2 else 1
+                                            jumpToFilter(target)
+                                        }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            KindGlyph(LedgerKind.Owed, color = sem.textSecondary, glyphSize = 10.dp)
+                                            Text(
+                                                text = if (totalFriendLoanOutstanding > 0L) "账单待还" else "信用待还",
+                                                style = PulseType.label,
+                                                color = sem.textMuted,
+                                                maxLines = 1
+                                            )
+                                        }
+                                        Spacer(Modifier.height(7.dp))
+                                        PulseAmountText(
+                                            cents = totalCreditOutstanding + totalFriendLoanOutstanding,
+                                            style = PulseType.metric,
+                                            color = sem.textPrimary
+                                        )
+                                        if (totalFriendLoanOutstanding > 0L) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "含借账 ${formatMoneyYuan(totalFriendLoanOutstanding, whole = true)}",
+                                                style = PulseType.caption,
+                                                color = sem.textMuted,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.clickable { jumpToFilter(3) }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            KindGlyph(LedgerKind.Prepaid, color = sem.textSecondary, glyphSize = 10.dp)
+                                            Text("话费余额", style = PulseType.label, color = sem.textMuted, maxLines = 1)
+                                        }
+                                        Spacer(Modifier.height(7.dp))
+                                        PulseAmountText(cents = totalPhoneBalance, style = PulseType.metric, color = sem.textPrimary)
+                                    }
+
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        modifier = Modifier.clickable { jumpToFilter(4) }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            KindGlyph(LedgerKind.Recurring, color = sem.textSecondary, glyphSize = 10.dp)
+                                            Text("会员月均", style = PulseType.label, color = sem.textMuted, maxLines = 1)
+                                        }
+                                        Spacer(Modifier.height(7.dp))
+                                        PulseAmountText(cents = estMonthlyCents, style = PulseType.metric, color = sem.textPrimary)
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(36.dp))
+
+                            // 2. 底部双段 GroupedSurface 分组卡（与首页「本月待扣与预付 / 亲属卡余额」卡片结构 1:1 呼应）
+                            PulseGroupedSurface {
+                                // 上段：本月待付明细（原地展开，点击直达对应操作）
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .clickable {
+                                            if (activeCommitmentSummary.itemCount > 0) {
+                                                commitmentItemsExpanded = !commitmentItemsExpanded
+                                            } else {
+                                                onShiftCommitmentMonth(1)
+                                            }
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = "${commitmentMonthNum}月待付明细",
+                                            style = PulseType.rowTitle,
+                                            color = sem.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (activeCommitmentSummary.itemCount > 0) {
+                                            PulseStatusPill("${activeCommitmentSummary.itemCount} 项", PulsePillTone.Neutral)
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (activeCommitmentSummary.itemCount > 0) {
+                                            PulseAmountText(
+                                                cents = activeCommitmentSummary.totalDueCents,
+                                                style = PulseType.rowAmount,
+                                                color = sem.textPrimary
+                                            )
+                                            Icon(
+                                                imageVector = if (commitmentItemsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                                contentDescription = null,
+                                                tint = sem.textMuted,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        } else {
+                                            Text("看下月 >", style = PulseType.tab, color = sem.accent)
+                                        }
+                                    }
+                                }
+
+                                if (commitmentItemsExpanded && activeCommitmentSummary.items.isNotEmpty()) {
+                                    activeCommitmentSummary.items.forEach { item ->
+                                        PulseInsetDivider(start = 40.dp)
+                                        MonthlyCommitmentItemRow(
+                                            item = item,
+                                            onClick = {
+                                                when (item.actionTarget) {
+                                                    "credit_bill" -> {
+                                                        val target = creditBills.firstOrNull { it.id == item.refId }
+                                                        if (target != null) {
+                                                            payingCreditBill = target to commitmentYm
+                                                        } else {
+                                                            jumpToFilter(1)
+                                                        }
+                                                    }
+                                                    "friend_loan" -> {
+                                                        val target = friendLoans.firstOrNull { it.id == item.refId }
+                                                        if (target != null && !target.isPaid) {
+                                                            repayingFriendLoan = target
+                                                        } else {
+                                                            jumpToFilter(2)
+                                                        }
+                                                    }
+                                                    "phone_plan" -> {
+                                                        val target = phonePlans.firstOrNull { it.id == item.refId }
+                                                        if (target != null) {
+                                                            rechargingPhonePlan = target
+                                                        } else {
+                                                            jumpToFilter(3)
+                                                        }
+                                                    }
+                                                    "subscription" -> {
+                                                        val target = subscriptions.firstOrNull { it.id == item.refId }
+                                                        if (target != null) {
+                                                            draftDialog = SubscriptionDraft(
+                                                                editingId = target.id,
+                                                                name = target.name,
+                                                                amountCents = target.amountCents,
+                                                                priceEstimated = target.priceEstimated,
+                                                                priceSource = target.priceSource,
+                                                                billingCycle = target.billingCycle,
+                                                                expireDate = target.expireDate,
+                                                                renewMode = target.renewMode,
+                                                                renewModeNeedsChoice = false,
+                                                                planRenew = target.planRenew,
+                                                                remindDaysBefore = target.remindDaysBefore,
+                                                                category = target.category,
+                                                                owner = target.owner,
+                                                                note = target.note
+                                                            )
+                                                        } else {
+                                                            jumpToFilter(4)
+                                                        }
+                                                    }
+                                                    "recurring" -> onOpenCalendarSubTab(4)
+                                                    "planned" -> onOpenCalendarSubTab(2)
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+
+                                // 下段：近 7 天需关注（有临期时展示最紧迫摘要并支持原地展开全部；无临期时显示安心状态）
+                                if (totalWarnCount > 0) {
+                                    val isCritical = topUrgentPreview?.second == true
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 64.dp)
+                                            .clickable { dueSoonExpanded = !dueSoonExpanded }
+                                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            SeverityGlyph(
+                                                level = if (isCritical) LedgerSeverity.Critical else LedgerSeverity.Watch,
+                                                glyphSize = 10.dp
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "近期需关注",
+                                                        style = PulseType.rowTitle,
+                                                        color = sem.textPrimary,
+                                                        maxLines = 1
+                                                    )
+                                                    PulseStatusPill(
+                                                        text = "$totalWarnCount 项",
+                                                        tone = if (isCritical) PulsePillTone.Crit else PulsePillTone.Warn
+                                                    )
+                                                }
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(
+                                                    text = topUrgentPreview?.first ?: "近 7 天内有账单或会员到期",
+                                                    style = PulseType.meta,
+                                                    color = sem.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Icon(
+                                            imageVector = if (dueSoonExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            tint = sem.textMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+
+                                    if (dueSoonExpanded) {
+                                        dueSoonCredits.forEach { c ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            val lvl = if (c.isOverdue || c.daysUntilRepay <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
+                                            val rightTxt = when {
+                                                c.isOverdue -> "逾期 ${-c.daysUntilRepay} 天"
+                                                c.daysUntilRepay == 0 -> "今日还款"
+                                                else -> "${c.daysUntilRepay} 天"
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(sem.subCardBg.copy(alpha = 0.45f))
+                                                    .clickable { payingCreditBill = c to c.nextBillYm }
+                                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                SeverityGlyph(lvl, glyphSize = 10.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(c.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("下期应还 ${formatMoneyYuan(c.nextBillAmountCents)} · ${c.nextRepayDate.takeLast(5)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
+                                                }
+                                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
+                                            }
+                                        }
+                                        dueSoonFriendLoans.forEach { loan ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            val lvl = if (loan.isOverdue || loan.daysUntilDue <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
+                                            val rightTxt = when {
+                                                loan.isOverdue -> "逾期 ${-loan.daysUntilDue} 天"
+                                                loan.daysUntilDue == 0 -> "今日归还"
+                                                else -> "${loan.daysUntilDue} 天"
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(sem.subCardBg.copy(alpha = 0.45f))
+                                                    .clickable { repayingFriendLoan = loan }
+                                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                SeverityGlyph(lvl, glyphSize = 10.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "还 ${loan.friendName}" + if (loan.title.isNotBlank()) " · ${loan.title}" else "",
+                                                        style = PulseType.rowTitle,
+                                                        color = sem.textPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "朋友借账 ${formatMoneyYuan(loan.amountCents)} · ${loan.dueDate.takeLast(5).ifBlank { loan.dueYm }}",
+                                                        style = PulseType.meta,
+                                                        color = sem.textMuted,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
+                                            }
+                                        }
+                                        dueSoonPhones.forEach { p ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            val lvl = if (p.isOverdue || p.balanceAfterNextBillCents < 0L || p.daysUntilRecharge <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
+                                            val rightTxt = when {
+                                                p.isOverdue -> "已欠费"
+                                                p.daysUntilRecharge <= 0 -> "需充值"
+                                                else -> "${p.daysUntilRecharge} 天"
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(sem.subCardBg.copy(alpha = 0.45f))
+                                                    .clickable { rechargingPhonePlan = p }
+                                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                SeverityGlyph(lvl, glyphSize = 10.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(p.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("余额 ${formatMoneyYuan(p.balanceCents)} · 预计充 ${formatMoneyYuan(p.rechargeAmountCents, whole = true)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
+                                                }
+                                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
+                                            }
+                                        }
+                                        dueSoonList.forEach { item ->
+                                            PulseInsetDivider(start = 40.dp)
+                                            val lvl = if (item.daysLeft <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
+                                            val rightTxt = if (item.daysLeft <= 0) "今天到期" else "${item.daysLeft} 天"
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(sem.subCardBg.copy(alpha = 0.45f))
+                                                    .clickable {
+                                                        expandedSubId = item.id
+                                                        jumpToFilter(4)
+                                                    }
+                                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                SeverityGlyph(lvl, glyphSize = 10.dp)
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(item.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${item.expireDate.takeLast(5)} 到期 · ${if (item.renewMode == "auto") "自动续费" else "手动续费"}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
+                                                }
+                                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 64.dp)
+                                            .clickable { jumpToFilter(0) }
+                                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            SeverityGlyph(LedgerSeverity.Ok, glyphSize = 10.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "近 7 天无临期账单",
+                                                    style = PulseType.rowTitle,
+                                                    color = sem.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(
+                                                    text = "信用还款、话费续航与会员续费均正常",
+                                                    style = PulseType.meta,
+                                                    color = sem.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("查看全部", style = PulseType.tab, color = sem.accent)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 首屏底部轻量上滑引导（点击平滑滚动到下方分类与清单区）
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 20.dp, bottom = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        scope.launch { listState.animateScrollToItem(1) }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "下滑查看清单",
+                                    tint = sem.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "上滑查看全部账单与会员（$totalManagedCount 项）· 分类筛选",
+                                    style = PulseType.label,
+                                    color = sem.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // 1.5 「全部」大类顶部：本月/下月全量应付汇总块（右上角切月，块内原地展开各项待付明细）
-        if (filterMode == 0) {
-            item(key = "monthly_commitment_summary") {
-                MonthlyCommitmentSummaryCard(
-                    ym = commitmentYm,
-                    summary = activeCommitmentSummary,
-                    isLoading = isLoadingCommitment,
-                    onShiftMonth = onShiftCommitmentMonth,
-                    onResetCurrentMonth = onResetCommitmentMonth,
-                    onClickItem = { item ->
-                        when (item.actionTarget) {
-                            "credit_bill" -> {
-                                val target = creditBills.firstOrNull { it.id == item.refId }
-                                if (target != null) {
-                                    payingCreditBill = target to commitmentYm
-                                } else {
-                                    filterMode = 1
-                                }
-                            }
-                            "friend_loan" -> {
-                                val target = friendLoans.firstOrNull { it.id == item.refId }
-                                if (target != null && !target.isPaid) {
-                                    repayingFriendLoan = target
-                                } else {
-                                    filterMode = 2
-                                }
-                            }
-                            "phone_plan" -> {
-                                val target = phonePlans.firstOrNull { it.id == item.refId }
-                                if (target != null) {
-                                    rechargingPhonePlan = target
-                                } else {
-                                    filterMode = 3
-                                }
-                            }
-                            "subscription" -> {
-                                val target = subscriptions.firstOrNull { it.id == item.refId }
-                                if (target != null) {
-                                    draftDialog = SubscriptionDraft(
-                                        editingId = target.id,
-                                        name = target.name,
-                                        amountCents = target.amountCents,
-                                        priceEstimated = target.priceEstimated,
-                                        priceSource = target.priceSource,
-                                        billingCycle = target.billingCycle,
-                                        expireDate = target.expireDate,
-                                        renewMode = target.renewMode,
-                                        renewModeNeedsChoice = false,
-                                        planRenew = target.planRenew,
-                                        remindDaysBefore = target.remindDaysBefore,
-                                        category = target.category,
-                                        owner = target.owner,
-                                        note = target.note
-                                    )
-                                } else {
-                                    filterMode = 4
-                                }
-                            }
-                            "recurring" -> onOpenCalendarSubTab(4)
-                            "planned" -> onOpenCalendarSubTab(2)
-                        }
-                    }
-                )
-            }
-        }
-
-        // 2. 地面三栏概览（无外框，全部墨色数值 + 形状图腾，绝不误用主题色）
-        item(key = "top_kpi_summary") {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top
-                ) {
+                // 1. 下滑区顶部：细分隔标题 + 筛选胶囊行（全圆角 32dp，支持横向轻滑）
+                item(key = "filter_pills") {
                     Column(
-                        modifier = Modifier.clickable {
-                            filterMode = when {
-                                filterMode == 1 || filterMode == 2 -> 0
-                                totalCreditOutstanding <= 0L && totalFriendLoanOutstanding > 0L -> 2
-                                else -> 1
-                            }
-                        },
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            KindGlyph(LedgerKind.Owed, color = sem.textSecondary, glyphSize = 10.dp)
-                            Text(
-                                text = if (totalFriendLoanOutstanding > 0L) "账单待还" else "信用待还",
-                                style = PulseType.label,
-                                color = sem.textMuted,
-                                maxLines = 1
-                            )
-                        }
-                        PulseAmountText(
-                            cents = totalCreditOutstanding + totalFriendLoanOutstanding,
-                            style = PulseType.title,
-                            color = sem.textPrimary
-                        )
-                        if (totalFriendLoanOutstanding > 0L) {
-                            Text(
-                                text = "含借账 ${formatMoneyYuan(totalFriendLoanOutstanding, whole = true)}",
-                                style = PulseType.caption,
-                                color = sem.textMuted,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                    Column(
-                        modifier = Modifier.clickable { filterMode = if (filterMode == 3) 0 else 3 },
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            KindGlyph(LedgerKind.Prepaid, color = sem.textSecondary, glyphSize = 10.dp)
-                            Text("话费余额", style = PulseType.label, color = sem.textMuted, maxLines = 1)
-                        }
-                        PulseAmountText(cents = totalPhoneBalance, style = PulseType.title, color = sem.textPrimary)
-                    }
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        modifier = Modifier.clickable { filterMode = if (filterMode == 4) 0 else 4 },
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            KindGlyph(LedgerKind.Recurring, color = sem.textSecondary, glyphSize = 10.dp)
-                            Text("会员月均", style = PulseType.label, color = sem.textMuted, maxLines = 1)
-                        }
-                        PulseAmountText(cents = estMonthlyCents, style = PulseType.title, color = sem.textPrimary)
-                    }
-                }
-
-                if (loadingMessage != null) {
-                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(sem.selectedBg)
-                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            text = loadingMessage!!,
-                            style = PulseType.label,
-                            color = sem.onAccentContainer
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3. 近 7 天需关注（无叠层预警底色/无左侧红轨：白底 GroupedSurface + 紧急度图腾 + 仅剩余天数着色）
-        val totalWarnCount = dueSoonCredits.size + dueSoonFriendLoans.size + dueSoonPhones.size + dueSoonList.size
-        if (filterMode == 0 && totalWarnCount > 0) {
-            item(key = "warn_banner") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulseSectionHeader(title = "近期需关注", count = totalWarnCount)
-                    PulseGroupedSurface {
-                        var rowIndex = 0
-                        dueSoonCredits.forEach { c ->
-                            if (rowIndex++ > 0) PulseInsetDivider(start = 40.dp)
-                            val lvl = if (c.isOverdue || c.daysUntilRepay <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
-                            val rightTxt = when {
-                                c.isOverdue -> "逾期 ${-c.daysUntilRepay} 天"
-                                c.daysUntilRepay == 0 -> "今日还款"
-                                else -> "${c.daysUntilRepay} 天"
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { payingCreditBill = c to c.nextBillYm }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SeverityGlyph(lvl, glyphSize = 10.dp)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(c.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("下期应还 ${formatMoneyYuan(c.nextBillAmountCents)} · ${c.nextRepayDate.takeLast(5)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
-                                }
-                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.75.dp, color = sem.divider)
+                            Text("分类与清单", style = PulseType.caption, color = sem.faint)
+                            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.75.dp, color = sem.divider)
                         }
-                        dueSoonFriendLoans.forEach { loan ->
-                            if (rowIndex++ > 0) PulseInsetDivider(start = 40.dp)
-                            val lvl = if (loan.isOverdue || loan.daysUntilDue <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
-                            val rightTxt = when {
-                                loan.isOverdue -> "逾期 ${-loan.daysUntilDue} 天"
-                                loan.daysUntilDue == 0 -> "今日归还"
-                                else -> "${loan.daysUntilDue} 天"
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { repayingFriendLoan = loan }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SeverityGlyph(lvl, glyphSize = 10.dp)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "还 ${loan.friendName}" + if (loan.title.isNotBlank()) " · ${loan.title}" else "",
-                                        style = PulseType.rowTitle,
-                                        color = sem.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "朋友借账 ${formatMoneyYuan(loan.amountCents)} · ${loan.dueDate.takeLast(5).ifBlank { loan.dueYm }}",
-                                        style = PulseType.meta,
-                                        color = sem.textMuted,
-                                        maxLines = 1
-                                    )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val tabs = listOf(
+                                "全部" to null,
+                                "白条·月付" to creditBills.size,
+                                "朋友借账" to friendLoans.size,
+                                "话费" to phonePlans.size,
+                                "会员" to subscriptions.size
+                            )
+                            tabs.forEachIndexed { idx, (lbl, cnt) ->
+                                val active = filterMode == idx
+                                Box(
+                                    modifier = Modifier
+                                        .height(32.dp)
+                                        .clip(CircleShape)
+                                        .background(if (active) sem.inverseBg else sem.cardBg)
+                                        .border(
+                                            width = if (active) 0.dp else 0.75.dp,
+                                            color = if (active) Color.Transparent else sem.border,
+                                            shape = CircleShape
+                                        )
+                                        .clickable { filterMode = idx }
+                                        .padding(horizontal = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = lbl,
+                                            style = PulseType.tab,
+                                            color = if (active) sem.onInverse else sem.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                        if (cnt != null) {
+                                            Text(
+                                                text = "$cnt",
+                                                style = PulseType.caption,
+                                                color = if (active) sem.onInverse.copy(alpha = 0.75f) else sem.textMuted,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
                                 }
-                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
-                            }
-                        }
-                        dueSoonPhones.forEach { p ->
-                            if (rowIndex++ > 0) PulseInsetDivider(start = 40.dp)
-                            val lvl = if (p.isOverdue || p.balanceAfterNextBillCents < 0L || p.daysUntilRecharge <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
-                            val rightTxt = when {
-                                p.isOverdue -> "已欠费"
-                                p.daysUntilRecharge <= 0 -> "需充值"
-                                else -> "${p.daysUntilRecharge} 天"
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { rechargingPhonePlan = p }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SeverityGlyph(lvl, glyphSize = 10.dp)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(p.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("余额 ${formatMoneyYuan(p.balanceCents)} · 预计充 ${formatMoneyYuan(p.rechargeAmountCents, whole = true)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
-                                }
-                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
-                            }
-                        }
-                        dueSoonList.forEach { item ->
-                            if (rowIndex++ > 0) PulseInsetDivider(start = 40.dp)
-                            val lvl = if (item.daysLeft <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
-                            val rightTxt = if (item.daysLeft <= 0) "今天到期" else "${item.daysLeft} 天"
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { filterMode = 4; expandedSubId = item.id }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SeverityGlyph(lvl, glyphSize = 10.dp)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(item.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${item.expireDate.takeLast(5)} 到期 · ${if (item.renewMode == "auto") "自动续费" else "手动续费"}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
-                                }
-                                Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
                             }
                         }
                     }
                 }
-            }
-        }
 
         // 4. 白条与信用账单区块
         if (filterMode == 0 || filterMode == 1) {
@@ -859,6 +1372,8 @@ fun SubscriptionsTab(
                         }
                     }
                 }
+            }
+        }
             }
         }
     }

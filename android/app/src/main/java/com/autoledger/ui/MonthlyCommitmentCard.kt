@@ -44,20 +44,20 @@ import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.RecurringRuleItem
 import com.autoledger.data.SubscriptionItem
 
-private fun itemTypeToKind(itemType: String): LedgerKind = when (itemType) {
+internal fun itemTypeToKind(itemType: String): LedgerKind = when (itemType) {
     "credit_bill", "friend_loan" -> LedgerKind.Owed
     "phone_plan" -> LedgerKind.Prepaid
     "planned" -> LedgerKind.Planned
     else -> LedgerKind.Recurring
 }
 
-private fun formatCompactMonthBadge(ym: String, currentYm: String): String {
+internal fun formatCompactMonthBadge(ym: String, currentYm: String): String {
     val (ty, tm, _) = OverviewParser.parseYmInfo(ym)
     val (cy, _, _) = OverviewParser.parseYmInfo(currentYm)
     return if (ty == cy) "${tm}月" else "${ty % 100}年${tm}月"
 }
 
-private fun relativeMonthHint(ym: String, currentYm: String): String = when (ym) {
+internal fun relativeMonthHint(ym: String, currentYm: String): String = when (ym) {
     currentYm -> "本月"
     OverviewParser.shiftYm(currentYm, 1) -> "下月"
     OverviewParser.shiftYm(currentYm, -1) -> "上月"
@@ -426,53 +426,62 @@ fun MonthlyCommitmentSummaryCard(
         if (expanded && summary.items.isNotEmpty()) {
             summary.items.forEach { item ->
                 PulseInsetDivider(start = 40.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 54.dp)
-                        .background(sem.subCardBg.copy(alpha = 0.45f))
-                        .clickable { onClickItem(item) }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    KindGlyph(kind = itemTypeToKind(item.itemType), color = sem.textSecondary, glyphSize = 12.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = item.name,
-                                style = PulseType.rowTitle,
-                                color = sem.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            PulseStatusPill(text = item.typeLabel, tone = PulsePillTone.Neutral)
-                        }
-                        Text(
-                            text = buildString {
-                                if (item.dueLabel.isNotBlank()) append(item.dueLabel)
-                                if (item.subtitle.isNotBlank()) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append(item.subtitle)
-                                }
-                            },
-                            style = PulseType.meta,
-                            color = sem.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    PulseAmountText(cents = item.amountCents, style = PulseType.rowAmount, color = sem.textPrimary)
-                }
+                MonthlyCommitmentItemRow(item = item, onClick = { onClickItem(item) })
             }
         }
+    }
+}
+
+@Composable
+internal fun MonthlyCommitmentItemRow(
+    item: MonthlyCommitmentItem,
+    onClick: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .background(sem.subCardBg.copy(alpha = 0.45f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        KindGlyph(kind = itemTypeToKind(item.itemType), color = sem.textSecondary, glyphSize = 12.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = item.name,
+                    style = PulseType.rowTitle,
+                    color = sem.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                PulseStatusPill(text = item.typeLabel, tone = PulsePillTone.Neutral)
+            }
+            Text(
+                text = buildString {
+                    if (item.dueLabel.isNotBlank()) append(item.dueLabel)
+                    if (item.subtitle.isNotBlank()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(item.subtitle)
+                    }
+                },
+                style = PulseType.meta,
+                color = sem.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        PulseAmountText(cents = item.amountCents, style = PulseType.rowAmount, color = sem.textPrimary)
     }
 }

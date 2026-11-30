@@ -199,9 +199,9 @@ fun SeverityGlyph(level: LedgerSeverity, modifier: Modifier = Modifier, glyphSiz
 
 /**
  * 双段斜线预算进度条：
- * - 实心段 = 已花费
- * - 45° 斜线阴影段 = 已承诺待扣（不再误用警告色）
- * - 2×14dp 墨色竖线 = 今日月进度刻度
+ * - 未超支（spent + due ≤ 100%）：实心段 = 已花费，45° 斜线阴影段 = 已承诺待扣，2×14dp 白色竖线 = 今日月进度刻度；
+ * - 已超支（spent + due > 100%）：整体按实际占比缩放，白色竖线自动转为 100% 预算基准线，
+ *   左侧 0~100% 用主题色表示预算额度已用满，右侧超出 100% 的部分按实际超支比例延伸出红色进度条（同样区分实心已花与斜线待扣）。
  */
 @Composable
 fun PulseBudgetMeter(
@@ -214,38 +214,77 @@ fun PulseBudgetMeter(
     val sem = LocalLedgerColors.current
     val track = sem.subCardBg
     val tick = sem.textPrimary
+    val safeSpent = spent.coerceAtLeast(0f)
+    val safeDue = due.coerceAtLeast(0f)
+    val total = safeSpent + safeDue
+    val isOver = total > 1f
+    val withinColor = if (isOver && tone == sem.dangerText) sem.accent else tone
+    val overColor = sem.dangerText
+
     Canvas(
         modifier
             .fillMaxWidth()
-            .height(if (pace != null) 14.dp else 8.dp)
+            .height(if (pace != null || isOver) 14.dp else 8.dp)
     ) {
         val h = 8.dp.toPx()
         val top = (size.height - h) / 2f
         val w = size.width
         val r = CornerRadius(h / 2f)
-        val s = spent.coerceIn(0f, 1f)
-        val sW = w * s
-        val dW = w * due.coerceIn(0f, (1f - s).coerceAtLeast(0f))
         val trackPath = Path().apply { addRoundRect(RoundRect(0f, top, w, top + h, r)) }
-        clipPath(trackPath) {
-            drawRect(track, Offset(0f, top), Size(w, h))
-            if (sW > 0f) drawRect(tone, Offset(0f, top), Size(sW, h))
-            if (dW > 0f) {
-                drawRect(tone.copy(alpha = 0.18f), Offset(sW, top), Size(dW, h))
-                clipRect(sW, top, sW + dW, top + h) {
-                    val step = 4.5.dp.toPx()
-                    val stroke = 1.5.dp.toPx()
-                    var x = sW - h
-                    while (x < sW + dW) {
-                        drawLine(tone, Offset(x, top + h), Offset(x + h, top), stroke)
-                        x += step
-                    }
+
+        fun drawHatched(startX: Float, widthPx: Float, color: Color) {
+            if (widthPx <= 0.5f) return
+            drawRect(color.copy(alpha = 0.20f), Offset(startX, top), Size(widthPx, h))
+            clipRect(startX, top, startX + widthPx, top + h) {
+                val step = 4.5.dp.toPx()
+                val stroke = 1.5.dp.toPx()
+                var x = startX - h
+                while (x < startX + widthPx) {
+                    drawLine(color, Offset(x, top + h), Offset(x + h, top), stroke)
+                    x += step
                 }
             }
         }
-        pace?.let { p ->
-            val x = (w * p.coerceIn(0.01f, 0.99f))
-            drawLine(tick, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx(), cap = StrokeCap.Round)
+
+        if (!isOver) {
+            val s = safeSpent.coerceIn(0f, 1f)
+            val sW = w * s
+            val dW = w * safeDue.coerceIn(0f, (1f - s).coerceAtLeast(0f))
+            clipPath(trackPath) {
+                drawRect(track, Offset(0f, top), Size(w, h))
+                if (sW > 0f) drawRect(tone, Offset(0f, top), Size(sW, h))
+                drawHatched(sW, dW, tone)
+            }
+            pace?.let { p ->
+                val x = (w * p.coerceIn(0.01f, 0.99f))
+                drawLine(tick, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx(), cap = StrokeCap.Round)
+            }
+        } else {
+            val scale = total.coerceAtMost(5f)
+            val minBudgetX = w * 0.20f
+            val maxBudgetX = (w - 4.dp.toPx()).coerceAtLeast(minBudgetX)
+            val budgetX = (w * (1f / scale)).coerceIn(minBudgetX, maxBudgetX)
+            val overWidth = (w - budgetX).coerceAtLeast(0f)
+            val overTotal = (total - 1f).coerceAtLeast(0.0001f)
+
+            val withinSpentW = budgetX * safeSpent.coerceAtMost(1f)
+            val withinDueW = (budgetX - withinSpentW).coerceAtLeast(0f)
+
+            val overSpentRatio = ((safeSpent - 1f).coerceAtLeast(0f) / overTotal).coerceIn(0f, 1f)
+            val overSpentW = overWidth * overSpentRatio
+            val overDueW = (overWidth - overSpentW).coerceAtLeast(0f)
+
+            clipPath(trackPath) {
+                drawRect(track, Offset(0f, top), Size(w, h))
+                // 0% ~ 100% 预算内：主题色（实心已花 + 斜线待扣）
+                if (withinSpentW > 0.5f) drawRect(withinColor, Offset(0f, top), Size(withinSpentW, h))
+                drawHatched(withinSpentW, withinDueW, withinColor)
+                // > 100% 超支段：白色基准线右侧按实际超支比例延伸红色条（实心已超 + 斜线待扣超支）
+                if (overSpentW > 0.5f) drawRect(overColor, Offset(budgetX, top), Size(overSpentW, h))
+                drawHatched(budgetX + overSpentW, overDueW, overColor)
+            }
+            // 白色竖线作为 100% 预算基准线
+            drawLine(tick, Offset(budgetX, 0f), Offset(budgetX, size.height), 2.dp.toPx(), cap = StrokeCap.Round)
         }
     }
 }

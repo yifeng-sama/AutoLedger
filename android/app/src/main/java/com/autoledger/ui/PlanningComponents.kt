@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import com.autoledger.data.BudgetPlanData
 import com.autoledger.data.OverviewParser
 import com.autoledger.data.PlannedExpenseItem
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -124,9 +125,22 @@ fun BudgetPlanSection(
             }
         } else {
             item {
+                val isNext = planYm == nextYm
                 val totalPrev = budgetPlan?.totalPrevSpentCents ?: 0L
                 val totalSug = budgetPlan?.totalSuggestedCents ?: 0L
                 val totalPlanned = budgetPlan?.totalPlannedCents ?: 0L
+                val totalSpent = budgetPlan?.totalCurrentSpentCents ?: 0L
+                val totalPre = budgetPlan?.totalPrechargeCents ?: 0L
+                val totalProjected = budgetPlan?.totalProjectedCents ?: (totalSpent + totalPre)
+                val (ymYear, ymMonth, daysInMonth) = remember(planYm) { OverviewParser.parseYmInfo(planYm) }
+                val todayCal = remember { Calendar.getInstance() }
+                val isCurrentMonth = todayCal.get(Calendar.YEAR) == ymYear && (todayCal.get(Calendar.MONTH) + 1) == ymMonth
+                val paceFrac: Float? = if (isCurrentMonth) {
+                    todayCal.get(Calendar.DAY_OF_MONTH).coerceIn(1, daysInMonth).toFloat() / daysInMonth.toFloat()
+                } else {
+                    null
+                }
+
                 PulseGroupedSurface {
                     // 表头仅出现一次
                     Row(
@@ -143,82 +157,220 @@ fun BudgetPlanSection(
                     }
                     groups.forEachIndexed { idx, g ->
                         if (idx > 0) HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
-                        Row(
+                        val hasPlan = g.plannedBudgetCents > 0L
+                        val targetCents = if (hasPlan) g.plannedBudgetCents else g.suggestedBudgetCents
+                        val hasTarget = targetCents > 0L
+                        val spentCents = g.currentSpentCents
+                        val dueCents = g.prechargeCents
+                        val usedCents = g.projectedCents
+                        val spentFrac = when {
+                            hasTarget -> spentCents.toFloat() / targetCents.toFloat()
+                            spentCents > 0L -> 1f
+                            else -> 0f
+                        }
+                        val dueFrac = when {
+                            hasTarget -> dueCents.toFloat() / targetCents.toFloat()
+                            spentCents == 0L && dueCents > 0L -> 1f
+                            else -> 0f
+                        }
+                        val isOver = hasTarget && usedCents > targetCents
+                        val isWarn = hasTarget && !isOver && usedCents * 10L >= targetCents * 9L
+                        val pct = if (hasTarget) ((usedCents.toDouble() * 100.0) / targetCents.toDouble()).roundToLong() else 0L
+                        val barTone = when {
+                            isOver -> sem.dangerText
+                            isWarn || (!hasTarget && usedCents > 0L) -> sem.warnText
+                            else -> sem.accent
+                        }
+                        val leftCaption = if (isNext) {
+                            if (dueCents > 0L) "已锁定待扣 ${formatMoneyYuan(dueCents, whole = true)}" else "下月暂未占用"
+                        } else {
+                            buildString {
+                                append("已花 ${formatMoneyYuan(spentCents, whole = true)}")
+                                if (dueCents > 0L) append(" · 待扣 ${formatMoneyYuan(dueCents, whole = true)}")
+                            }
+                        }
+                        val rightCaption = when {
+                            !hasTarget -> if (usedCents > 0L) "未设预算" else "暂未设定"
+                            isOver -> "超支 ${formatMoneyYuan(usedCents - targetCents, whole = true)} (${pct}%)"
+                            hasPlan -> "剩 ${formatMoneyYuan(targetCents - usedCents, whole = true)} · ${pct}%"
+                            else -> "占建议 ${pct}%"
+                        }
+
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { showEditDialog = true }
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
                             Row(
-                                modifier = Modifier.weight(1.3f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(7.dp)
-                                        .height(7.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(groupKeyColor(g.groupKey, sem.isDark))
+                                Row(
+                                    modifier = Modifier.weight(1.3f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(7.dp)
+                                            .height(7.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(groupKeyColor(g.groupKey, sem.isDark))
+                                    )
+                                    Text(
+                                        text = g.shortLabel,
+                                        style = PulseType.body,
+                                        fontWeight = FontWeight.Medium,
+                                        color = sem.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = formatMoneyYuan(g.prevSpentCents, whole = true),
+                                    style = PulseType.body,
+                                    color = sem.textMuted,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 Text(
-                                    text = g.shortLabel,
+                                    text = formatMoneyYuan(g.suggestedBudgetCents, whole = true),
                                     style = PulseType.body,
-                                    fontWeight = FontWeight.Medium,
-                                    color = sem.textPrimary,
+                                    color = sem.textSecondary,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = if (g.plannedBudgetCents > 0L) formatMoneyYuan(g.plannedBudgetCents, whole = true) else "未设",
+                                    style = PulseType.body,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sem.accent,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            PulseBudgetMeter(
+                                spent = spentFrac,
+                                due = dueFrac,
+                                pace = null,
+                                tone = barTone
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = leftCaption,
+                                    style = PulseType.caption,
+                                    color = sem.textMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Text(
+                                    text = rightCaption,
+                                    style = PulseType.caption,
+                                    fontWeight = if (isOver || isWarn) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = when {
+                                        isOver -> sem.dangerText
+                                        isWarn -> sem.warnText
+                                        else -> sem.textMuted
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
                             }
+                        }
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = sem.divider)
+                    val totalHasPlan = totalPlanned > 0L
+                    val totalTarget = if (totalHasPlan) totalPlanned else totalSug
+                    val totalHasTarget = totalTarget > 0L
+                    val totalSpentFrac = if (totalHasTarget) totalSpent.toFloat() / totalTarget.toFloat() else 0f
+                    val totalDueFrac = if (totalHasTarget) totalPre.toFloat() / totalTarget.toFloat() else 0f
+                    val totalOver = totalHasTarget && totalProjected > totalTarget
+                    val totalWarn = totalHasTarget && !totalOver && totalProjected * 10L >= totalTarget * 9L
+                    val totalPct = if (totalHasTarget) ((totalProjected.toDouble() * 100.0) / totalTarget.toDouble()).roundToLong() else 0L
+                    val totalTone = when {
+                        totalOver -> sem.dangerText
+                        totalWarn -> sem.warnText
+                        else -> sem.accent
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(sem.raisedBg)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("合计", style = PulseType.tab, color = sem.textPrimary, modifier = Modifier.weight(1.3f))
+                            Text(formatMoneyYuan(totalPrev, whole = true), style = PulseType.tab, color = sem.textMuted, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
+                            Text(formatMoneyYuan(totalSug, whole = true), style = PulseType.tab, color = sem.textSecondary, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
                             Text(
-                                text = formatMoneyYuan(g.prevSpentCents, whole = true),
-                                style = PulseType.body,
-                                color = sem.textMuted,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = formatMoneyYuan(g.suggestedBudgetCents, whole = true),
-                                style = PulseType.body,
-                                color = sem.textSecondary,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = if (g.plannedBudgetCents > 0L) formatMoneyYuan(g.plannedBudgetCents, whole = true) else "未设",
-                                style = PulseType.body,
-                                fontWeight = FontWeight.SemiBold,
+                                text = if (totalPlanned > 0L) formatMoneyYuan(totalPlanned, whole = true) else "未设",
+                                style = PulseType.tab,
                                 color = sem.accent,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                                maxLines = 1,
-                                softWrap = false,
                                 modifier = Modifier.weight(1f)
                             )
                         }
-                    }
-                    HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(sem.subCardBg)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("合计", style = PulseType.tab, color = sem.textPrimary, modifier = Modifier.weight(1.3f))
-                        Text(formatMoneyYuan(totalPrev, whole = true), style = PulseType.tab, color = sem.textMuted, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
-                        Text(formatMoneyYuan(totalSug, whole = true), style = PulseType.tab, color = sem.textSecondary, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
-                        Text(
-                            text = if (totalPlanned > 0L) formatMoneyYuan(totalPlanned, whole = true) else "未设",
-                            style = PulseType.tab,
-                            color = sem.accent,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            modifier = Modifier.weight(1f)
+                        PulseBudgetMeter(
+                            spent = totalSpentFrac,
+                            due = totalDueFrac,
+                            pace = paceFrac,
+                            tone = totalTone
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isNext) {
+                                    if (totalPre > 0L) "下月已锁定待扣 ${formatMoneyYuan(totalPre, whole = true)}" else "下月总预算暂未占用"
+                                } else {
+                                    buildString {
+                                        append("总已花 ${formatMoneyYuan(totalSpent, whole = true)}")
+                                        if (totalPre > 0L) append(" · 待扣 ${formatMoneyYuan(totalPre, whole = true)}")
+                                    }
+                                },
+                                style = PulseType.caption,
+                                color = sem.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    !totalHasTarget -> "未设总预算"
+                                    totalOver -> "总超支 ${formatMoneyYuan(totalProjected - totalTarget, whole = true)} (${totalPct}%)"
+                                    totalHasPlan -> "总剩 ${formatMoneyYuan(totalTarget - totalProjected, whole = true)} · ${totalPct}%"
+                                    else -> "占建议 ${totalPct}%"
+                                },
+                                style = PulseType.caption,
+                                fontWeight = if (totalOver || totalWarn) FontWeight.SemiBold else FontWeight.Medium,
+                                color = when {
+                                    totalOver -> sem.dangerText
+                                    totalWarn -> sem.warnText
+                                    else -> sem.textSecondary
+                                },
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
