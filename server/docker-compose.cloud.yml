@@ -1,0 +1,40 @@
+services:
+  auto-ledger:
+    build: .
+    container_name: auto-ledger
+    restart: unless-stopped
+    ports:
+      # 若开启下方 Caddy HTTPS，可改为 127.0.0.1；若直接用 IP + AES-256-GCM 应用层加密通道，保持 0.0.0.0 即可
+      - "${AUTO_LEDGER_BIND:-0.0.0.0}:${AUTO_LEDGER_PORT:-8765}:8765"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATA_DIR=/data
+      # 公网托管务必在 .env 中设置高强度随机密钥！
+      - API_TOKEN=${API_TOKEN:?请在 .env 中配置高强度 API_TOKEN}
+      # AES-256-GCM 账单通道应用层加密密钥（公网 IP 直连加密核心）
+      - TRANSPORT_SECRET=${TRANSPORT_SECRET:-}
+      - REQUIRE_ENCRYPTED_TRANSPORT=${REQUIRE_ENCRYPTED_TRANSPORT:-true}
+      - QQ_ONEBOT_URL=${QQ_ONEBOT_URL:-}
+    volumes:
+      - ./data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "1.0"
+
+  # 可选：启用自动免费 Let's Encrypt HTTPS（有备案域名时执行 docker compose -f docker-compose.cloud.yml --profile https up -d）
+  caddy:
+    image: caddy:2-alpine
+    container_name: auto-ledger-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    depends_on:
+      - auto-ledger

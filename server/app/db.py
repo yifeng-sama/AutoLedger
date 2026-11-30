@@ -1,0 +1,991 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
+
+from .auth import generate_session_token, hash_password
+
+DEFAULT_ADMIN_USERNAME = os.environ.get("DEFAULT_ADMIN_USERNAME", "admin")
+DEFAULT_ADMIN_INITIAL_PASSWORD = os.environ.get("DEFAULT_ADMIN_PASSWORD", "changeme123456")
+
+DEFAULT_SETTINGS: Dict[str, str] = {
+    "llm_enabled": "false",
+    "llm_base_url": "https://api.deepseek.com/v1",
+    "llm_api_key": "",
+    "llm_model": "deepseek-flash",
+    "llm_vision_model": "deepseek-flash",
+    "qq_bot_enabled": "false",
+    "qq_onebot_url": os.environ.get("QQ_ONEBOT_URL", ""),
+    "qq_onebot_token": "",
+    "qq_target_type": "private",
+    "qq_target_id": "",
+    "qq_notify_on_record": "false",
+    "qq_daily_report_enabled": "true",
+    "qq_daily_report_time": "22:00",
+    "dedup_window_seconds": "180",
+    "last_daily_report_date": "",
+    "last_sub_remind_date": "",
+    "monthly_budget_cents": "0",
+    "custody_name": "亲属卡/代管",
+    "registration_invite_code": os.environ.get("INVITE_CODE", "changeme-invite"),
+}
+
+
+class Database:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _init_schema(self) -> None:
+        now = int(time.time() * 1000)
+        with self.connection() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    monthly_budget_cents INTEGER NOT NULL DEFAULT 0,
+                    custody_name TEXT NOT NULL DEFAULT '亲属卡/代管',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    token TEXT NOT NULL UNIQUE,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_token ON user_sessions(token);
+
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    client_event_id TEXT NOT NULL UNIQUE,
+                    occurred_at INTEGER NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    direction TEXT NOT NULL DEFAULT 'expense',
+                    channel TEXT NOT NULL,
+                    payment_method TEXT NOT NULL DEFAULT '',
+                    card_last4 TEXT NOT NULL DEFAULT '',
+                    merchant TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '其他',
+                    purpose TEXT NOT NULL DEFAULT '',
+                    purpose_source TEXT NOT NULL DEFAULT 'auto',
+                    device_name TEXT NOT NULL DEFAULT 'unknown',
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    tx_kind TEXT NOT NULL DEFAULT 'normal',
+                    reimburse_status TEXT NOT NULL DEFAULT 'none',
+                    reimburse_amount_cents INTEGER NOT NULL DEFAULT 0,
+                    reimburse_note TEXT NOT NULL DEFAULT '',
+                    reimbursed_at INTEGER,
+                    merged_sources TEXT NOT NULL DEFAULT '[]',
+                    merged_event_ids TEXT NOT NULL DEFAULT '[]',
+                    is_deleted INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tx_occurred_at
+                    ON transactions(occurred_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_tx_dedup
+                    ON transactions(is_deleted, direction, amount_cents, occurred_at);
+
+                CREATE TABLE IF NOT EXISTS merchant_memory (
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    merchant_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    purpose TEXT NOT NULL DEFAULT '',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, merchant_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS recurring_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    direction TEXT NOT NULL DEFAULT 'expense',
+                    category TEXT NOT NULL DEFAULT '居家',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    day_of_month INTEGER NOT NULL,
+                    payment_method TEXT NOT NULL DEFAULT '固定账单',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_run_ym TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL DEFAULT 0,
+                    billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+                    expire_date TEXT NOT NULL,
+                    auto_renew INTEGER NOT NULL DEFAULT 1,
+                    renew_mode TEXT NOT NULL DEFAULT 'auto',
+                    plan_renew INTEGER NOT NULL DEFAULT 1,
+                    price_estimated INTEGER NOT NULL DEFAULT 0,
+                    price_source TEXT NOT NULL DEFAULT '',
+                    last_actual_amount_cents INTEGER NOT NULL DEFAULT 0,
+                    last_renewed_at INTEGER NOT NULL DEFAULT 0,
+                    remind_days_before INTEGER NOT NULL DEFAULT 5,
+                    category TEXT NOT NULL DEFAULT '娱乐',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS category_budgets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    ym TEXT NOT NULL,
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    group_key TEXT NOT NULL,
+                    budget_cents INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(user_id, ym, owner, group_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS planned_expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    title TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    group_key TEXT NOT NULL DEFAULT 'other',
+                    category TEXT NOT NULL DEFAULT '其他',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    target_ym TEXT NOT NULL,
+                    expected_date TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    auto_rollover INTEGER NOT NULL DEFAULT 1,
+                    rollover_count INTEGER NOT NULL DEFAULT 0,
+                    linked_tx_id INTEGER,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS phone_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    carrier TEXT NOT NULL DEFAULT '',
+                    phone_tail TEXT NOT NULL DEFAULT '',
+                    plan_description TEXT NOT NULL DEFAULT '',
+                    monthly_fee_cents INTEGER NOT NULL DEFAULT 0,
+                    recharge_amount_cents INTEGER NOT NULL DEFAULT 5000,
+                    balance_cents INTEGER NOT NULL DEFAULT 0,
+                    billing_day INTEGER NOT NULL DEFAULT 1,
+                    low_balance_threshold_cents INTEGER NOT NULL DEFAULT 0,
+                    remind_days_before INTEGER NOT NULL DEFAULT 5,
+                    category TEXT NOT NULL DEFAULT '居家',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_deducted_ym TEXT NOT NULL DEFAULT '',
+                    last_recharged_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS credit_bills (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    repay_day INTEGER NOT NULL DEFAULT 10,
+                    auto_repay INTEGER NOT NULL DEFAULT 0,
+                    repay_account TEXT NOT NULL DEFAULT '',
+                    credit_limit_cents INTEGER NOT NULL DEFAULT 0,
+                    available_limit_cents INTEGER NOT NULL DEFAULT 0,
+                    monthly_bills_json TEXT NOT NULL DEFAULT '[]',
+                    remind_days_before INTEGER NOT NULL DEFAULT 5,
+                    category TEXT NOT NULL DEFAULT '购物',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS friend_loans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    friend_name TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    amount_cents INTEGER NOT NULL DEFAULT 0,
+                    due_ym TEXT NOT NULL DEFAULT '',
+                    due_date TEXT NOT NULL DEFAULT '',
+                    is_paid INTEGER NOT NULL DEFAULT 0,
+                    paid_at INTEGER NOT NULL DEFAULT 0,
+                    remind_days_before INTEGER NOT NULL DEFAULT 5,
+                    category TEXT NOT NULL DEFAULT '其他',
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+
+            # 1. 无损迁移 settings 默认项
+            for k, v in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+
+            # 2. 初始化默认管理员账号（id=1），无损继承所有历史账单、会员、预算与代管设置！
+            user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if user_count == 0:
+                budget_row = conn.execute("SELECT value FROM settings WHERE key='monthly_budget_cents'").fetchone()
+                custody_row = conn.execute("SELECT value FROM settings WHERE key='custody_name'").fetchone()
+                init_budget = int(budget_row["value"] or "0") if budget_row else 0
+                init_custody = (custody_row["value"] or "亲属卡/代管") if custody_row else "亲属卡/代管"
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, username, display_name, password_hash, is_admin, is_active,
+                        monthly_budget_cents, custody_name, created_at, updated_at
+                    ) VALUES (1, ?, ?, ?, 1, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        DEFAULT_ADMIN_USERNAME,
+                        DEFAULT_ADMIN_USERNAME,
+                        hash_password(DEFAULT_ADMIN_INITIAL_PASSWORD),
+                        init_budget,
+                        init_custody,
+                        now,
+                        now,
+                    ),
+                )
+
+            # 3. 无损迁移旧版 transactions 字段（含 v1.9.0 user_id DEFAULT 1 -> 全部自动归属默认管理员！）
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+            }
+            migrations = [
+                ("user_id", "INTEGER NOT NULL DEFAULT 1"),
+                ("owner", "TEXT NOT NULL DEFAULT 'me'"),
+                ("tx_kind", "TEXT NOT NULL DEFAULT 'normal'"),
+                ("reimburse_status", "TEXT NOT NULL DEFAULT 'none'"),
+                ("reimburse_amount_cents", "INTEGER NOT NULL DEFAULT 0"),
+                ("reimburse_note", "TEXT NOT NULL DEFAULT ''"),
+                ("reimbursed_at", "INTEGER"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_def}")
+
+            # 4. 无损迁移 subscriptions / recurring_rules / planned_expenses 的 user_id
+            existing_sub_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(subscriptions)").fetchall()
+            }
+            sub_migrations = [
+                ("user_id", "INTEGER NOT NULL DEFAULT 1"),
+                ("renew_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("plan_renew", "INTEGER NOT NULL DEFAULT 1"),
+                ("price_estimated", "INTEGER NOT NULL DEFAULT 0"),
+                ("price_source", "TEXT NOT NULL DEFAULT ''"),
+                ("last_actual_amount_cents", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_renewed_at", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            added_renew_mode = "renew_mode" not in existing_sub_cols
+            for col_name, col_def in sub_migrations:
+                if col_name not in existing_sub_cols:
+                    conn.execute(f"ALTER TABLE subscriptions ADD COLUMN {col_name} {col_def}")
+            if added_renew_mode:
+                conn.execute(
+                    "UPDATE subscriptions SET renew_mode = CASE WHEN auto_renew = 1 THEN 'auto' ELSE 'manual' END, "
+                    "plan_renew = CASE WHEN auto_renew = 1 THEN 1 ELSE 0 END"
+                )
+
+            for tbl in ("recurring_rules", "planned_expenses"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if "user_id" not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+
+            # 5. 无损升级 category_budgets 唯一约束为 (user_id, ym, owner, group_key)
+            cb_cols = {row["name"] for row in conn.execute("PRAGMA table_info(category_budgets)").fetchall()}
+            if "user_id" not in cb_cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE category_budgets RENAME TO category_budgets_old;
+                    CREATE TABLE category_budgets (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL DEFAULT 1,
+                        ym TEXT NOT NULL,
+                        owner TEXT NOT NULL DEFAULT 'me',
+                        group_key TEXT NOT NULL,
+                        budget_cents INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'manual',
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(user_id, ym, owner, group_key)
+                    );
+                    INSERT INTO category_budgets (user_id, ym, owner, group_key, budget_cents, source, updated_at)
+                    SELECT 1, ym, owner, group_key, budget_cents, source, updated_at FROM category_budgets_old;
+                    DROP TABLE category_budgets_old;
+                    """
+                )
+
+            # 6. 无损升级 merchant_memory 主键为 (user_id, merchant_key)
+            mm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(merchant_memory)").fetchall()}
+            if "user_id" not in mm_cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE merchant_memory RENAME TO merchant_memory_old;
+                    CREATE TABLE merchant_memory (
+                        user_id INTEGER NOT NULL DEFAULT 1,
+                        merchant_key TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        purpose TEXT NOT NULL DEFAULT '',
+                        hit_count INTEGER NOT NULL DEFAULT 1,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (user_id, merchant_key)
+                    );
+                    INSERT INTO merchant_memory (user_id, merchant_key, category, purpose, hit_count, updated_at)
+                    SELECT 1, merchant_key, category, purpose, hit_count, updated_at FROM merchant_memory_old;
+                    DROP TABLE merchant_memory_old;
+                    """
+                )
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tx_user_owner_time ON transactions(user_id, is_deleted, owner, occurred_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tx_reimburse ON transactions(user_id, is_deleted, reimburse_status)"
+            )
+
+    @staticmethod
+    def row_to_user(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["id"] = int(d["id"])
+        d["display_name"] = (d.get("display_name") or d["username"]).strip()
+        d["is_admin"] = bool(d.get("is_admin", 0))
+        d["is_active"] = bool(d.get("is_active", 1))
+        d["monthly_budget_cents"] = int(d.get("monthly_budget_cents") or 0)
+        d["custody_name"] = (d.get("custody_name") or "亲属卡/代管").strip() or "亲属卡/代管"
+        return d
+
+    @staticmethod
+    def public_user_dict(u: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": u["id"],
+            "username": u["username"],
+            "display_name": u["display_name"],
+            "is_admin": u["is_admin"],
+            "monthly_budget_cents": u["monthly_budget_cents"],
+            "custody_name": u["custody_name"],
+            "created_at": u["created_at"],
+        }
+
+    @staticmethod
+    def row_to_tx(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["amount_yuan"] = round(d["amount_cents"] / 100.0, 2)
+        d["owner"] = d.get("owner") or "me"
+        d["tx_kind"] = d.get("tx_kind") or "normal"
+        d["reimburse_status"] = d.get("reimburse_status") or "none"
+        d["reimburse_amount_cents"] = int(d.get("reimburse_amount_cents") or 0)
+        d["reimburse_amount_yuan"] = round(d["reimburse_amount_cents"] / 100.0, 2)
+        d["reimburse_note"] = d.get("reimburse_note") or ""
+        d["is_deleted"] = bool(d["is_deleted"])
+        try:
+            d["merged_sources"] = json.loads(d.get("merged_sources") or "[]")
+        except Exception:
+            d["merged_sources"] = []
+        try:
+            d["merged_event_ids"] = json.loads(d.get("merged_event_ids") or "[]")
+        except Exception:
+            d["merged_event_ids"] = []
+        return d
+
+    @staticmethod
+    def row_to_recurring(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["amount_yuan"] = round(d["amount_cents"] / 100.0, 2)
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    @staticmethod
+    def row_to_subscription(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["amount_yuan"] = round(d["amount_cents"] / 100.0, 2)
+        renew_mode = (d.get("renew_mode") or ("auto" if d.get("auto_renew", 1) else "manual")).strip()
+        if renew_mode not in ("auto", "manual"):
+            renew_mode = "auto" if d.get("auto_renew", 1) else "manual"
+        d["renew_mode"] = renew_mode
+        d["auto_renew"] = renew_mode == "auto"
+        d["plan_renew"] = bool(d.get("plan_renew", 1 if renew_mode == "auto" else 0))
+        d["price_estimated"] = bool(d.get("price_estimated", 0))
+        d["price_source"] = d.get("price_source") or ""
+        d["last_actual_amount_cents"] = int(d.get("last_actual_amount_cents") or 0)
+        d["last_renewed_at"] = int(d.get("last_renewed_at") or 0)
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    # --- 用户与会话管理 ---
+    def get_default_admin_user(self) -> Dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE is_admin = 1 ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                row = conn.execute("SELECT * FROM users ORDER BY id ASC LIMIT 1").fetchone()
+        assert row is not None
+        return self.row_to_user(row)
+
+    def find_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self.row_to_user(row) if row else None
+
+    def find_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+                (username.strip(),),
+            ).fetchone()
+        return self.row_to_user(row) if row else None
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        display_name: str = "",
+        is_admin: bool = False,
+    ) -> Dict[str, Any]:
+        now = int(time.time() * 1000)
+        uname = username.strip()
+        dname = display_name.strip() or uname
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO users (
+                    username, display_name, password_hash, is_admin, is_active,
+                    monthly_budget_cents, custody_name, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, 0, '亲属卡/代管', ?, ?)
+                """,
+                (uname, dname, hash_password(password), 1 if is_admin else 0, now, now),
+            )
+            uid = int(cur.lastrowid)
+        u = self.find_user_by_id(uid)
+        assert u is not None
+        return u
+
+    def update_user_password(self, user_id: int, new_password: str) -> None:
+        now = int(time.time() * 1000)
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (hash_password(new_password), now, user_id),
+            )
+
+    def update_user_ledger_profile(
+        self,
+        user_id: int,
+        monthly_budget_cents: Optional[int] = None,
+        custody_name: Optional[str] = None,
+        display_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        updates: Dict[str, Any] = {}
+        if monthly_budget_cents is not None:
+            updates["monthly_budget_cents"] = max(0, int(monthly_budget_cents))
+        if custody_name is not None:
+            updates["custody_name"] = custody_name.strip()[:24] or "亲属卡/代管"
+        if display_name is not None and display_name.strip():
+            updates["display_name"] = display_name.strip()[:24]
+        if updates:
+            updates["updated_at"] = int(time.time() * 1000)
+            set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
+            with self.connection() as conn:
+                conn.execute(f"UPDATE users SET {set_sql} WHERE id = ?", list(updates.values()) + [user_id])
+        u = self.find_user_by_id(user_id)
+        assert u is not None
+        return u
+
+    def list_users_with_stats(self) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.*,
+                       (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.is_deleted = 0) AS tx_count,
+                       (SELECT COUNT(*) FROM subscriptions s WHERE s.user_id = u.id AND s.enabled = 1) AS sub_count
+                FROM users u
+                ORDER BY u.id ASC
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            u = self.public_user_dict(self.row_to_user(r))
+            u["tx_count"] = int(r["tx_count"] or 0)
+            u["sub_count"] = int(r["sub_count"] or 0)
+            out.append(u)
+        return out
+
+    def create_session(self, user_id: int, device_name: str = "") -> str:
+        tok = generate_session_token()
+        now = int(time.time() * 1000)
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO user_sessions(user_id, token, device_name, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
+                (user_id, tok, device_name.strip()[:32], now, now),
+            )
+        return tok
+
+    def resolve_session_user(self, token: str) -> Optional[Dict[str, Any]]:
+        if not token or not token.startswith("alu_"):
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.* FROM user_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token = ? AND u.is_active = 1
+                """,
+                (token,),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE user_sessions SET last_used_at = ? WHERE token = ?",
+                    (int(time.time() * 1000), token),
+                )
+        return self.row_to_user(row) if row else None
+
+    def revoke_session(self, token: str) -> None:
+        if not token:
+            return
+        with self.connection() as conn:
+            conn.execute("DELETE FROM user_sessions WHERE token = ?", (token,))
+
+    def revoke_other_sessions(self, user_id: int, keep_token: str = "") -> int:
+        """修改密码后自动吊销该账号下其他设备的旧会话令牌。"""
+        with self.connection() as conn:
+            if keep_token:
+                cur = conn.execute(
+                    "DELETE FROM user_sessions WHERE user_id = ? AND token != ?",
+                    (user_id, keep_token),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM user_sessions WHERE user_id = ?",
+                    (user_id,),
+                )
+            return int(cur.rowcount or 0)
+
+    def get_settings(self) -> Dict[str, Any]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            raw = {r["key"]: r["value"] for r in rows}
+        merged = {**DEFAULT_SETTINGS, **raw}
+        return {
+            "llm_enabled": merged["llm_enabled"].lower() == "true",
+            "llm_base_url": merged["llm_base_url"],
+            "llm_api_key": merged["llm_api_key"],
+            "llm_model": merged["llm_model"] or "deepseek-flash",
+            "llm_vision_model": merged.get("llm_vision_model") or "deepseek-flash",
+            "qq_bot_enabled": merged["qq_bot_enabled"].lower() == "true",
+            "qq_onebot_url": merged["qq_onebot_url"],
+            "qq_onebot_token": merged["qq_onebot_token"],
+            "qq_target_type": merged["qq_target_type"],
+            "qq_target_id": merged["qq_target_id"],
+            "qq_notify_on_record": merged["qq_notify_on_record"].lower() == "true",
+            "qq_daily_report_enabled": merged["qq_daily_report_enabled"].lower() == "true",
+            "qq_daily_report_time": merged["qq_daily_report_time"],
+            "dedup_window_seconds": int(merged["dedup_window_seconds"] or "180"),
+            "last_daily_report_date": merged.get("last_daily_report_date", ""),
+            "last_sub_remind_date": merged.get("last_sub_remind_date", ""),
+            "monthly_budget_cents": int(merged.get("monthly_budget_cents") or "0"),
+            "custody_name": (merged.get("custody_name") or "亲属卡/代管").strip() or "亲属卡/代管",
+            "registration_invite_code": merged.get("registration_invite_code", ""),
+        }
+
+    def set_setting(self, key: str, value: Any) -> None:
+        str_val = "true" if value is True else ("false" if value is False else str(value))
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str_val),
+            )
+
+    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        with self.connection() as conn:
+            for k, v in updates.items():
+                if v is None:
+                    continue
+                str_val = "true" if v is True else ("false" if v is False else str(v))
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, str_val),
+                )
+        return self.get_settings()
+
+    def get_merchant_memory(self, merchant_key: str, user_id: int = 1) -> Optional[Dict[str, Any]]:
+        key = merchant_key.strip().lower()
+        if not key:
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM merchant_memory WHERE user_id = ? AND merchant_key = ?",
+                (user_id, key),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def upsert_merchant_memory(self, merchant: str, category: str, purpose: str, user_id: int = 1) -> None:
+        key = merchant.strip().lower()
+        if not key or len(key) < 2:
+            return
+        now = int(time.time() * 1000)
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO merchant_memory(user_id, merchant_key, category, purpose, hit_count, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(user_id, merchant_key) DO UPDATE SET
+                    category = excluded.category,
+                    purpose = CASE WHEN excluded.purpose != '' THEN excluded.purpose ELSE merchant_memory.purpose END,
+                    hit_count = merchant_memory.hit_count + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, key, category, purpose.strip(), now),
+            )
+
+    def list_merchant_memories(self, limit: int = 200, user_id: int = 1) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM merchant_memory WHERE user_id = ? ORDER BY hit_count DESC, updated_at DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def find_tx_by_id(self, tx_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE id = ? AND user_id = ?", (tx_id, user_id)
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+            return self.row_to_tx(row) if row else None
+
+    def find_tx_by_client_event_id(self, client_event_id: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE client_event_id = ? AND user_id = ?",
+                    (client_event_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE client_event_id = ?",
+                    (client_event_id,),
+                ).fetchone()
+            if row:
+                return self.row_to_tx(row)
+            like_pattern = f'%"{client_event_id}"%'
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM transactions WHERE user_id = ? AND merged_event_ids LIKE ? ORDER BY id DESC LIMIT 10",
+                    (user_id, like_pattern),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM transactions WHERE merged_event_ids LIKE ? ORDER BY id DESC LIMIT 10",
+                    (like_pattern,),
+                ).fetchall()
+            for r in rows:
+                tx = self.row_to_tx(r)
+                if client_event_id in tx["merged_event_ids"]:
+                    return tx
+            return None
+
+    def list_recurring_rules(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM recurring_rules WHERE user_id = ? ORDER BY enabled DESC, day_of_month ASC, id ASC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM recurring_rules ORDER BY enabled DESC, day_of_month ASC, id ASC"
+                ).fetchall()
+            return [self.row_to_recurring(r) for r in rows]
+
+    def find_recurring_rule(self, rule_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?", (rule_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM recurring_rules WHERE id = ?", (rule_id,)).fetchone()
+            return self.row_to_recurring(row) if row else None
+
+    def list_subscriptions(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM subscriptions WHERE user_id = ? ORDER BY enabled DESC, expire_date ASC, id ASC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM subscriptions ORDER BY enabled DESC, expire_date ASC, id ASC"
+                ).fetchall()
+            return [self.row_to_subscription(r) for r in rows]
+
+    def find_subscription(self, sub_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM subscriptions WHERE id = ? AND user_id = ?", (sub_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (sub_id,)).fetchone()
+            return self.row_to_subscription(row) if row else None
+
+    @staticmethod
+    def row_to_phone_plan(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["monthly_fee_cents"] = int(d.get("monthly_fee_cents") or 0)
+        d["monthly_fee_yuan"] = round(d["monthly_fee_cents"] / 100.0, 2)
+        d["recharge_amount_cents"] = int(d.get("recharge_amount_cents") or 0)
+        d["recharge_amount_yuan"] = round(d["recharge_amount_cents"] / 100.0, 2)
+        d["balance_cents"] = int(d.get("balance_cents") or 0)
+        d["balance_yuan"] = round(d["balance_cents"] / 100.0, 2)
+        d["low_balance_threshold_cents"] = int(d.get("low_balance_threshold_cents") or 0)
+        d["low_balance_threshold_yuan"] = round(d["low_balance_threshold_cents"] / 100.0, 2)
+        d["billing_day"] = int(d.get("billing_day") or 1)
+        d["remind_days_before"] = int(d.get("remind_days_before") or 5)
+        d["enabled"] = bool(d.get("enabled", 1))
+        d["last_recharged_at"] = int(d.get("last_recharged_at") or 0)
+        return d
+
+    def list_phone_plans(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM phone_plans WHERE user_id = ? ORDER BY enabled DESC, id ASC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM phone_plans ORDER BY enabled DESC, id ASC"
+                ).fetchall()
+            return [self.row_to_phone_plan(r) for r in rows]
+
+    def find_phone_plan(self, plan_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM phone_plans WHERE id = ? AND user_id = ?", (plan_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM phone_plans WHERE id = ?", (plan_id,)).fetchone()
+            return self.row_to_phone_plan(row) if row else None
+
+    @staticmethod
+    def row_to_credit_bill(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["repay_day"] = int(d.get("repay_day") or 10)
+        d["auto_repay"] = bool(d.get("auto_repay", 0))
+        d["credit_limit_cents"] = int(d.get("credit_limit_cents") or 0)
+        d["available_limit_cents"] = int(d.get("available_limit_cents") or 0)
+        d["remind_days_before"] = int(d.get("remind_days_before") or 5)
+        d["enabled"] = bool(d.get("enabled", 1))
+        return d
+
+    def list_credit_bills(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM credit_bills WHERE user_id = ? ORDER BY enabled DESC, id ASC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM credit_bills ORDER BY enabled DESC, id ASC"
+                ).fetchall()
+            return [self.row_to_credit_bill(r) for r in rows]
+
+    def find_credit_bill(self, bill_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM credit_bills WHERE id = ? AND user_id = ?", (bill_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM credit_bills WHERE id = ?", (bill_id,)).fetchone()
+            return self.row_to_credit_bill(row) if row else None
+
+    @staticmethod
+    def row_to_friend_loan(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["amount_cents"] = int(d.get("amount_cents") or 0)
+        d["is_paid"] = bool(d.get("is_paid", 0))
+        d["paid_at"] = int(d.get("paid_at") or 0)
+        d["remind_days_before"] = int(d.get("remind_days_before") or 5)
+        d["enabled"] = bool(d.get("enabled", 1))
+        return d
+
+    def list_friend_loans(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        order_sql = "ORDER BY is_paid ASC, CASE WHEN due_date = '' THEN '9999-99-99' ELSE due_date END ASC, id DESC"
+        with self.connection() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM friend_loans WHERE user_id = ? {order_sql}",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(f"SELECT * FROM friend_loans {order_sql}").fetchall()
+            return [self.row_to_friend_loan(r) for r in rows]
+
+    def find_friend_loan(self, loan_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM friend_loans WHERE id = ? AND user_id = ?", (loan_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM friend_loans WHERE id = ?", (loan_id,)).fetchone()
+            return self.row_to_friend_loan(row) if row else None
+
+    def get_category_budgets_map(self, ym: str, owner: str = "me", user_id: int = 1) -> Dict[str, int]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT group_key, budget_cents FROM category_budgets WHERE user_id = ? AND ym = ? AND owner = ?",
+                (user_id, ym, owner),
+            ).fetchall()
+        return {r["group_key"]: int(r["budget_cents"] or 0) for r in rows}
+
+    def upsert_category_budgets(
+        self,
+        ym: str,
+        owner: str,
+        items: List[tuple[str, int]],
+        source: str = "manual",
+        user_id: int = 1,
+    ) -> Dict[str, int]:
+        now = int(time.time() * 1000)
+        with self.connection() as conn:
+            for group_key, budget_cents in items:
+                conn.execute(
+                    """
+                    INSERT INTO category_budgets(user_id, ym, owner, group_key, budget_cents, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, ym, owner, group_key) DO UPDATE SET
+                        budget_cents = excluded.budget_cents,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, ym, owner, group_key, max(0, int(budget_cents)), source, now),
+                )
+        return self.get_category_budgets_map(ym, owner, user_id=user_id)
+
+    @staticmethod
+    def row_to_planned_expense(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["amount_cents"] = int(d.get("amount_cents") or 0)
+        d["amount_yuan"] = round(d["amount_cents"] / 100.0, 2)
+        d["auto_rollover"] = bool(d.get("auto_rollover", 1))
+        d["rollover_count"] = int(d.get("rollover_count") or 0)
+        return d
+
+    def list_planned_expenses(
+        self,
+        owner: Optional[str] = None,
+        target_ym: Optional[str] = None,
+        status: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        where = ["1 = 1"]
+        params: List[Any] = []
+        if user_id is not None:
+            where.append("user_id = ?")
+            params.append(user_id)
+        if owner in ("me", "custody"):
+            where.append("owner = ?")
+            params.append(owner)
+        if target_ym:
+            where.append("target_ym = ?")
+            params.append(target_ym)
+        if status in ("pending", "paid", "cancelled"):
+            where.append("status = ?")
+            params.append(status)
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM planned_expenses WHERE {' AND '.join(where)} "
+                "ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, target_ym ASC, expected_date ASC, id DESC",
+                params,
+            ).fetchall()
+        return [self.row_to_planned_expense(r) for r in rows]
+
+    def find_planned_expense(self, item_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM planned_expenses WHERE id = ? AND user_id = ?", (item_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM planned_expenses WHERE id = ?", (item_id,)).fetchone()
+            return self.row_to_planned_expense(row) if row else None
+
+    def create_atomic_backup(self, dest_path: str) -> str:
+        """使用 SQLite 在线备份 API 生成完全一致的迁移快照（安全兼容 WAL 模式，不锁死线上记账）。"""
+        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        with self.connection() as src:
+            dst = sqlite3.connect(dest_path)
+            try:
+                src.backup(dst)
+                dst.commit()
+            finally:
+                dst.close()
+        return dest_path

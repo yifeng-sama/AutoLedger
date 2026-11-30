@@ -1,0 +1,2 @@
+# 复制本文件为 server/.deploy.local（已在 .gitignore 中忽略）后，upgrade_cloud.sh / push_hot_update.sh 将自动读取
+CLOUD_REMOTE="root@YOUR_SERVER_IP"

@@ -1,0 +1,24 @@
+services:
+  auto-ledger:
+    build: .
+    container_name: auto-ledger
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      # 手机 App 与网页后台登录密钥（请务必替换为高强度随机密钥）
+      - API_TOKEN=${API_TOKEN:-replace-with-strong-token}
+      # 可选：OneBot v11 HTTP API 地址（如需 QQ 机器人联动，填 http://host.docker.internal:3000）
+      - QQ_ONEBOT_URL=${QQ_ONEBOT_URL:-}
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 轻量资源限制：实际常驻约 ~35MB 内存
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          cpus: "0.5"

@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoLedger · 双机全能自动记账</title>
+  <style>
+    :root {
+      --bg: #f4f6fa; --card: #ffffff; --text: #18202c; --muted: #64748b;
+      --border: #e5e9f2; --primary: #2563eb; --primary-hover: #1d4ed8;
+      --danger: #dc2626; --success: #16a34a; --warn: #d97706; --purple: #7c3aed;
+      --radius: 14px; --shadow: 0 2px 12px rgba(15, 23, 42, 0.05);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    .container { max-width: 1180px; margin: 0 auto; padding: 20px 16px 48px; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-icon { width: 38px; height: 38px; border-radius: 11px; background: linear-gradient(135deg, #2563eb, #0ea5e9); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; }
+    .brand h1 { margin: 0; font-size: 20px; }
+    .brand small { color: var(--muted); font-size: 12px; display: block; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button { border: 1px solid var(--border); background: var(--card); color: var(--text); padding: 8px 13px; border-radius: 10px; cursor: pointer; font-size: 13px; font-weight: 500; transition: all .15s; }
+    button:hover { border-color: #cbd5e1; background: #f8fafc; }
+    button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    button.primary:hover { background: var(--primary-hover); }
+    button.success { background: var(--success); color: #fff; border-color: var(--success); }
+    button.danger { color: var(--danger); border-color: #fecaca; background: #fff5f5; }
+    button.sm { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+
+    .topbar-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .seg { display: inline-flex; background: #e2e8f0; border-radius: 11px; padding: 3px; }
+    .seg button { border: none; background: transparent; padding: 6px 14px; border-radius: 9px; color: #475569; }
+    .seg button.active { background: #fff; color: var(--primary); font-weight: 700; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+    .month-nav { display: inline-flex; align-items: center; gap: 8px; background: #fff; padding: 5px 10px; border-radius: 11px; border: 1px solid var(--border); }
+
+    .grid-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .stat-card { background: var(--card); border-radius: var(--radius); padding: 15px 18px; box-shadow: var(--shadow); border: 1px solid var(--border); }
+    .stat-card .label { color: var(--muted); font-size: 12px; }
+    .stat-card .val { font-size: 24px; font-weight: 700; margin-top: 3px; }
+    .stat-card .sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .progress-track { height: 7px; background: #eef2f7; border-radius: 99px; overflow: hidden; margin-top: 6px; }
+    .progress-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #2563eb, #38bdf8); }
+    .progress-fill.warn { background: var(--warn); }
+    .progress-fill.over { background: var(--danger); }
+
+    .grid-charts { display: grid; grid-template-columns: 1fr 1.25fr; gap: 14px; margin-bottom: 16px; }
+    @media (max-width: 820px) { .grid-charts { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); border: 1px solid var(--border); margin-bottom: 16px; }
+    .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+
+    .pie-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+    .pie-legend { flex: 1; min-width: 170px; }
+    .legend-item { display: flex; align-items: center; justify-content: space-between; font-size: 13px; padding: 5px 8px; border-radius: 8px; cursor: pointer; }
+    .legend-item:hover, .legend-item.selected { background: #eff6ff; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 7px; }
+
+    .daily-bars { display: flex; align-items: flex-end; gap: 4px; height: 160px; padding-top: 16px; overflow-x: auto; }
+    .day-col { flex: 1; min-width: 18px; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
+    .day-amt { font-size: 9px; color: var(--muted); margin-bottom: 3px; }
+    .day-bar { width: 100%; max-width: 22px; background: linear-gradient(180deg, #3b82f6, #60a5fa); border-radius: 5px 5px 2px 2px; min-height: 2px; }
+    .day-lbl { font-size: 9px; color: var(--muted); margin-top: 4px; }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+    input, select { border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 13px; background: #fff; color: var(--text); outline: none; }
+    input:focus, select:focus { border-color: var(--primary); }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 9px; border-bottom: 1px solid #f1f5f9; text-align: left; vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; background: #fafbfd; white-space: nowrap; }
+    tr:hover td { background: #f8fafc; }
+
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .b-wechat { background: #dcfce7; color: #15803d; }
+    .b-alipay { background: #dbeafe; color: #1d4ed8; }
+    .b-sms { background: #fef3c7; color: #b45309; }
+    .b-merged { background: #f3e8ff; color: #7e22ce; margin-left: 4px; }
+    .b-cat { background: #f1f5f9; color: #334155; }
+    .b-custody { background: #fce7f3; color: #be185d; margin-left: 4px; }
+    .b-reimb-p { background: #ffedd5; color: #c2410c; margin-left: 4px; }
+    .b-reimb-s { background: #dcfce7; color: #15803d; margin-left: 4px; }
+
+    .modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.48); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 99; }
+    .modal-mask.show { display: flex; }
+    .modal { background: #fff; border-radius: 16px; width: 100%; max-width: 580px; max-height: 90vh; overflow-y: auto; padding: 22px; box-shadow: 0 20px 50px rgba(0,0,0,0.2); }
+    .modal h3 { margin: 0 0 14px; font-size: 17px; }
+    .form-row { margin-bottom: 11px; }
+    .form-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .form-row input[type="text"], .form-row input[type="password"], .form-row input[type="number"], .form-row select { width: 100%; }
+    .form-inline { display: flex; gap: 10px; align-items: center; }
+    .form-inline > * { flex: 1; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tab { padding: 6px 11px; border-radius: 8px; cursor: pointer; font-size: 13px; color: var(--muted); }
+    .tab.active { background: #eff6ff; color: var(--primary); font-weight: 600; }
+    .toast { position: fixed; bottom: 24px; right: 24px; background: #1e293b; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; display: none; z-index: 200; }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <div class="brand-icon">账</div>
+      <div>
+        <h1>AutoLedger v1.3 · 全能自动记账</h1>
+        <small>多端自动捕获 · 微信/支付宝/银行短信 · QQ机器人 · 独立亲属卡/代管 · 报销AA · 固定账单</small>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" onclick="openAddModal('normal')">+ 记一笔</button>
+      <button onclick="openAddModal('custody_deposit')">🏦 对方存钱</button>
+      <button onclick="exportCsv()">导出 CSV</button>
+      <button onclick="openSettingsModal()">⚙ 设置 / 固定账单 / QQ</button>
+      <button onclick="logout()">密钥</button>
+    </div>
+  </header>
+
+  <div class="topbar-controls">
+    <div class="seg">
+      <button id="btn-owner-me" class="active" onclick="switchOwner('me')">我的账单</button>
+      <button id="btn-owner-custody" onclick="switchOwner('custody')">亲属卡 / 代管</button>
+    </div>
+    <div class="month-nav">
+      <button class="sm" onclick="shiftMonth(-1)">◀ 上月</button>
+      <strong id="ym-label" style="min-width:92px;text-align:center">2026-11</strong>
+      <button class="sm" onclick="shiftMonth(1)">下月 ▶</button>
+    </div>
+  </div>
+
+  <section class="grid-stats">
+    <div class="stat-card">
+      <div class="label" id="lbl-main-exp">本月净花销</div>
+      <div class="val" id="s-net">¥0.00</div>
+      <div class="sub" id="s-mom">较上月 --</div>
+    </div>
+    <div class="stat-card" id="card-budget">
+      <div class="label">本月预算进度</div>
+      <div class="val" id="s-budget" style="font-size:20px">未设置</div>
+      <div class="progress-track"><div class="progress-fill" id="s-budget-bar" style="width:0%"></div></div>
+      <div class="sub" id="s-budget-sub">可在设置中配置月预算</div>
+    </div>
+    <div class="stat-card">
+      <div class="label" id="lbl-custody">亲属卡/代管小金库余额</div>
+      <div class="val" id="s-custody-bal" style="color:var(--purple)">¥0.00</div>
+      <div class="sub" id="s-custody-sub">本月存入 ¥0 · 本月花销 ¥0</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">待报销 / AA 待收款</div>
+      <div class="val" id="s-reimb" style="color:var(--warn)">¥0.00</div>
+      <div class="sub" id="s-reimb-sub">0 笔待核销</div>
+    </div>
+  </section>
+
+  <section class="grid-charts">
+    <div class="card">
+      <h2>
+        <span>分类支出饼图</span>
+        <button class="sm" id="btn-clear-cat" style="display:none" onclick="selectCategory('')">清除筛选</button>
+      </h2>
+      <div class="pie-wrap">
+        <canvas id="pie-canvas" width="180" height="180"></canvas>
+        <div class="pie-legend" id="pie-legend"><div class="muted">暂无支出</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>每日支出趋势（当月）</h2>
+      <div class="daily-bars" id="chart-day"><div class="muted">暂无支出</div></div>
+    </div>
+  </section>
+
+  <section class="card" id="pending-reimb-card" style="display:none">
+    <h2><span>🧾 待报销 / AA 待收款（一键核销）</span><span class="muted" id="reimb-card-total"></span></h2>
+    <div id="pending-reimb-list"></div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span id="tx-list-title">当月全部账单明细</span>
+      <span class="muted" id="tx-count">共 0 条</span>
+    </h2>
+    <div class="filters">
+      <input type="text" id="f-keyword" placeholder="搜索商户 / 目的 / 银行卡..." oninput="renderTxTable()" />
+      <select id="f-channel" onchange="renderTxTable()">
+        <option value="">全部渠道</option>
+        <option value="wechat">微信</option>
+        <option value="alipay">支付宝</option>
+        <option value="sms_icbc">工行短信</option>
+        <option value="sms_cmb">招行短信</option>
+        <option value="qq_bot">QQ机器人</option>
+        <option value="recurring">固定账单</option>
+        <option value="manual">手动</option>
+      </select>
+      <button onclick="loadOverview()">刷新</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>时间</th><th>花销目的 / 商户</th><th>分类</th><th>金额</th><th>支付渠道 & 设备</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="tx-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<!-- 登录弹窗 -->
+<div class="modal-mask" id="login-modal">
+  <div class="modal" style="max-width:400px">
+    <h3>输入访问密钥 (API_TOKEN)</h3>
+    <p class="muted">与服务端 `.env` 中设置的 API_TOKEN 一致。</p>
+    <div class="form-row"><input type="password" id="login-token" placeholder="请输入 API_TOKEN" /></div>
+    <button class="primary" style="width:100%" onclick="submitLogin()">进入账本</button>
+  </div>
+</div>
+
+<!-- 编辑/新增弹窗 -->
+<div class="modal-mask" id="edit-modal">
+  <div class="modal">
+    <h3 id="edit-title">记一笔</h3>
+    <input type="hidden" id="e-id" />
+    <div class="form-inline">
+      <div class="form-row">
+        <label>金额（元）</label>
+        <input type="number" step="0.01" id="e-amount" />
+      </div>
+      <div class="form-row">
+        <label>类型</label>
+        <select id="e-kind" onchange="onKindChange()">
+          <option value="normal_expense">我的支出</option>
+          <option value="normal_income">我的收入/退款</option>
+          <option value="custody_expense">亲属卡/对方花销</option>
+          <option value="custody_deposit">对方存钱(+代管余额)</option>
+          <option value="custody_withdraw">对方取回(-代管余额)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <label>花销目的 / 备注</label>
+      <input type="text" id="e-purpose" placeholder="例如：午饭、对方转来零花钱" />
+    </div>
+    <div class="form-inline">
+      <div class="form-row"><label>分类</label><select id="e-category"></select></div>
+      <div class="form-row"><label>商户名</label><input type="text" id="e-merchant" /></div>
+    </div>
+    <div class="form-inline">
+      <div class="form-row">
+        <label>报销 / AA 状态</label>
+        <select id="e-reimb-status">
+          <option value="none">无</option>
+          <option value="pending">待报销 / 待AA收款</option>
+          <option value="settled">已报销核销</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>报销/AA 应收金额（留空默认全额）</label>
+        <input type="number" step="0.01" id="e-reimb-amt" placeholder="如 AA 一半填 50" />
+      </div>
+    </div>
+    <div class="form-row">
+      <label>支付方式</label>
+      <input type="text" id="e-pm" placeholder="例如：微信零钱 / 支付宝 · 招行(8888)" />
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button onclick="closeModal('edit-modal')">取消</button>
+      <button class="primary" onclick="saveTx()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 系统设置弹窗 -->
+<div class="modal-mask" id="settings-modal">
+  <div class="modal">
+    <h3>系统设置</h3>
+    <div class="tabs">
+      <div class="tab active" onclick="switchTab('tab-budget', this)">💰 预算与代管</div>
+      <div class="tab" onclick="switchTab('tab-rec', this)">🔁 固定账单</div>
+      <div class="tab" onclick="switchTab('tab-ai', this)">🤖 大模型</div>
+      <div class="tab" onclick="switchTab('tab-qq', this)">💬 QQ 机器人</div>
+    </div>
+
+    <div id="tab-budget">
+      <div class="form-row">
+        <label>每月个人预算上限（元，填 0 表示关闭预算条）</label>
+        <input type="number" step="1" id="cfg-budget" placeholder="例如 3000" />
+      </div>
+      <div class="form-row">
+        <label>亲属卡 / 代管人昵称</label>
+        <input type="text" id="cfg-custody-name" placeholder="例如 亲属卡/代管、对象、家人" />
+      </div>
+      <div class="form-row">
+        <label>跨设备合并时间窗口（秒，默认 180 秒）</label>
+        <input type="number" id="cfg-dedup-sec" value="180" />
+      </div>
+      <button class="primary" onclick="saveSettings()">保存设置</button>
+    </div>
+
+    <div id="tab-rec" style="display:none">
+      <p class="muted">每月到达指定日期自动入账（如房租、宽带、话费、会员），同月自动防重。</p>
+      <div class="form-inline" style="margin-bottom:8px">
+        <input type="text" id="rec-name" placeholder="名称（如 房租）" />
+        <input type="number" step="0.01" id="rec-amt" placeholder="金额(元)" />
+        <input type="number" min="1" max="31" id="rec-day" placeholder="每月几号" value="1" />
+      </div>
+      <div class="form-inline" style="margin-bottom:12px">
+        <select id="rec-cat"></select>
+        <select id="rec-owner"><option value="me">我的账单</option><option value="custody">亲属卡/代管</option></select>
+        <button class="primary" onclick="addRecurring()">+ 添加固定账单</button>
+      </div>
+      <div id="rec-list"></div>
+    </div>
+
+    <div id="tab-ai" style="display:none">
+      <div class="form-row"><label><input type="checkbox" id="cfg-llm-enabled" /> 开启大模型 API 自动推断（仅发脱敏商户/金额，绝不传截图）</label></div>
+      <div class="form-row"><label>API Base URL</label><input type="text" id="cfg-llm-url" /></div>
+      <div class="form-row"><label>模型名</label><input type="text" id="cfg-llm-model" /></div>
+      <div class="form-row"><label>API Key <span id="cfg-llm-key-hint" class="muted"></span></label><input type="password" id="cfg-llm-key" placeholder="留空不变" /></div>
+      <div style="display:flex;gap:8px"><button class="primary" onclick="saveSettings()">保存</button><button onclick="testLlm()">测试大模型</button></div>
+    </div>
+
+    <div id="tab-qq" style="display:none">
+      <div class="form-row"><label><input type="checkbox" id="cfg-qq-enabled" /> 开启 QQ 机器人联动（OneBot v11）</label></div>
+      <div class="form-row"><label>OneBot HTTP API 地址（如 http://127.0.0.1:3000）</label><input type="text" id="cfg-qq-url" /></div>
+      <div class="form-row"><label>OneBot Access Token</label><input type="password" id="cfg-qq-token" /></div>
+      <div class="form-inline">
+        <div class="form-row"><label>推送目标类型</label><select id="cfg-qq-type"><option value="private">私聊</option><option value="group">QQ 群</option></select></div>
+        <div class="form-row"><label>目标 QQ/群号</label><input type="text" id="cfg-qq-target" /></div>
+      </div>
+      <div class="form-row"><label><input type="checkbox" id="cfg-qq-realtime" /> 每笔新消费实时推送到 QQ</label></div>
+      <div class="form-inline">
+        <div class="form-row"><label><input type="checkbox" id="cfg-qq-daily" /> 每日定时日报</label></div>
+        <div class="form-row"><label>时间 (HH:MM)</label><input type="text" id="cfg-qq-time" placeholder="22:00" /></div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button class="primary" onclick="saveSettings()">保存</button>
+        <button onclick="testQq('ping')">发测试消息</button>
+        <button onclick="testQq('daily_report')">立即发日报</button>
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;margin-top:16px">
+      <button onclick="closeModal('settings-modal')">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const PIE_COLORS = ['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#06b6d4','#84cc16','#f97316','#6366f1'];
+let TOKEN = localStorage.getItem('autoledger_token') || '';
+let CATEGORIES = ['餐饮','交通','购物','日用','居家','娱乐','医疗','数码','学习','人情','旅行','理财','工资','退款','其他'];
+let CUR_OWNER = 'me';
+let CUR_YM = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; })();
+let SELECTED_CAT = '';
+let OVERVIEW = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.display = 'none', 2600);
+}
+function esc(s) { return String(s||'').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+function fmtTime(ms) { const d = new Date(ms); const p = n => String(n).padStart(2,'0'); return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (res.status === 401) { document.getElementById('login-modal').classList.add('show'); throw new Error('Unauthorized'); }
+  if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
+  return res.json();
+}
+
+function submitLogin() {
+  TOKEN = document.getElementById('login-token').value.trim();
+  if (!TOKEN) return toast('请输入密钥');
+  localStorage.setItem('autoledger_token', TOKEN);
+  document.getElementById('login-modal').classList.remove('show');
+  init();
+}
+function logout() { localStorage.removeItem('autoledger_token'); TOKEN = ''; document.getElementById('login-modal').classList.add('show'); }
+
+function switchOwner(owner) {
+  CUR_OWNER = owner; SELECTED_CAT = '';
+  document.getElementById('btn-owner-me').classList.toggle('active', owner === 'me');
+  document.getElementById('btn-owner-custody').classList.toggle('active', owner === 'custody');
+  loadOverview();
+}
+function shiftMonth(delta) {
+  const [y, m] = CUR_YM.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  CUR_YM = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+  SELECTED_CAT = '';
+  loadOverview();
+}
+function selectCategory(cat) {
+  SELECTED_CAT = (SELECTED_CAT === cat) ? '' : cat;
+  document.getElementById('btn-clear-cat').style.display = SELECTED_CAT ? 'inline-block' : 'none';
+  renderPie(OVERVIEW ? OVERVIEW.by_category : []);
+  renderTxTable();
+}
+
+async function loadOverview() {
+  document.getElementById('ym-label').textContent = CUR_YM;
+  try {
+    OVERVIEW = await api(`/api/monthly-overview?ym=${CUR_YM}&owner=${CUR_OWNER}`);
+    const s = OVERVIEW.summary;
+    const c = OVERVIEW.custody_summary;
+
+    document.getElementById('btn-owner-custody').textContent = c.name || '亲属卡 / 代管';
+    document.getElementById('lbl-custody').textContent = `${c.name} 小金库余额`;
+    document.getElementById('lbl-main-exp').textContent = CUR_OWNER === 'me' ? `${CUR_YM} 我的净花销` : `${CUR_YM} ${c.name}花销`;
+    document.getElementById('s-net').textContent = '¥' + s.net_expense_yuan.toFixed(2);
+    const momTxt = s.mom_pct === null ? `上月 ¥${s.prev_month_expense_yuan.toFixed(2)}`
+      : `较上月 ${s.mom_diff_yuan >= 0 ? '+' : ''}¥${s.mom_diff_yuan.toFixed(2)} (${s.mom_pct >= 0 ? '+' : ''}${s.mom_pct}%)`;
+    document.getElementById('s-mom').textContent = momTxt;
+
+    if (CUR_OWNER === 'me' && s.monthly_budget_cents > 0) {
+      document.getElementById('s-budget').textContent = s.is_over_budget
+        ? `已超支 ¥${Math.abs(s.budget_remaining_yuan).toFixed(2)}`
+        : `剩余 ¥${s.budget_remaining_yuan.toFixed(2)}`;
+      const bar = document.getElementById('s-budget-bar');
+      bar.style.width = Math.min(100, Math.round(s.budget_ratio * 100)) + '%';
+      bar.className = 'progress-fill' + (s.is_over_budget ? ' over' : (s.budget_ratio >= 0.8 ? ' warn' : ''));
+      document.getElementById('s-budget-sub').textContent = `预算 ¥${s.monthly_budget_yuan.toFixed(2)} · 已用 ${Math.round(s.budget_ratio*100)}%`;
+    } else {
+      document.getElementById('s-budget').textContent = CUR_OWNER === 'me' ? '未设置' : '独立代管不计个人预算';
+      document.getElementById('s-budget-bar').style.width = '0%';
+      document.getElementById('s-budget-sub').textContent = CUR_OWNER === 'me' ? '点右上角设置配置月预算' : `本月收入/退款 ¥${s.income_yuan.toFixed(2)}`;
+    }
+
+    document.getElementById('s-custody-bal').textContent = '¥' + c.balance_yuan.toFixed(2);
+    document.getElementById('s-custody-sub').textContent = `本月存入 ¥${c.month_deposit_yuan.toFixed(2)} · 本月花销 ¥${c.month_expense_yuan.toFixed(2)}`;
+    document.getElementById('s-reimb').textContent = '¥' + s.pending_reimburse_yuan.toFixed(2);
+    document.getElementById('s-reimb-sub').textContent = `${s.pending_reimburse_count} 笔待核销`;
+
+    renderPie(OVERVIEW.by_category);
+    renderDayChart(OVERVIEW.by_day);
+    renderPendingReimburse(OVERVIEW.pending_reimburse_items || []);
+    renderTxTable();
+  } catch (e) { if (e.message !== 'Unauthorized') toast('加载失败：' + e.message); }
+}
+
+function renderPie(cats) {
+  const canvas = document.getElementById('pie-canvas');
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const cx = 90, cy = 90, r = 78, inner = 46;
+  const legend = document.getElementById('pie-legend');
+  if (!cats || !cats.length) {
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fillStyle = '#eef2f7'; ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, cy, inner, 0, Math.PI*2); ctx.fillStyle = '#fff'; ctx.fill();
+    legend.innerHTML = '<div class="muted">当月暂无支出</div>'; return;
+  }
+  const total = cats.reduce((a,b) => a + b.amount_cents, 0) || 1;
+  let start = -Math.PI / 2;
+  cats.forEach((c, idx) => {
+    const slice = (c.amount_cents / total) * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, SELECTED_CAT === c.category ? r + 5 : r, start, start + slice);
+    ctx.closePath(); ctx.fillStyle = PIE_COLORS[idx % PIE_COLORS.length]; ctx.fill();
+    start += slice;
+  });
+  ctx.beginPath(); ctx.arc(cx, cy, inner, 0, Math.PI*2); ctx.fillStyle = '#fff'; ctx.fill();
+  ctx.fillStyle = '#18202c'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+  const selObj = SELECTED_CAT ? cats.find(x => x.category === SELECTED_CAT) : null;
+  ctx.fillText(selObj ? selObj.category : '本月总计', cx, cy - 4);
+  ctx.fillStyle = '#2563eb'; ctx.font = 'bold 13px sans-serif';
+  ctx.fillText('¥' + (selObj ? selObj.amount_yuan.toFixed(2) : (total/100).toFixed(2)), cx, cy + 14);
+
+  legend.innerHTML = cats.slice(0, 8).map((c, idx) => `
+    <div class="legend-item ${SELECTED_CAT === c.category ? 'selected' : ''}" onclick="selectCategory('${esc(c.category)}')">
+      <span><span class="dot" style="background:${PIE_COLORS[idx % PIE_COLORS.length]}"></span>${esc(c.category)}</span>
+      <span><strong>¥${c.amount_yuan.toFixed(2)}</strong> <span class="muted">${c.percent}%</span></span>
+    </div>`).join('');
+}
+
+function renderDayChart(days) {
+  const box = document.getElementById('chart-day');
+  const active = (days || []).filter(d => d.expense_cents > 0);
+  if (!active.length) { box.innerHTML = '<div class="muted">当月暂无支出</div>'; return; }
+  const max = Math.max(...days.map(d => d.expense_yuan), 1);
+  box.innerHTML = days.map(d => {
+    const h = d.expense_yuan > 0 ? Math.max(4, Math.round(d.expense_yuan / max * 110)) : 2;
+    const col = d.expense_yuan > 0 ? 'linear-gradient(180deg,#3b82f6,#60a5fa)' : '#e2e8f0';
+    return `<div class="day-col" title="${d.date}: ¥${d.expense_yuan.toFixed(2)}">
+      <div class="day-amt">${d.expense_yuan >= 1 ? Math.round(d.expense_yuan) : ''}</div>
+      <div class="day-bar" style="height:${h}px;background:${col}"></div>
+      <div class="day-lbl">${d.day}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderPendingReimburse(items) {
+  const card = document.getElementById('pending-reimb-card');
+  if (!items.length) { card.style.display = 'none'; return; }
+  card.style.display = 'block';
+  const sum = items.reduce((a,b) => a + (b.reimburse_amount_cents || b.amount_cents), 0) / 100;
+  document.getElementById('reimb-card-total').textContent = `共 ${items.length} 笔 · ¥${sum.toFixed(2)}`;
+  document.getElementById('pending-reimb-list').innerHTML = items.map(t => `
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f1f5f9">
+      <div><strong>${esc(t.purpose || t.merchant)}</strong> <span class="muted">${fmtTime(t.occurred_at)} · 应收 ¥${(t.reimburse_amount_yuan || t.amount_yuan).toFixed(2)}</span></div>
+      <button class="sm success" onclick="settleReimb(${t.id})">一键核销</button>
+    </div>`).join('');
+}
+
+function renderTxTable() {
+  const items = (OVERVIEW && OVERVIEW.transactions) ? OVERVIEW.transactions : [];
+  const kw = document.getElementById('f-keyword').value.trim().toLowerCase();
+  const ch = document.getElementById('f-channel').value;
+  const filtered = items.filter(t => {
+    if (SELECTED_CAT && t.category !== SELECTED_CAT) return false;
+    if (ch && t.channel !== ch) return false;
+    if (kw && !`${t.merchant} ${t.purpose} ${t.payment_method} ${t.device_name}`.toLowerCase().includes(kw)) return false;
+    return true;
+  });
+  document.getElementById('tx-count').textContent = `共 ${filtered.length} 条` + (SELECTED_CAT ? `（已筛选：${SELECTED_CAT}）` : '');
+  const tbody = document.getElementById('tx-tbody');
+  if (!filtered.length) { tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">暂无账单记录</td></tr>'; return; }
+  tbody.innerHTML = filtered.map(tx => {
+    const isDep = tx.tx_kind === 'custody_deposit';
+    const sign = (isDep || tx.direction === 'income') ? '+' : '-';
+    const color = (isDep || tx.direction === 'income') ? 'color:var(--success)' : '';
+    const badges = [
+      tx.owner === 'custody' ? `<span class="badge b-custody">${isDep ? '存入' : '亲属卡'}</span>` : '',
+      tx.reimburse_status === 'pending' ? `<span class="badge b-reimb-p">待报销 ¥${(tx.reimburse_amount_yuan||tx.amount_yuan).toFixed(0)}</span>` : '',
+      tx.reimburse_status === 'settled' ? `<span class="badge b-reimb-s">已核销</span>` : '',
+    ].join('');
+    const chCls = tx.channel === 'wechat' ? 'b-wechat' : (tx.channel === 'alipay' ? 'b-alipay' : 'b-sms');
+    const mergedTag = (tx.merged_sources && tx.merged_sources.length > 1) ? '<span class="badge b-merged">🔀 合并</span>' : '';
+    return `<tr>
+      <td class="muted">#${tx.id}</td>
+      <td style="white-space:nowrap">${fmtTime(tx.occurred_at)}</td>
+      <td><div><strong>${esc(tx.purpose || tx.merchant || '未命名')}</strong>${badges}</div>${tx.merchant && tx.merchant !== tx.purpose ? `<div class="muted">${esc(tx.merchant)}</div>` : ''}</td>
+      <td><span class="badge b-cat">${esc(tx.category)}</span></td>
+      <td style="font-weight:700;white-space:nowrap;${color}">${sign}¥${tx.amount_yuan.toFixed(2)}</td>
+      <td><span class="badge ${chCls}">${esc(tx.payment_method || tx.channel)}</span>${mergedTag}<div class="muted">${esc(tx.device_name)}</div></td>
+      <td style="white-space:nowrap">
+        <button class="sm" onclick="openEditModal(${tx.id})">编辑</button>
+        <button class="sm danger" onclick="delTx(${tx.id})">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function settleReimb(id) {
+  await api(`/api/transactions/${id}/reimburse/settle`, { method: 'POST' });
+  toast('已核销报销/AA 金额！');
+  loadOverview();
+}
+
+function openAddModal(mode) {
+  document.getElementById('edit-title').textContent = mode === 'custody_deposit' ? '对方存钱到代管小金库' : '手动记一笔';
+  document.getElementById('e-id').value = '';
+  document.getElementById('e-amount').value = '';
+  document.getElementById('e-kind').value = mode === 'custody_deposit' ? 'custody_deposit' : (CUR_OWNER === 'custody' ? 'custody_expense' : 'normal_expense');
+  document.getElementById('e-purpose').value = mode === 'custody_deposit' ? '存入代管小金库' : '';
+  document.getElementById('e-merchant').value = '';
+  document.getElementById('e-category').value = '餐饮';
+  document.getElementById('e-reimb-status').value = 'none';
+  document.getElementById('e-reimb-amt').value = '';
+  document.getElementById('e-pm').value = mode === 'custody_deposit' ? '代管存入' : '手动记录';
+  document.getElementById('edit-modal').classList.add('show');
+}
+
+function openEditModal(id) {
+  const tx = (OVERVIEW.transactions || []).find(x => x.id === id);
+  if (!tx) return;
+  document.getElementById('edit-title').textContent = '编辑账单 #' + id;
+  document.getElementById('e-id').value = id;
+  document.getElementById('e-amount').value = tx.amount_yuan.toFixed(2);
+  let kindVal = 'normal_expense';
+  if (tx.tx_kind === 'custody_deposit') kindVal = 'custody_deposit';
+  else if (tx.tx_kind === 'custody_withdraw') kindVal = 'custody_withdraw';
+  else if (tx.owner === 'custody') kindVal = 'custody_expense';
+  else if (tx.direction === 'income') kindVal = 'normal_income';
+  document.getElementById('e-kind').value = kindVal;
+  document.getElementById('e-purpose').value = tx.purpose || '';
+  document.getElementById('e-merchant').value = tx.merchant || '';
+  document.getElementById('e-category').value = CATEGORIES.includes(tx.category) ? tx.category : '其他';
+  document.getElementById('e-reimb-status').value = tx.reimburse_status || 'none';
+  document.getElementById('e-reimb-amt').value = tx.reimburse_amount_cents ? tx.reimburse_amount_yuan.toFixed(2) : '';
+  document.getElementById('e-pm').value = tx.payment_method || '';
+  document.getElementById('edit-modal').classList.add('show');
+}
+function onKindChange() {}
+
+async function saveTx() {
+  const id = document.getElementById('e-id').value;
+  const yuan = parseFloat(document.getElementById('e-amount').value);
+  if (!yuan || yuan <= 0) return toast('请输入正确金额');
+  const k = document.getElementById('e-kind').value;
+  const owner = k.startsWith('custody') ? 'custody' : 'me';
+  const tx_kind = (k === 'custody_deposit' || k === 'custody_withdraw') ? k : 'normal';
+  const direction = (k === 'normal_income' || k === 'custody_deposit') ? 'income' : 'expense';
+  const reimbStatus = document.getElementById('e-reimb-status').value;
+  const reimbAmtRaw = parseFloat(document.getElementById('e-reimb-amt').value);
+  const reimbCents = reimbStatus === 'none' ? 0 : (reimbAmtRaw > 0 ? Math.round(reimbAmtRaw * 100) : Math.round(yuan * 100));
+
+  const body = {
+    amount_cents: Math.round(yuan * 100),
+    direction, owner, tx_kind,
+    purpose: document.getElementById('e-purpose').value.trim(),
+    purpose_source: 'user',
+    merchant: document.getElementById('e-merchant').value.trim(),
+    category: document.getElementById('e-category').value,
+    payment_method: document.getElementById('e-pm').value.trim(),
+    reimburse_status: reimbStatus,
+    reimburse_amount_cents: reimbCents,
+  };
+  if (id) {
+    await api('/api/transactions/' + id, { method: 'PATCH', body: JSON.stringify(body) });
+    toast('已更新');
+  } else {
+    body.client_event_id = 'web-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8);
+    body.occurred_at = Date.now();
+    body.channel = 'manual';
+    body.device_name = 'Web看板';
+    await api('/api/transactions', { method: 'POST', body: JSON.stringify(body) });
+    toast('已记录');
+  }
+  closeModal('edit-modal');
+  loadOverview();
+}
+
+async function delTx(id) {
+  if (!confirm('确定删除 #' + id + ' 吗？')) return;
+  await api('/api/transactions/' + id, { method: 'DELETE' });
+  toast('已删除'); loadOverview();
+}
+function exportCsv() { window.open(`/api/export.csv?token=${encodeURIComponent(TOKEN)}&owner=${CUR_OWNER}`, '_blank'); }
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+function switchTab(id, el) {
+  ['tab-budget','tab-rec','tab-ai','tab-qq'].forEach(t => document.getElementById(t).style.display = t===id ? 'block' : 'none');
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  el.classList.add('active');
+  if (id === 'tab-rec') loadRecurring();
+}
+
+async function openSettingsModal() {
+  const s = await api('/api/settings');
+  document.getElementById('cfg-budget').value = s.monthly_budget_cents ? (s.monthly_budget_cents / 100) : 0;
+  document.getElementById('cfg-custody-name').value = s.custody_name || '亲属卡/代管';
+  document.getElementById('cfg-dedup-sec').value = s.dedup_window_seconds || 180;
+  document.getElementById('cfg-llm-enabled').checked = !!s.llm_enabled;
+  document.getElementById('cfg-llm-url').value = s.llm_base_url || '';
+  document.getElementById('cfg-llm-model').value = s.llm_model || '';
+  document.getElementById('cfg-llm-key').value = '';
+  document.getElementById('cfg-llm-key-hint').textContent = s.llm_api_key_set ? `（已配置：${s.llm_api_key_masked}）` : '（未配置）';
+  document.getElementById('cfg-qq-enabled').checked = !!s.qq_bot_enabled;
+  document.getElementById('cfg-qq-url').value = s.qq_onebot_url || '';
+  document.getElementById('cfg-qq-token').value = s.qq_onebot_token || '';
+  document.getElementById('cfg-qq-type').value = s.qq_target_type || 'private';
+  document.getElementById('cfg-qq-target').value = s.qq_target_id || '';
+  document.getElementById('cfg-qq-realtime').checked = !!s.qq_notify_on_record;
+  document.getElementById('cfg-qq-daily').checked = !!s.qq_daily_report_enabled;
+  document.getElementById('cfg-qq-time').value = s.qq_daily_report_time || '22:00';
+  document.getElementById('settings-modal').classList.add('show');
+}
+
+async function saveSettings() {
+  const budgetYuan = parseFloat(document.getElementById('cfg-budget').value || '0');
+  await api('/api/settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      monthly_budget_cents: budgetYuan > 0 ? Math.round(budgetYuan * 100) : 0,
+      custody_name: document.getElementById('cfg-custody-name').value.trim() || '亲属卡/代管',
+      dedup_window_seconds: parseInt(document.getElementById('cfg-dedup-sec').value || '180', 10),
+      llm_enabled: document.getElementById('cfg-llm-enabled').checked,
+      llm_base_url: document.getElementById('cfg-llm-url').value.trim(),
+      llm_model: document.getElementById('cfg-llm-model').value.trim(),
+      llm_api_key: document.getElementById('cfg-llm-key').value.trim(),
+      qq_bot_enabled: document.getElementById('cfg-qq-enabled').checked,
+      qq_onebot_url: document.getElementById('cfg-qq-url').value.trim(),
+      qq_onebot_token: document.getElementById('cfg-qq-token').value.trim(),
+      qq_target_type: document.getElementById('cfg-qq-type').value,
+      qq_target_id: document.getElementById('cfg-qq-target').value.trim(),
+      qq_notify_on_record: document.getElementById('cfg-qq-realtime').checked,
+      qq_daily_report_enabled: document.getElementById('cfg-qq-daily').checked,
+      qq_daily_report_time: document.getElementById('cfg-qq-time').value.trim() || '22:00',
+    })
+  });
+  toast('设置已保存'); loadOverview();
+}
+async function testLlm() { await saveSettings(); const r = await api('/api/settings/test-llm', { method:'POST' }); toast(r.message); }
+async function testQq(mode) { await saveSettings(); const r = await api('/api/settings/test-qq?mode=' + mode, { method:'POST' }); toast(r.ok ? '已发送到 QQ' : ('失败：'+r.detail)); }
+
+async function loadRecurring() {
+  const res = await api('/api/recurring');
+  const box = document.getElementById('rec-list');
+  if (!res.items.length) { box.innerHTML = '<div class="muted">暂无固定账单</div>'; return; }
+  box.innerHTML = res.items.map(r => `
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f1f5f9">
+      <div><strong>${esc(r.name)}</strong> ¥${r.amount_yuan.toFixed(2)} <span class="badge b-cat">${esc(r.category)}</span> <span class="muted">每月${r.day_of_month}号 · ${r.owner==='custody'?'亲属卡':'我的'}</span></div>
+      <div style="display:flex;gap:6px">
+        <button class="sm" onclick="triggerRec(${r.id})">立即记</button>
+        <button class="sm danger" onclick="delRec(${r.id})">删</button>
+      </div>
+    </div>`).join('');
+}
+async function addRecurring() {
+  const name = document.getElementById('rec-name').value.trim();
+  const amt = parseFloat(document.getElementById('rec-amt').value);
+  const day = parseInt(document.getElementById('rec-day').value || '1', 10);
+  if (!name || !amt || amt <= 0) return toast('请填写名称和金额');
+  await api('/api/recurring', { method:'POST', body: JSON.stringify({
+    name, amount_cents: Math.round(amt*100), day_of_month: day,
+    category: document.getElementById('rec-cat').value,
+    owner: document.getElementById('rec-owner').value,
+  })});
+  document.getElementById('rec-name').value = ''; document.getElementById('rec-amt').value = '';
+  toast('已添加固定账单'); loadRecurring();
+}
+async function triggerRec(id) { await api(`/api/recurring/${id}/trigger`, { method:'POST' }); toast('已入账一笔！'); loadOverview(); }
+async function delRec(id) { await api(`/api/recurring/${id}`, { method:'DELETE' }); loadRecurring(); }
+
+async function init() {
+  if (!TOKEN) { document.getElementById('login-modal').classList.add('show'); return; }
+  const c = await api('/api/categories');
+  if (c.categories) CATEGORIES = c.categories;
+  const catOpts = CATEGORIES.map(x => `<option value="${x}">${x}</option>`).join('');
+  document.getElementById('e-category').innerHTML = catOpts;
+  document.getElementById('rec-cat').innerHTML = catOpts;
+  await loadOverview();
+}
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# 将 ledger.yourdomain.com 替换为你解析到云服务器的域名，然后重命名为 Caddyfile
+ledger.yourdomain.com {
+    encode gzip
+    reverse_proxy auto-ledger:8765
+}
