@@ -1178,6 +1178,135 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    // --- 快递取件码管理 API（收到短信自动记住，首页直出，支持未取 / 已取双向切换） ---
+    fun fetchPickupCodes(includePicked: Boolean = true, limit: Int = 80): Pair<List<PickupCodeItem>?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/pickup-codes?include_picked=$includePicked&limit=$limit")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to "HTTP ${resp.code}"
+                    val arr = JSONObject(raw).optJSONArray("items") ?: JSONArray()
+                    val out = mutableListOf<PickupCodeItem>()
+                    for (i in 0 until arr.length()) {
+                        out.add(parsePickupCodeJson(arr.getJSONObject(i)))
+                    }
+                    out to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "获取取件码失败")
+        }
+    }
+
+    fun createPickupCode(
+        code: String,
+        station: String = "",
+        carrier: String = "",
+        rawText: String = "",
+        sender: String = "",
+        sourceDevice: String = prefs.deviceName,
+        receivedAt: Long = System.currentTimeMillis(),
+        note: String = ""
+    ): Pair<PickupCodeItem?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val body = JSONObject().apply {
+            put("code", code.trim())
+            put("station", station.trim())
+            put("carrier", carrier.trim())
+            put("raw_text", rawText.trim().take(500))
+            put("sender", sender.trim())
+            put("source_device", sourceDevice.trim())
+            put("received_at", receivedAt)
+            put("note", note.trim())
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/pickup-codes")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val obj = JSONObject(raw).optJSONObject("pickup_code")
+                    (obj?.let { parsePickupCodeJson(it) }) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "上传取件码失败")
+        }
+    }
+
+    fun setPickupCodeStatus(itemId: Long, isPicked: Boolean): Pair<PickupCodeItem?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val body = JSONObject().apply {
+            put("is_picked", isPicked)
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/pickup-codes/$itemId/status")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val obj = JSONObject(raw).optJSONObject("pickup_code")
+                    (obj?.let { parsePickupCodeJson(it) }) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "更新取件状态失败")
+        }
+    }
+
+    fun deletePickupCode(itemId: Long): Boolean {
+        if (baseUrl().isBlank()) return false
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/pickup-codes/$itemId").delete().build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun clearPickedPickupCodes(): Pair<Boolean, Int> {
+        if (baseUrl().isBlank()) return false to 0
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/pickup-codes/clear-picked")
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover false to 0
+                    val deleted = JSONObject(resp.body?.string().orEmpty()).optInt("deleted", 0)
+                    true to deleted
+                }
+            }
+        } catch (_: Exception) {
+            false to 0
+        }
+    }
+
+    private fun parsePickupCodeJson(o: JSONObject): PickupCodeItem = PickupCodeItem(
+        id = o.optLong("id"),
+        code = o.optString("code", ""),
+        station = o.optString("station", ""),
+        carrier = o.optString("carrier", ""),
+        rawText = o.optString("raw_text", ""),
+        sender = o.optString("sender", ""),
+        sourceDevice = o.optString("source_device", ""),
+        receivedAt = o.optLong("received_at", 0L),
+        isPicked = o.optBoolean("is_picked", false),
+        pickedAt = o.optLong("picked_at", 0L),
+        note = o.optString("note", ""),
+        pendingSync = false
+    )
+
     /** 把手机上填写的 DeepSeek Flash 配置同步一份给电脑 Docker（实现填一次、全端共享） */
     fun syncLlmSettingsToDocker(
         enabled: Boolean,

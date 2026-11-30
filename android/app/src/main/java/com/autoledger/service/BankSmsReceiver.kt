@@ -13,7 +13,7 @@ class BankSmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
         val prefs = Prefs(context)
-        if (!prefs.watchBankSms && !prefs.otpSenderEnabled) return
+        if (!prefs.watchBankSms && !prefs.otpSenderEnabled && !prefs.watchPickupSms) return
 
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
         if (messages.isEmpty()) return
@@ -28,8 +28,17 @@ class BankSmsReceiver : BroadcastReceiver() {
             grouped.getOrPut(sender) { StringBuilder() }.append(body)
         }
 
-        val pendingResult = if (prefs.otpSenderEnabled) goAsync() else null
+        val pendingResult = if (prefs.otpSenderEnabled || prefs.watchPickupSms) goAsync() else null
         val pendingAsyncCount = AtomicInteger(0)
+
+        fun onAsyncDone() {
+            if (pendingAsyncCount.decrementAndGet() <= 0) {
+                try {
+                    pendingResult?.finish()
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         for ((sender, sb) in grouped) {
             val fullBody = sb.toString()
@@ -44,29 +53,27 @@ class BankSmsReceiver : BroadcastReceiver() {
                     )
                 }
             }
-            if (prefs.otpSenderEnabled) {
+            if (prefs.watchPickupSms) {
                 pendingAsyncCount.incrementAndGet()
-                val dispatched = OtpRelayPipeline.tryEncryptAndPushSms(
+                PickupCodePipeline.tryCaptureSms(
                     context = context,
                     sender = sender,
                     body = fullBody,
                     receivedAt = timestamp,
                     sourceHint = "短信广播",
-                    onComplete = {
-                        if (pendingAsyncCount.decrementAndGet() <= 0) {
-                            try {
-                                pendingResult?.finish()
-                            } catch (_: Exception) {
-                            }
-                        }
-                    }
+                    onComplete = ::onAsyncDone
                 )
-                if (!dispatched && pendingAsyncCount.get() <= 0) {
-                    try {
-                        pendingResult?.finish()
-                    } catch (_: Exception) {
-                    }
-                }
+            }
+            if (prefs.otpSenderEnabled) {
+                pendingAsyncCount.incrementAndGet()
+                OtpRelayPipeline.tryEncryptAndPushSms(
+                    context = context,
+                    sender = sender,
+                    body = fullBody,
+                    receivedAt = timestamp,
+                    sourceHint = "短信广播",
+                    onComplete = ::onAsyncDone
+                )
             }
         }
 

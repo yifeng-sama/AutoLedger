@@ -63,6 +63,33 @@ class LedgerDbHelper private constructor(context: Context) :
             )
             """.trimIndent()
         )
+
+        createPickupCodesTable(db)
+    }
+
+    private fun createPickupCodesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_pickup_codes (
+                local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id INTEGER,
+                code TEXT NOT NULL,
+                station TEXT NOT NULL DEFAULT '',
+                carrier TEXT NOT NULL DEFAULT '',
+                raw_text TEXT NOT NULL DEFAULT '',
+                sender TEXT NOT NULL DEFAULT '',
+                source_device TEXT NOT NULL DEFAULT '',
+                received_at INTEGER NOT NULL,
+                is_picked INTEGER NOT NULL DEFAULT 0,
+                picked_at INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                sync_state TEXT NOT NULL DEFAULT 'PENDING',
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_local_pickup_status ON local_pickup_codes(is_deleted, is_picked, received_at DESC)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -87,6 +114,9 @@ class LedgerDbHelper private constructor(context: Context) :
                     db.execSQL("ALTER TABLE local_transactions ADD COLUMN $col $def")
                 }
             }
+        }
+        if (oldVersion < 3) {
+            createPickupCodesTable(db)
         }
     }
 
@@ -356,6 +386,234 @@ class LedgerDbHelper private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("merchant_memory", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    // --- 本地取件码离线表（收短信秒级落盘，立即可见于首页，联网自动同步云端） ---
+
+    @Synchronized
+    fun findRecentLocalPickupByCode(
+        code: String,
+        receivedAt: Long,
+        unpickedWindowMs: Long = 24L * 3600L * 1000L,
+        pickedWindowMs: Long = 10L * 60L * 1000L
+    ): PickupCodeItem? {
+        val norm = code.trim().uppercase()
+        if (norm.isBlank()) return null
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM local_pickup_codes
+            WHERE is_deleted = 0 AND UPPER(TRIM(code)) = ?
+            ORDER BY received_at DESC, local_id DESC
+            LIMIT 5
+            """.trimIndent(),
+            arrayOf(norm)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = pickupFromCursor(c)
+                val delta = kotlin.math.abs(receivedAt - item.receivedAt)
+                if (!item.isPicked && delta <= unpickedWindowMs) return item
+                if (item.isPicked && delta <= pickedWindowMs) return item
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun insertLocalPickupCode(
+        code: String,
+        station: String,
+        carrier: String,
+        rawText: String,
+        sender: String,
+        sourceDevice: String,
+        receivedAt: Long,
+        note: String = "",
+        serverId: Long? = null,
+        syncState: String = SyncState.PENDING
+    ): PickupCodeItem {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            if (serverId != null && serverId > 0L) put("server_id", serverId) else putNull("server_id")
+            put("code", code.trim())
+            put("station", station.trim())
+            put("carrier", carrier.trim())
+            put("raw_text", rawText.trim().take(500))
+            put("sender", sender.trim())
+            put("source_device", sourceDevice.trim())
+            put("received_at", receivedAt)
+            put("is_picked", 0)
+            put("picked_at", 0L)
+            put("note", note.trim())
+            put("sync_state", syncState)
+            put("is_deleted", 0)
+            put("updated_at", now)
+        }
+        val lid = writableDatabase.insert("local_pickup_codes", null, cv)
+        bumpVersion()
+        return PickupCodeItem(
+            id = if (serverId != null && serverId > 0L) serverId else -lid,
+            localId = lid,
+            code = code.trim(),
+            station = station.trim(),
+            carrier = carrier.trim(),
+            rawText = rawText.trim().take(500),
+            sender = sender.trim(),
+            sourceDevice = sourceDevice.trim(),
+            receivedAt = receivedAt,
+            isPicked = false,
+            pickedAt = 0L,
+            note = note.trim(),
+            pendingSync = syncState != SyncState.SYNCED
+        )
+    }
+
+    @Synchronized
+    fun markLocalPickupSynced(localId: Long, serverId: Long) {
+        val cv = ContentValues().apply {
+            put("server_id", serverId)
+            put("sync_state", SyncState.SYNCED)
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("local_pickup_codes", cv, "local_id = ?", arrayOf(localId.toString()))
+        bumpVersion()
+    }
+
+    @Synchronized
+    fun updateLocalPickupStatus(localId: Long, isPicked: Boolean, markPendingSync: Boolean = true) {
+        val now = System.currentTimeMillis()
+        val existingState = readableDatabase.rawQuery(
+            "SELECT server_id, sync_state FROM local_pickup_codes WHERE local_id = ? LIMIT 1",
+            arrayOf(localId.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val sid = if (c.isNull(0)) null else c.getLong(0)
+                val st = c.getString(1)
+                sid to st
+            } else {
+                null to null
+            }
+        }
+        val nextState = when {
+            !markPendingSync -> SyncState.SYNCED
+            existingState.first == null || existingState.second == SyncState.PENDING -> SyncState.PENDING
+            else -> SyncState.PENDING_UPDATE
+        }
+        val cv = ContentValues().apply {
+            put("is_picked", if (isPicked) 1 else 0)
+            put("picked_at", if (isPicked) now else 0L)
+            put("sync_state", nextState)
+            put("updated_at", now)
+        }
+        writableDatabase.update("local_pickup_codes", cv, "local_id = ?", arrayOf(localId.toString()))
+        bumpVersion()
+    }
+
+    @Synchronized
+    fun deleteLocalPickupCode(localId: Long) {
+        writableDatabase.delete("local_pickup_codes", "local_id = ?", arrayOf(localId.toString()))
+        bumpVersion()
+    }
+
+    @Synchronized
+    fun listLocalPickupCodes(limit: Int = 80): List<PickupCodeItem> {
+        val list = mutableListOf<PickupCodeItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM local_pickup_codes
+            WHERE is_deleted = 0
+            ORDER BY is_picked ASC, received_at DESC, local_id DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(pickupFromCursor(c))
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun listPendingLocalPickupCodes(limit: Int = 50): List<Pair<Long, PickupCodeItem>> {
+        val list = mutableListOf<Pair<Long, PickupCodeItem>>()
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM local_pickup_codes
+            WHERE is_deleted = 0 AND sync_state IN (?, ?)
+            ORDER BY received_at ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(SyncState.PENDING, SyncState.PENDING_UPDATE, limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = pickupFromCursor(c)
+                val lid = item.localId ?: continue
+                list.add(lid to item)
+            }
+        }
+        return list
+    }
+
+    /** 用云端最新列表刷新本地离线缓存，并保留尚未同步到云端的本地新取件码（离线秒现） */
+    @Synchronized
+    fun replaceSyncedPickupCacheAndMerge(serverItems: List<PickupCodeItem>): List<PickupCodeItem> {
+        val now = System.currentTimeMillis()
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete("local_pickup_codes", "sync_state = ?", arrayOf(SyncState.SYNCED))
+            for (item in serverItems) {
+                if (item.id <= 0L) continue
+                val cv = ContentValues().apply {
+                    put("server_id", item.id)
+                    put("code", item.code)
+                    put("station", item.station)
+                    put("carrier", item.carrier)
+                    put("raw_text", item.rawText.take(500))
+                    put("sender", item.sender)
+                    put("source_device", item.sourceDevice)
+                    put("received_at", item.receivedAt)
+                    put("is_picked", if (item.isPicked) 1 else 0)
+                    put("picked_at", item.pickedAt)
+                    put("note", item.note)
+                    put("sync_state", SyncState.SYNCED)
+                    put("is_deleted", 0)
+                    put("updated_at", now)
+                }
+                writableDatabase.insert("local_pickup_codes", null, cv)
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+        val pendingOnly = listPendingLocalPickupCodes().map { it.second }
+        val serverKeys = serverItems.map { it.code.trim().uppercase() }.toSet()
+        val overlayPending = pendingOnly.filter { it.id <= 0L && it.code.trim().uppercase() !in serverKeys }
+        return (overlayPending + serverItems).sortedWith(
+            compareBy<PickupCodeItem> { if (it.isPicked) 1 else 0 }
+                .thenByDescending { it.receivedAt }
+                .thenByDescending { it.id }
+        )
+    }
+
+    private fun pickupFromCursor(c: Cursor): PickupCodeItem {
+        val localId = c.getLong(c.getColumnIndexOrThrow("local_id"))
+        val serverId = if (c.isNull(c.getColumnIndexOrThrow("server_id"))) null else c.getLong(c.getColumnIndexOrThrow("server_id"))
+        val syncState = c.getString(c.getColumnIndexOrThrow("sync_state")) ?: SyncState.SYNCED
+        return PickupCodeItem(
+            id = serverId ?: -localId,
+            localId = localId,
+            code = c.getString(c.getColumnIndexOrThrow("code")) ?: "",
+            station = c.getString(c.getColumnIndexOrThrow("station")) ?: "",
+            carrier = c.getString(c.getColumnIndexOrThrow("carrier")) ?: "",
+            rawText = c.getString(c.getColumnIndexOrThrow("raw_text")) ?: "",
+            sender = c.getString(c.getColumnIndexOrThrow("sender")) ?: "",
+            sourceDevice = c.getString(c.getColumnIndexOrThrow("source_device")) ?: "",
+            receivedAt = c.getLong(c.getColumnIndexOrThrow("received_at")),
+            isPicked = c.getInt(c.getColumnIndexOrThrow("is_picked")) == 1,
+            pickedAt = c.getLong(c.getColumnIndexOrThrow("picked_at")),
+            note = c.getString(c.getColumnIndexOrThrow("note")) ?: "",
+            pendingSync = syncState != SyncState.SYNCED
+        )
+    }
+
     private fun toValues(tx: LocalTransaction): ContentValues = ContentValues().apply {
         put("client_event_id", tx.clientEventId)
         if (tx.serverId != null) put("server_id", tx.serverId) else putNull("server_id")
@@ -409,7 +667,7 @@ class LedgerDbHelper private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "auto_ledger_local.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         @Volatile
         private var instance: LedgerDbHelper? = null

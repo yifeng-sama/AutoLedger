@@ -46,6 +46,14 @@ class SyncWorker(
             if (!ok) anyFailed = true
         }
 
+        // 同步离线捕获或离线切换过状态的快递取件码
+        try {
+            if (!PickupCodePipeline.syncPendingPickupCodes(applicationContext)) {
+                anyFailed = true
+            }
+        } catch (_: Exception) {
+        }
+
         // 每次周期唤醒都检查会员 5 天内到期提醒（即使当天没有新消费也能准时提醒！）
         try {
             val (subs, _) = client.fetchSubscriptions()

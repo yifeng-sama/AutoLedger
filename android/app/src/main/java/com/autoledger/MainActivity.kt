@@ -74,6 +74,7 @@ import com.autoledger.data.OtpStatusData
 import com.autoledger.data.OverviewCache
 import com.autoledger.data.OverviewParser
 import com.autoledger.data.PhonePlanItem
+import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.Prefs
 import com.autoledger.data.RecurringRuleItem
@@ -82,6 +83,8 @@ import com.autoledger.data.SubscriptionItem
 import com.autoledger.data.SyncState
 import com.autoledger.notification.LedgerNotificationHelper
 import com.autoledger.service.OtpArrivalWatcher
+import com.autoledger.service.PickupCodePipeline
+import com.autoledger.service.SmsInboxObserver
 import com.autoledger.service.SyncWorker
 import com.autoledger.ui.AppOtaUpdateDialog
 import com.autoledger.ui.AutoLedgerTheme
@@ -93,6 +96,8 @@ import com.autoledger.ui.LocalLedgerColors
 import com.autoledger.ui.ManualAddDialog
 import com.autoledger.ui.MonthlyHomeTab
 import com.autoledger.ui.OtpVaultDialog
+import com.autoledger.ui.PickupCodeAddDialog
+import com.autoledger.ui.PickupCodeDetailDialog
 import com.autoledger.ui.PulseSegmentedToggle
 import com.autoledger.ui.PulseType
 import com.autoledger.ui.SettingsAndSystemTab
@@ -210,6 +215,9 @@ fun AutoLedgerMainScreen(
     var phonePlans by remember { mutableStateOf<List<PhonePlanItem>>(emptyList()) }
     var creditBills by remember { mutableStateOf<List<CreditBillItem>>(emptyList()) }
     var friendLoans by remember { mutableStateOf<List<FriendLoanItem>>(emptyList()) }
+    var pickupCodes by remember { mutableStateOf<List<PickupCodeItem>>(emptyList()) }
+    var showAddPickupDialog by remember { mutableStateOf(false) }
+    var inspectingPickupCode by remember { mutableStateOf<PickupCodeItem?>(null) }
     var commitmentYm by remember { mutableStateOf(OverviewParser.currentYm()) }
     var commitmentSummary by remember { mutableStateOf<MonthlyCommitmentSummary?>(null) }
     var isLoadingCommitment by remember { mutableStateOf(false) }
@@ -257,6 +265,7 @@ fun AutoLedgerMainScreen(
 
     LaunchedEffect(Unit) {
         OtpArrivalWatcher.ensureRunning(context)
+        SmsInboxObserver.ensureRegistered(context)
     }
 
     // 静默同步热配置规则（0KB 免发包生效）并检查是否有新版增量/全量 OTA
@@ -293,6 +302,7 @@ fun AutoLedgerMainScreen(
             OverviewParser.overlayLocalUnsynced(cached, selectedYm, selectedOwner, unsynced)
         }
         overview = cachedOverlay
+        pickupCodes = withContext(Dispatchers.IO) { db.listLocalPickupCodes() }
 
         isLoadingOverview = true
         withContext(Dispatchers.IO) {
@@ -349,6 +359,17 @@ fun AutoLedgerMainScreen(
             val (loans, _) = client.fetchFriendLoans()
             if (loans != null) {
                 withContext(Dispatchers.Main) { friendLoans = loans }
+            }
+
+            // 先补传本机离线捕获/修改的取件码，再拉取云端最新取件码并刷新本地离线缓存
+            PickupCodePipeline.syncPendingPickupCodes(context)
+            val (remotePickups, _) = client.fetchPickupCodes(includePicked = true, limit = 80)
+            if (remotePickups != null) {
+                val mergedPickups = db.replaceSyncedPickupCacheAndMerge(remotePickups)
+                withContext(Dispatchers.Main) { pickupCodes = mergedPickups }
+            } else {
+                val localPickups = db.listLocalPickupCodes()
+                withContext(Dispatchers.Main) { pickupCodes = localPickups }
             }
 
             val planned = client.fetchPlannedExpenses(owner = selectedOwner, includeSettled = false)
@@ -724,6 +745,7 @@ fun AutoLedgerMainScreen(
                 when (page) {
                     0 -> MonthlyHomeTab(
                         overview = overview,
+                        pickupCodes = pickupCodes,
                         selectedYm = selectedYm,
                         selectedOwner = selectedOwner,
                         isLoading = isLoadingOverview,
@@ -741,7 +763,67 @@ fun AutoLedgerMainScreen(
                         },
                         onQuickDepositCustody = { showManualAddMode = "custody_deposit" },
                         onGoToSubscriptions = { scope.launch { pagerState.animateScrollToPage(2) } },
-                        onClickTransaction = { editingTx = it }
+                        onClickTransaction = { editingTx = it },
+                        onTogglePickupPicked = { item, nextPicked ->
+                            val now = System.currentTimeMillis()
+                            // 1. 乐观更新首页状态，点完立刻响应零卡顿
+                            pickupCodes = pickupCodes.map {
+                                if (it.stableKey() == item.stableKey()) {
+                                    it.copy(isPicked = nextPicked, pickedAt = if (nextPicked) now else 0L)
+                                } else it
+                            }.sortedWith(
+                                compareBy<PickupCodeItem> { if (it.isPicked) 1 else 0 }
+                                    .thenByDescending { it.receivedAt }
+                                    .thenByDescending { it.id }
+                            )
+                            Toast.makeText(
+                                context,
+                                if (nextPicked) "已标记取件码 ${item.code} 为已取" else "已将 ${item.code} 恢复为未取",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            // 2. 同步云端与本地缓存（离线时自动暂存待联网同步）
+                            scope.launch(Dispatchers.IO) {
+                                if (item.id > 0L) {
+                                    val (updated, _) = BackendClient(prefs).setPickupCodeStatus(item.id, nextPicked)
+                                    if (updated != null) {
+                                        item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = false) }
+                                        val (fresh, _) = BackendClient(prefs).fetchPickupCodes(includePicked = true, limit = 80)
+                                        if (fresh != null) {
+                                            val merged = db.replaceSyncedPickupCacheAndMerge(fresh)
+                                            withContext(Dispatchers.Main) { pickupCodes = merged }
+                                        }
+                                    } else {
+                                        item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = true) }
+                                        SyncWorker.enqueueNow(context)
+                                    }
+                                } else {
+                                    item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = true) }
+                                    val ok = PickupCodePipeline.syncPendingPickupCodes(context)
+                                    if (!ok) SyncWorker.enqueueNow(context)
+                                }
+                            }
+                        },
+                        onAddPickupCode = { showAddPickupDialog = true },
+                        onClickPickupDetail = { inspectingPickupCode = it },
+                        onClearPickedCodes = {
+                            scope.launch(Dispatchers.IO) {
+                                val (ok, deleted) = BackendClient(prefs).clearPickedPickupCodes()
+                                val localAll = db.listLocalPickupCodes()
+                                localAll.filter { it.isPicked }.forEach { p ->
+                                    p.localId?.let { db.deleteLocalPickupCode(it) }
+                                }
+                                val (fresh, _) = BackendClient(prefs).fetchPickupCodes(includePicked = true, limit = 80)
+                                val nextList = if (fresh != null) db.replaceSyncedPickupCacheAndMerge(fresh) else db.listLocalPickupCodes()
+                                withContext(Dispatchers.Main) {
+                                    pickupCodes = nextList
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已清空 $deleted 条已取记录" else "已清空本机已取记录",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
                     )
 
                     1 -> CalendarAndToolsTab(
@@ -1519,6 +1601,95 @@ fun AutoLedgerMainScreen(
                             Toast.LENGTH_SHORT
                         ).show()
                         if (ok) refreshTrigger++
+                    }
+                }
+            }
+        )
+    }
+
+    if (showAddPickupDialog) {
+        PickupCodeAddDialog(
+            onDismiss = { showAddPickupDialog = false },
+            onConfirm = { code, station, carrier, rawText, note ->
+                showAddPickupDialog = false
+                scope.launch(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    val savedLocal = db.insertLocalPickupCode(
+                        code = code,
+                        station = station,
+                        carrier = carrier,
+                        rawText = rawText,
+                        sender = "手动录入",
+                        sourceDevice = prefs.deviceName,
+                        receivedAt = now,
+                        note = note
+                    )
+                    val (remote, _) = BackendClient(prefs).createPickupCode(
+                        code = code,
+                        station = station,
+                        carrier = carrier,
+                        rawText = rawText,
+                        sender = "手动录入",
+                        sourceDevice = prefs.deviceName,
+                        receivedAt = now,
+                        note = note
+                    )
+                    val lid = savedLocal.localId
+                    if (remote != null && remote.id > 0L && lid != null) {
+                        db.markLocalPickupSynced(lid, remote.id)
+                    } else {
+                        SyncWorker.enqueueNow(context)
+                    }
+                    val (fresh, _) = BackendClient(prefs).fetchPickupCodes(includePicked = true, limit = 80)
+                    val nextList = if (fresh != null) db.replaceSyncedPickupCacheAndMerge(fresh) else db.listLocalPickupCodes()
+                    withContext(Dispatchers.Main) {
+                        pickupCodes = nextList
+                        Toast.makeText(context, "已记住取件码：$code", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+    }
+
+    inspectingPickupCode?.let { item ->
+        PickupCodeDetailDialog(
+            item = item,
+            onDismiss = { inspectingPickupCode = null },
+            onTogglePicked = { nextPicked ->
+                val now = System.currentTimeMillis()
+                pickupCodes = pickupCodes.map {
+                    if (it.stableKey() == item.stableKey()) {
+                        it.copy(isPicked = nextPicked, pickedAt = if (nextPicked) now else 0L)
+                    } else it
+                }.sortedWith(
+                    compareBy<PickupCodeItem> { if (it.isPicked) 1 else 0 }
+                        .thenByDescending { it.receivedAt }
+                        .thenByDescending { it.id }
+                )
+                scope.launch(Dispatchers.IO) {
+                    if (item.id > 0L) {
+                        val (updated, _) = BackendClient(prefs).setPickupCodeStatus(item.id, nextPicked)
+                        if (updated != null) {
+                            item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = false) }
+                        } else {
+                            item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = true) }
+                            SyncWorker.enqueueNow(context)
+                        }
+                    } else {
+                        item.localId?.let { db.updateLocalPickupStatus(it, nextPicked, markPendingSync = true) }
+                        if (!PickupCodePipeline.syncPendingPickupCodes(context)) SyncWorker.enqueueNow(context)
+                    }
+                }
+            },
+            onDelete = {
+                pickupCodes = pickupCodes.filterNot { it.stableKey() == item.stableKey() }
+                scope.launch(Dispatchers.IO) {
+                    if (item.id > 0L) {
+                        BackendClient(prefs).deletePickupCode(item.id)
+                    }
+                    item.localId?.let { db.deleteLocalPickupCode(it) }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "已删除取件码 ${item.code}", Toast.LENGTH_SHORT).show()
                     }
                 }
             }

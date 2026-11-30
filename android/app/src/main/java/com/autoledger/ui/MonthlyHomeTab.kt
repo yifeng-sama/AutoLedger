@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autoledger.data.MonthlyOverviewData
 import com.autoledger.data.OverviewParser
+import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.ServerTransactionItem
 import com.autoledger.data.SyncState
@@ -60,6 +61,7 @@ private data class DayTxGroup(
 @Composable
 fun MonthlyHomeTab(
     overview: MonthlyOverviewData?,
+    pickupCodes: List<PickupCodeItem>,
     selectedYm: String,
     selectedOwner: String,
     isLoading: Boolean,
@@ -71,7 +73,11 @@ fun MonthlyHomeTab(
     onOpenPlannedExpenses: () -> Unit,
     onQuickDepositCustody: () -> Unit,
     onGoToSubscriptions: () -> Unit,
-    onClickTransaction: (ServerTransactionItem) -> Unit
+    onClickTransaction: (ServerTransactionItem) -> Unit,
+    onTogglePickupPicked: (PickupCodeItem, Boolean) -> Unit,
+    onAddPickupCode: () -> Unit,
+    onClickPickupDetail: (PickupCodeItem) -> Unit,
+    onClearPickedCodes: () -> Unit
 ) {
     val sem = LocalLedgerColors.current
     var homeView by remember { mutableIntStateOf(0) } // 0=账单明细, 1=分类与趋势, 2=大类预算
@@ -169,6 +175,17 @@ fun MonthlyHomeTab(
                     )
                 }
             }
+        }
+
+        // 0.5 首页置顶快递取件码卡片（收到短信自动记住，一打开 App 即可看到并一键切换「未取 / 已取」）
+        item(key = "home_pickup_codes") {
+            HomePickupCodesCard(
+                items = pickupCodes,
+                onTogglePicked = onTogglePickupPicked,
+                onClickAdd = onAddPickupCode,
+                onClickDetail = onClickPickupDetail,
+                onClearPicked = onClearPickedCodes
+            )
         }
 
         // 1. HeroSpend 直接落在地面 (n.bg)，无外框卡片、无装饰色条，全屏唯一 36sp 主角数字

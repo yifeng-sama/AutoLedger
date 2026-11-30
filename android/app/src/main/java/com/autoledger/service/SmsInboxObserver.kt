@@ -104,7 +104,7 @@ object SmsInboxObserver {
     private fun onInboxChanged(context: Context) {
         if (!hasReadSmsPermission(context)) return
         val prefs = Prefs(context)
-        if (!prefs.otpSenderEnabled && !prefs.watchBankSms) return
+        if (!prefs.otpSenderEnabled && !prefs.watchBankSms && !prefs.watchPickupSms) return
 
         ioExecutor.execute {
             try {
@@ -141,6 +141,16 @@ object SmsInboxObserver {
                                     occurredAt = date
                                 )
                             }
+                        }
+
+                        if (prefs.watchPickupSms) {
+                            PickupCodePipeline.tryCaptureSms(
+                                context = context,
+                                sender = addr,
+                                body = body,
+                                receivedAt = date,
+                                sourceHint = "短信箱监听"
+                            )
                         }
 
                         if (prefs.otpSenderEnabled) {

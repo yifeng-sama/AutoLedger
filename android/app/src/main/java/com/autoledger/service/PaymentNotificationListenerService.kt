@@ -42,13 +42,23 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         }
         if (title.isBlank() && text.isBlank()) return
 
-        // 1. 加密短信验证码三路兜底之一（注意 Android 15 可能隐藏通知正文，此时由短信广播与短信箱监听接管）
+        // 1. 加密短信验证码与快递取件码三路兜底之一（注意 Android 15 可能隐藏通知正文，此时由短信广播与短信箱监听接管）
         if (isSmsAppPackage(pkg)) {
+            val ts = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+            if (prefs.watchPickupSms) {
+                PickupCodePipeline.tryCaptureSms(
+                    context = this,
+                    sender = title,
+                    body = text,
+                    receivedAt = ts,
+                    sourceHint = "短信通知"
+                )
+            }
             OtpRelayPipeline.tryEncryptAndPushSms(
                 context = this,
                 sender = title,
                 body = text,
-                receivedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                receivedAt = ts,
                 sourceHint = "短信通知"
             )
         }

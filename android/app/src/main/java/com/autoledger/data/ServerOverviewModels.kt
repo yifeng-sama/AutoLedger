@@ -835,6 +835,24 @@ data class AuthLoginResult(
     val error: String = ""
 )
 
+data class PickupCodeItem(
+    val id: Long, // >0 为云端 server_id；<=0 为本地离线未同步记录（取 -localId）
+    val localId: Long? = null,
+    val code: String,
+    val station: String = "",
+    val carrier: String = "",
+    val rawText: String = "",
+    val sender: String = "",
+    val sourceDevice: String = "",
+    val receivedAt: Long = 0L,
+    val isPicked: Boolean = false,
+    val pickedAt: Long = 0L,
+    val note: String = "",
+    val pendingSync: Boolean = false
+) {
+    fun stableKey(): String = if (id > 0L) "s_$id" else "l_${localId ?: -id}"
+}
+
 class OverviewCache(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("auto_ledger_overview_cache", Context.MODE_PRIVATE)
 

@@ -1087,6 +1087,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
     var watchWechat by remember { mutableStateOf(prefs.watchWechat) }
     var watchAlipay by remember { mutableStateOf(prefs.watchAlipay) }
     var watchSms by remember { mutableStateOf(prefs.watchBankSms) }
+    var watchPickupSms by remember { mutableStateOf(prefs.watchPickupSms) }
     var watchNotif by remember { mutableStateOf(prefs.watchNotificationFallback) }
     var enableOcr by remember { mutableStateOf(prefs.enableOcrFallback) }
     var rootKeepAlive by remember { mutableStateOf(prefs.rootKeepAlive) }
@@ -1117,6 +1118,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
         watchWechat = prefs.watchWechat
         watchAlipay = prefs.watchAlipay
         watchSms = prefs.watchBankSms
+        watchPickupSms = prefs.watchPickupSms
         watchNotif = prefs.watchNotificationFallback
         enableOcr = prefs.enableOcrFallback
         rootKeepAlive = prefs.rootKeepAlive
@@ -1386,6 +1388,11 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
             SettingsSwitchRow("监听支付宝支付", "副机推荐开启", watchAlipay) { watchAlipay = it; prefs.watchAlipay = it }
             PulseInsetDivider(start = 16.dp)
             SettingsSwitchRow("监听银行扣款短信", "工行 95588 · 招行 95555", watchSms) { watchSms = it; prefs.watchBankSms = it }
+            PulseInsetDivider(start = 16.dp)
+            SettingsSwitchRow("自动记住短信取件码", "菜鸟 / 丰巢 / 驿站取件码自动置顶首页", watchPickupSms) {
+                watchPickupSms = it
+                prefs.watchPickupSms = it
+            }
             PulseInsetDivider(start = 16.dp)
             SettingsSwitchRow("通知栏免密/亲属卡补齐", "地铁乘车码、免密支付与亲属卡扣款", watchNotif) {
                 watchNotif = it

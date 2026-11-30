@@ -14,6 +14,7 @@ class Prefs(context: Context) {
                 .putBoolean(KEY_WATCH_WECHAT, true)
                 .putBoolean(KEY_WATCH_ALIPAY, true)
                 .putBoolean(KEY_WATCH_BANK_SMS, true)
+                .putBoolean(KEY_WATCH_PICKUP_SMS, true)
                 .putBoolean(KEY_WATCH_NOTIFICATION, true)
                 .putBoolean(KEY_ENABLE_OCR_FALLBACK, true)
                 .apply()
@@ -63,6 +64,11 @@ class Prefs(context: Context) {
     var watchBankSms: Boolean
         get() = sp.getBoolean(KEY_WATCH_BANK_SMS, true)
         set(value) = sp.edit().putBoolean(KEY_WATCH_BANK_SMS, value).apply()
+
+    /** 自动识别并记住短信中的快递取件码（默认开启，一打开首页即可看到） */
+    var watchPickupSms: Boolean
+        get() = sp.getBoolean(KEY_WATCH_PICKUP_SMS, true)
+        set(value) = sp.edit().putBoolean(KEY_WATCH_PICKUP_SMS, value).apply()
 
     var watchNotificationFallback: Boolean
         get() = sp.getBoolean(KEY_WATCH_NOTIFICATION, true)
@@ -256,6 +262,7 @@ class Prefs(context: Context) {
         private const val KEY_WATCH_WECHAT = "watch_wechat"
         private const val KEY_WATCH_ALIPAY = "watch_alipay"
         private const val KEY_WATCH_BANK_SMS = "watch_bank_sms"
+        private const val KEY_WATCH_PICKUP_SMS = "watch_pickup_sms"
         private const val KEY_WATCH_NOTIFICATION = "watch_notification"
         private const val KEY_ENABLE_OCR_FALLBACK = "enable_ocr_fallback"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive"
