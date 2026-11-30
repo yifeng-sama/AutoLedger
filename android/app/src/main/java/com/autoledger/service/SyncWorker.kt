@@ -46,11 +46,18 @@ class SyncWorker(
             if (!ok) anyFailed = true
         }
 
-        // 同步离线捕获或离线切换过状态的快递取件码
+        // 同步离线捕获或离线切换过状态的快递取件码，并刷新超级岛 / 状态栏胶囊
         try {
             if (!PickupCodePipeline.syncPendingPickupCodes(applicationContext)) {
                 anyFailed = true
             }
+            val (remotePickups, _) = client.fetchPickupCodes(includePicked = true, limit = 80)
+            val liveList = if (remotePickups != null) {
+                db.replaceSyncedPickupCacheAndMerge(remotePickups)
+            } else {
+                db.listLocalPickupCodes()
+            }
+            LedgerNotificationHelper.syncPickupLiveNotification(applicationContext, liveList, alertOnNew = false)
         } catch (_: Exception) {
         }
 

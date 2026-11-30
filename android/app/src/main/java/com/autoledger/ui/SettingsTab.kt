@@ -78,6 +78,7 @@ import com.autoledger.data.AuthMeData
 import com.autoledger.data.BackendClient
 import com.autoledger.data.CaptureDebugLog
 import com.autoledger.data.LanDiscovery
+import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.OtpStatusData
 import com.autoledger.data.Prefs
 import com.autoledger.notification.HyperFocusHelper
@@ -117,6 +118,7 @@ fun SettingsAndSystemTab(
     onOpenOtpVault: () -> Unit,
     onRefreshOtpStatus: () -> Unit,
     onOpenBudgetDialog: () -> Unit,
+    onOpenHistoryImport: () -> Unit,
     onOpenUpdateDialog: (AppUpdateInfo) -> Unit,
     onSettingsSaved: () -> Unit
 ) {
@@ -156,6 +158,7 @@ fun SettingsAndSystemTab(
                     onOpenOtpVault = onOpenOtpVault,
                     onRefreshOtpStatus = onRefreshOtpStatus,
                     onOpenBudgetDialog = onOpenBudgetDialog,
+                    onOpenHistoryImport = onOpenHistoryImport,
                     onOpenUpdateDialog = onOpenUpdateDialog,
                     onJumpToMonitor = { subTab = 1 },
                     onSettingsSaved = onSettingsSaved
@@ -190,6 +193,7 @@ private fun AppearanceAndConnectionSection(
     onOpenOtpVault: () -> Unit,
     onRefreshOtpStatus: () -> Unit,
     onOpenBudgetDialog: () -> Unit,
+    onOpenHistoryImport: () -> Unit,
     onOpenUpdateDialog: (AppUpdateInfo) -> Unit,
     onJumpToMonitor: () -> Unit,
     onSettingsSaved: () -> Unit
@@ -415,6 +419,35 @@ private fun AppearanceAndConnectionSection(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+            }
+
+            PulseInsetDivider(start = 16.dp)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable(onClick = onOpenHistoryImport)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("多截图导入历史账本", style = PulseType.rowTitle, color = sem.textPrimary)
+                    Text(
+                        text = "多图自动去重合并 · 与现有账单冲突可逐条选保留版本",
+                        style = PulseType.meta,
+                        color = sem.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = LedgerIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = sem.textMuted,
+                    modifier = Modifier.size(18.dp)
+                )
             }
 
             PulseInsetDivider(start = 16.dp)
@@ -1088,6 +1121,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
     var watchAlipay by remember { mutableStateOf(prefs.watchAlipay) }
     var watchSms by remember { mutableStateOf(prefs.watchBankSms) }
     var watchPickupSms by remember { mutableStateOf(prefs.watchPickupSms) }
+    var pickupLiveCapsule by remember { mutableStateOf(prefs.pickupLiveCapsuleEnabled) }
     var watchNotif by remember { mutableStateOf(prefs.watchNotificationFallback) }
     var enableOcr by remember { mutableStateOf(prefs.enableOcrFallback) }
     var rootKeepAlive by remember { mutableStateOf(prefs.rootKeepAlive) }
@@ -1119,6 +1153,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
         watchAlipay = prefs.watchAlipay
         watchSms = prefs.watchBankSms
         watchPickupSms = prefs.watchPickupSms
+        pickupLiveCapsule = prefs.pickupLiveCapsuleEnabled
         watchNotif = prefs.watchNotificationFallback
         enableOcr = prefs.enableOcrFallback
         rootKeepAlive = prefs.rootKeepAlive
@@ -1392,6 +1427,19 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
             SettingsSwitchRow("自动记住短信取件码", "菜鸟 / 丰巢 / 驿站取件码自动置顶首页", watchPickupSms) {
                 watchPickupSms = it
                 prefs.watchPickupSms = it
+            }
+            PulseInsetDivider(start = 16.dp)
+            SettingsSwitchRow("未取快递常驻超级岛 / 状态栏胶囊", "未取件常驻系统超级岛与左上角实时胶囊，取完自动消失", pickupLiveCapsule) {
+                pickupLiveCapsule = it
+                prefs.pickupLiveCapsuleEnabled = it
+                if (!it) {
+                    LedgerNotificationHelper.cancelPickupLiveNotification(context)
+                } else {
+                    scope.launch(Dispatchers.IO) {
+                        val list = LedgerDbHelper.getInstance(context).listLocalPickupCodes()
+                        LedgerNotificationHelper.syncPickupLiveNotification(context, list, alertOnNew = false)
+                    }
+                }
             }
             PulseInsetDivider(start = 16.dp)
             SettingsSwitchRow("通知栏免密/亲属卡补齐", "地铁乘车码、免密支付与亲属卡扣款", watchNotif) {

@@ -1307,6 +1307,156 @@ class BackendClient(private val prefs: Prefs) {
         pendingSync = false
     )
 
+    // --- 多截图历史账单导入 API（跨图自动去重合并 + 与软件内已有账本冲突逐条比对） ---
+    fun previewHistoryImport(
+        screenshots: List<Pair<Int, List<String>>>,
+        owner: String = "me",
+        useLlm: Boolean = true
+    ): Pair<HistoryImportPreviewResult?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val scArr = JSONArray()
+        for ((idx, lines) in screenshots) {
+            val lineArr = JSONArray()
+            lines.take(350).forEach { lineArr.put(it) }
+            scArr.put(
+                JSONObject().apply {
+                    put("image_index", idx)
+                    put("ocr_lines", lineArr)
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("owner", owner)
+            put("use_llm", useLlm)
+            put("screenshots", scArr)
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/import/preview-screenshots")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val root = JSONObject(raw)
+                    val arr = root.optJSONArray("items") ?: JSONArray()
+                    val parsedItems = mutableListOf<HistoryImportPreviewItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val imp = o.getJSONObject("imported")
+                        val srcArr = imp.optJSONArray("source_images") ?: JSONArray()
+                        val srcImgs = mutableListOf<Int>()
+                        for (j in 0 until srcArr.length()) srcImgs.add(srcArr.optInt(j))
+                        val cand = HistoryImportCandidate(
+                            merchant = imp.optString("merchant", ""),
+                            amountCents = imp.optLong("amount_cents", 0L),
+                            direction = imp.optString("direction", "expense"),
+                            occurredAt = imp.optLong("occurred_at", 0L),
+                            timePrecision = imp.optString("time_precision", "minute"),
+                            channel = imp.optString("channel", "manual"),
+                            paymentMethod = imp.optString("payment_method", ""),
+                            category = imp.optString("category", "其他"),
+                            purpose = imp.optString("purpose", ""),
+                            owner = imp.optString("owner", owner),
+                            sourceImages = srcImgs,
+                            mergedCount = imp.optInt("merged_count", 1)
+                        )
+                        val exObj = o.optJSONObject("existing")
+                        val ex = if (exObj != null) {
+                            HistoryImportExisting(
+                                id = exObj.optLong("id"),
+                                merchant = exObj.optString("merchant", ""),
+                                amountCents = exObj.optLong("amount_cents", 0L),
+                                direction = exObj.optString("direction", "expense"),
+                                occurredAt = exObj.optLong("occurred_at", 0L),
+                                channel = exObj.optString("channel", "manual"),
+                                paymentMethod = exObj.optString("payment_method", ""),
+                                category = exObj.optString("category", "其他"),
+                                purpose = exObj.optString("purpose", ""),
+                                owner = exObj.optString("owner", owner)
+                            )
+                        } else null
+                        val diffArr = o.optJSONArray("diff_fields") ?: JSONArray()
+                        val diffs = mutableListOf<String>()
+                        for (j in 0 until diffArr.length()) diffs.add(diffArr.optString(j))
+                        parsedItems.add(
+                            HistoryImportPreviewItem(
+                                itemKey = o.optString("item_key", "imp_$i"),
+                                status = o.optString("status", "new"),
+                                defaultAction = o.optString("default_action", "insert"),
+                                diffFields = diffs,
+                                imported = cand,
+                                existing = ex
+                            )
+                        )
+                    }
+                    HistoryImportPreviewResult(
+                        engine = root.optString("engine", "rule"),
+                        screenshotCount = root.optInt("screenshot_count", screenshots.size),
+                        rawExtractedCount = root.optInt("raw_extracted_count", parsedItems.size),
+                        crossScreenshotDeduped = root.optInt("cross_screenshot_deduped", 0),
+                        totalUniqueCount = root.optInt("total_unique_count", parsedItems.size),
+                        newCount = root.optInt("new_count", 0),
+                        conflictCount = root.optInt("conflict_count", 0),
+                        identicalCount = root.optInt("identical_count", 0),
+                        items = parsedItems
+                    ) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "历史账单解析失败")
+        }
+    }
+
+    fun commitHistoryImport(
+        owner: String = "me",
+        decisions: List<HistoryImportCommitDecision>
+    ): Pair<HistoryImportCommitResult?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val decArr = JSONArray()
+        for (d in decisions) {
+            val c = d.candidate
+            decArr.put(
+                JSONObject().apply {
+                    put("action", d.action)
+                    if (d.existingId != null) put("existing_id", d.existingId)
+                    put("merchant", c.merchant)
+                    put("amount_cents", c.amountCents)
+                    put("direction", c.direction)
+                    put("occurred_at", c.occurredAt)
+                    put("channel", c.channel)
+                    put("payment_method", c.paymentMethod)
+                    put("category", c.category)
+                    put("purpose", c.purpose)
+                    put("owner", c.owner.ifBlank { owner })
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("owner", owner)
+            put("decisions", decArr)
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/import/commit")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val root = JSONObject(raw)
+                    HistoryImportCommitResult(
+                        inserted = root.optInt("inserted", 0),
+                        overwritten = root.optInt("overwritten", 0),
+                        skipped = root.optInt("skipped", 0)
+                    ) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "提交导入失败")
+        }
+    }
+
     /** 把手机上填写的 DeepSeek Flash 配置同步一份给电脑 Docker（实现填一次、全端共享） */
     fun syncLlmSettingsToDocker(
         enabled: Boolean,

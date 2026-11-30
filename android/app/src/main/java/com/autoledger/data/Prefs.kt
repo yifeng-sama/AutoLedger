@@ -70,6 +70,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_WATCH_PICKUP_SMS, true)
         set(value) = sp.edit().putBoolean(KEY_WATCH_PICKUP_SMS, value).apply()
 
+    /** 未取快递常驻澎湃超级岛 / 状态栏实时胶囊（全部标记已取后自动消除） */
+    var pickupLiveCapsuleEnabled: Boolean
+        get() = sp.getBoolean(KEY_PICKUP_LIVE_CAPSULE, true)
+        set(value) = sp.edit().putBoolean(KEY_PICKUP_LIVE_CAPSULE, value).apply()
+
     var watchNotificationFallback: Boolean
         get() = sp.getBoolean(KEY_WATCH_NOTIFICATION, true)
         set(value) = sp.edit().putBoolean(KEY_WATCH_NOTIFICATION, value).apply()
@@ -263,6 +268,7 @@ class Prefs(context: Context) {
         private const val KEY_WATCH_ALIPAY = "watch_alipay"
         private const val KEY_WATCH_BANK_SMS = "watch_bank_sms"
         private const val KEY_WATCH_PICKUP_SMS = "watch_pickup_sms"
+        private const val KEY_PICKUP_LIVE_CAPSULE = "pickup_live_capsule"
         private const val KEY_WATCH_NOTIFICATION = "watch_notification"
         private const val KEY_ENABLE_OCR_FALLBACK = "enable_ocr_fallback"
         private const val KEY_ROOT_KEEP_ALIVE = "root_keep_alive"

@@ -10,6 +10,7 @@ import androidx.core.app.RemoteInput
 import com.autoledger.data.BackendClient
 import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.Prefs
+import com.autoledger.service.PickupCodePipeline
 import com.autoledger.service.SyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,52 @@ class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val appContext = context.applicationContext
         val action = intent.action ?: return
+
+        // 待取快递超级岛 / 状态栏胶囊点击「标记已取」：直接销核并切换至下一件或自动消除常驻通知
+        if (action == LedgerNotificationHelper.ACTION_PICKUP_MARK_PICKED) {
+            val serverId = intent.getLongExtra(LedgerNotificationHelper.EXTRA_PICKUP_SERVER_ID, -1L)
+            val localId = intent.getLongExtra(LedgerNotificationHelper.EXTRA_PICKUP_LOCAL_ID, -1L)
+            val code = intent.getStringExtra(LedgerNotificationHelper.EXTRA_PICKUP_CODE).orEmpty()
+            val pendingResult = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val db = LedgerDbHelper.getInstance(appContext)
+                    val client = BackendClient(Prefs(appContext))
+                    if (localId > 0L) {
+                        db.updateLocalPickupStatus(localId, isPicked = true, markPendingSync = true)
+                    } else if (serverId > 0L) {
+                        db.listLocalPickupCodes().firstOrNull { it.id == serverId }?.localId?.let { lid ->
+                            db.updateLocalPickupStatus(lid, isPicked = true, markPendingSync = true)
+                        }
+                    }
+                    if (serverId > 0L) {
+                        val (updated, _) = client.setPickupCodeStatus(serverId, true)
+                        if (updated != null && localId > 0L) {
+                            db.updateLocalPickupStatus(localId, isPicked = true, markPendingSync = false)
+                        } else if (updated == null) {
+                            SyncWorker.enqueueNow(appContext)
+                        }
+                    } else {
+                        if (!PickupCodePipeline.syncPendingPickupCodes(appContext)) {
+                            SyncWorker.enqueueNow(appContext)
+                        }
+                    }
+                    val (fresh, _) = client.fetchPickupCodes(includePicked = true, limit = 80)
+                    val nextList = if (fresh != null) {
+                        db.replaceSyncedPickupCacheAndMerge(fresh)
+                    } else {
+                        db.listLocalPickupCodes()
+                    }
+                    LedgerNotificationHelper.syncPickupLiveNotification(appContext, nextList, alertOnNew = false)
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(appContext, "已标记取件码 $code 为已取", Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+            return
+        }
 
         // 加密验证码到达通知选择「不拉取·关闭」：直接关闭通知，不拉取也不解密
         if (action == LedgerNotificationHelper.ACTION_OTP_DISMISS) {

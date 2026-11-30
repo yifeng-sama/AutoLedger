@@ -5,6 +5,7 @@ import com.autoledger.data.BackendClient
 import com.autoledger.data.CaptureDebugLog
 import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.Prefs
+import com.autoledger.notification.LedgerNotificationHelper
 import com.autoledger.parser.PickupCodeParser
 import java.util.concurrent.Executors
 
@@ -83,6 +84,12 @@ object PickupCodePipeline {
                     CaptureDebugLog.add(
                         "取件码",
                         "[$sourceHint] 已记住取件码 ${parsed.code}（${parsed.station.ifBlank { parsed.carrier }}）"
+                    )
+                    // 立即刷新常驻超级岛 / 状态栏左上角胶囊（不等待网络返回，秒级上岛！）
+                    LedgerNotificationHelper.syncPickupLiveNotification(
+                        context = appCtx,
+                        items = db.listLocalPickupCodes(),
+                        alertOnNew = true
                     )
 
                     val (remote, err) = client.createPickupCode(

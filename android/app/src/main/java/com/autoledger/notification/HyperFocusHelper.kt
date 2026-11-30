@@ -26,6 +26,8 @@ object HyperFocusHelper {
     private const val ACTION_UNDO_KEY = "miui.focus.action_undo"
     private const val ACTION_OTP_PULL_KEY = "miui.focus.action_otp_pull"
     private const val ACTION_OTP_DISMISS_KEY = "miui.focus.action_otp_dismiss"
+    private const val ACTION_PICKUP_DONE_KEY = "miui.focus.action_pickup_done"
+    private const val ACTION_PICKUP_OPEN_KEY = "miui.focus.action_pickup_open"
 
     fun isXiaomiFamily(): Boolean {
         return Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) ||
@@ -443,6 +445,198 @@ object HyperFocusHelper {
             put("islandFirstFloat", true)
             put("timeout", ttlSec * 1000L)
             put("aodTitle", "🔐 新加密验证码")
+            put("aodPic", PIC_APP_KEY)
+            put("baseInfo", baseInfo)
+            put("textButton", textButtons)
+            put("param_island", paramIsland)
+        }
+
+        return JSONObject().apply {
+            put("param_v2", paramV2)
+            put("title", title)
+            put("content", body)
+            put("colorTitle", accentLight)
+            put("isShowNotification", true)
+        }.toString()
+    }
+
+    /**
+     * 未取快递常驻澎湃 OS 焦点通知 + 超级岛 (HyperIsland) 协议：
+     * - 设置超长驻留超时与 dismissIsland=false，保持未取快递一直在岛上可见，直到全部标记已取后自动消除；
+     * - 展开卡片直接提供「标记已取」与「查看全部」两个按钮，可在岛上直接销核取件码。
+     */
+    fun attachPickupHyperFocusExtras(
+        context: Context,
+        primaryCode: String,
+        primaryStation: String,
+        unpickedCount: Int,
+        title: String,
+        body: String,
+        enableFloat: Boolean,
+        markPickedPi: PendingIntent,
+        openHomePi: PendingIntent,
+        targetExtras: Bundle
+    ) {
+        val protocolVersion = if (isSupportSuperIsland()) 3 else 1
+        val focusJson = buildPickupFocusParamJson(
+            primaryCode = primaryCode,
+            primaryStation = primaryStation,
+            unpickedCount = unpickedCount,
+            title = title,
+            body = body,
+            enableFloat = enableFloat,
+            protocolVersion = protocolVersion
+        )
+
+        val appIcon = Icon.createWithResource(context, R.mipmap.ic_launcher)
+        val notifIcon = Icon.createWithResource(context, R.drawable.ic_notification)
+
+        val picsBundle = Bundle().apply {
+            putParcelable(PIC_APP_KEY, appIcon)
+        }
+        val actionsBundle = Bundle().apply {
+            putParcelable(
+                ACTION_PICKUP_DONE_KEY,
+                Notification.Action.Builder(notifIcon, "标记已取", markPickedPi).build()
+            )
+            putParcelable(
+                ACTION_PICKUP_OPEN_KEY,
+                Notification.Action.Builder(notifIcon, "查看全部", openHomePi).build()
+            )
+        }
+
+        targetExtras.putBundle("miui.focus.pics", picsBundle)
+        targetExtras.putBundle("miui.focus.actions", actionsBundle)
+        targetExtras.putString("miui.focus.param", focusJson)
+        targetExtras.putString("miui.focus.ticker", title)
+    }
+
+    internal fun buildPickupFocusParamJson(
+        primaryCode: String,
+        primaryStation: String,
+        unpickedCount: Int,
+        title: String,
+        body: String,
+        enableFloat: Boolean = false,
+        protocolVersion: Int = 3
+    ): String {
+        val accentLight = "#EA580C"
+        val accentDark = "#FB923C"
+        val shortStation = primaryStation.ifBlank { "快递驿站" }.take(8)
+        val shortCode = primaryCode.trim().take(12)
+        val count = unpickedCount.coerceAtLeast(1)
+
+        val baseInfo = JSONObject().apply {
+            put("type", 1)
+            put("title", title)
+            put("subTitle", if (count > 1) "${count}件待取" else "待取快递")
+            put("content", body.replace("\n", " · "))
+            put("picFunction", PIC_APP_KEY)
+            put("colorTitle", accentLight)
+            put("colorTitleDark", accentDark)
+            put("showDivider", true)
+        }
+
+        val textButtons = JSONArray().apply {
+            put(
+                JSONObject().apply {
+                    put("type", 1)
+                    put("actionTitle", "标记已取")
+                    put("actionBgColor", "#16A34A")
+                    put("actionBgColorDark", "#15803D")
+                    put("actionTitleColor", "#FFFFFF")
+                    put("actionTitleColorDark", "#FFFFFF")
+                    put("actionIntentType", 2) // Broadcast -> 直接标记已取并刷新/关闭超级岛
+                    put("actionIntent", ACTION_PICKUP_DONE_KEY)
+                    put("action", ACTION_PICKUP_DONE_KEY)
+                }
+            )
+            put(
+                JSONObject().apply {
+                    put("type", 1)
+                    put("actionTitle", if (count > 1) "全部(${count}件)" else "打开首页")
+                    put("actionBgColor", "#EA580C")
+                    put("actionBgColorDark", "#C2410C")
+                    put("actionTitleColor", "#FFFFFF")
+                    put("actionTitleColorDark", "#FFFFFF")
+                    put("actionIntentType", 1) // Activity -> MainActivity 首页
+                    put("actionIntent", ACTION_PICKUP_OPEN_KEY)
+                    put("action", ACTION_PICKUP_OPEN_KEY)
+                }
+            )
+        }
+
+        val bigIslandArea = JSONObject().apply {
+            put(
+                "imageTextInfoLeft",
+                JSONObject().apply {
+                    put("type", 1)
+                    put(
+                        "picInfo",
+                        JSONObject().apply {
+                            put("type", 1)
+                            put("pic", PIC_APP_KEY)
+                        }
+                    )
+                    put(
+                        "textInfo",
+                        JSONObject().apply {
+                            put("title", shortStation)
+                            put("content", if (count > 1) "${count}件待取" else "待取快递")
+                        }
+                    )
+                }
+            )
+            put(
+                "imageTextInfoRight",
+                JSONObject().apply {
+                    put("type", 2)
+                    put(
+                        "textInfo",
+                        JSONObject().apply {
+                            put("title", shortCode)
+                            put("content", if (count > 1) "+${count - 1}件" else "未取")
+                            put("showHighlightColor", true)
+                        }
+                    )
+                }
+            )
+        }
+
+        val smallIslandArea = JSONObject().apply {
+            put(
+                "picInfo",
+                JSONObject().apply {
+                    put("type", 1)
+                    put("pic", PIC_APP_KEY)
+                }
+            )
+        }
+
+        // 7 天驻留上限，确保只要未取就一直保留在超级岛上，全部标记已取后由客户端主动 cancel
+        val persistentSeconds = 7 * 24 * 3600
+        val paramIsland = JSONObject().apply {
+            put("islandProperty", 1)
+            put("islandPriority", 2)
+            put("islandTimeout", persistentSeconds)
+            put("dismissIsland", false)
+            put("needCloseAnimation", true)
+            put("highlightColor", accentLight)
+            put("bigIslandArea", bigIslandArea)
+            put("smallIslandArea", smallIslandArea)
+        }
+
+        val paramV2 = JSONObject().apply {
+            put("protocol", protocolVersion)
+            put("business", "autoledger_pickup")
+            put("updatable", true)
+            put("ticker", "取件码 $shortCode")
+            put("tickerPic", PIC_APP_KEY)
+            put("enableFloat", enableFloat)
+            put("isShowNotification", true)
+            put("islandFirstFloat", enableFloat)
+            put("timeout", persistentSeconds * 1000L)
+            put("aodTitle", "待取 $shortCode")
             put("aodPic", PIC_APP_KEY)
             put("baseInfo", baseInfo)
             put("textButton", textButtons)

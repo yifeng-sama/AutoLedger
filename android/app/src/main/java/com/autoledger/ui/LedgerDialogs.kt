@@ -13,6 +13,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,6 +51,7 @@ data class ManualEntryResult(
 fun ManualAddDialog(
     defaultMode: String = "me_expense", // me_expense | me_income | custody_expense | custody_deposit | custody_withdraw
     custodyName: String = "亲属卡/代管",
+    onOpenHistoryImport: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSubmit: (ManualEntryResult) -> Unit
 ) {
@@ -89,6 +91,14 @@ fun ManualAddDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (onOpenHistoryImport != null) {
+                    OutlinedButton(
+                        onClick = onOpenHistoryImport,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("多截图批量导入历史账本（自动去重 · 冲突对比）", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     modes.forEach { (k, label) ->
                         FilterChip(

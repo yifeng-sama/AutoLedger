@@ -2,6 +2,7 @@ package com.autoledger.service
 
 import android.content.Context
 import com.autoledger.data.BackendClient
+import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.OtpStatusData
 import com.autoledger.data.Prefs
 import com.autoledger.notification.LedgerNotificationHelper
@@ -47,10 +48,27 @@ object OtpArrivalWatcher {
 
             watchJob = scope.launch {
                 var errorBackoffMs = 3_000L
+                var lastPickupSyncMs = 0L
                 while (isActive) {
                     val curPrefs = Prefs(appCtx)
                     if (!curPrefs.otpReceiverNotifyEnabled || curPrefs.serverUrl.isBlank()) {
                         break
+                    }
+                    // 顺便每 45 秒同步一次云端未取快递，让另一台未收短信的手机也能自动在超级岛 / 状态栏胶囊上同步显示与消除
+                    val nowMs = System.currentTimeMillis()
+                    if (curPrefs.pickupLiveCapsuleEnabled && nowMs - lastPickupSyncMs >= 45_000L) {
+                        lastPickupSyncMs = nowMs
+                        try {
+                            val db = LedgerDbHelper.getInstance(appCtx)
+                            val prevUnpickedCodes = db.listLocalPickupCodes().filter { !it.isPicked }.map { it.code }.toSet()
+                            val (remotePickups, _) = BackendClient(curPrefs).fetchPickupCodes(includePicked = true, limit = 60)
+                            if (remotePickups != null) {
+                                val merged = db.replaceSyncedPickupCacheAndMerge(remotePickups)
+                                val hasNew = merged.any { !it.isPicked && it.code !in prevUnpickedCodes }
+                                LedgerNotificationHelper.syncPickupLiveNotification(appCtx, merged, alertOnNew = hasNew)
+                            }
+                        } catch (_: Exception) {
+                        }
                     }
                     val sinceId = curPrefs.lastHandledOtpId
                     val (status, err) = BackendClient(curPrefs).waitOtpArrival(sinceId = sinceId, timeoutSec = 25)

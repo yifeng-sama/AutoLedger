@@ -853,6 +853,67 @@ data class PickupCodeItem(
     fun stableKey(): String = if (id > 0L) "s_$id" else "l_${localId ?: -id}"
 }
 
+data class HistoryImportCandidate(
+    val merchant: String,
+    val amountCents: Long,
+    val direction: String, // expense | income
+    val occurredAt: Long,
+    val timePrecision: String = "minute", // minute | day
+    val channel: String = "manual",
+    val paymentMethod: String = "",
+    val category: String = "其他",
+    val purpose: String = "",
+    val owner: String = "me",
+    val sourceImages: List<Int> = emptyList(),
+    val mergedCount: Int = 1
+)
+
+data class HistoryImportExisting(
+    val id: Long,
+    val merchant: String,
+    val amountCents: Long,
+    val direction: String,
+    val occurredAt: Long,
+    val channel: String,
+    val paymentMethod: String,
+    val category: String,
+    val purpose: String,
+    val owner: String
+)
+
+data class HistoryImportPreviewItem(
+    val itemKey: String,
+    val status: String, // new | conflict | identical
+    val defaultAction: String, // insert | keep_existing | skip
+    val diffFields: List<String>,
+    val imported: HistoryImportCandidate,
+    val existing: HistoryImportExisting?
+)
+
+data class HistoryImportPreviewResult(
+    val engine: String,
+    val screenshotCount: Int,
+    val rawExtractedCount: Int,
+    val crossScreenshotDeduped: Int,
+    val totalUniqueCount: Int,
+    val newCount: Int,
+    val conflictCount: Int,
+    val identicalCount: Int,
+    val items: List<HistoryImportPreviewItem>
+)
+
+data class HistoryImportCommitDecision(
+    val action: String, // insert | overwrite | skip | keep_both
+    val existingId: Long? = null,
+    val candidate: HistoryImportCandidate
+)
+
+data class HistoryImportCommitResult(
+    val inserted: Int,
+    val overwritten: Int,
+    val skipped: Int
+)
+
 class OverviewCache(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("auto_ledger_overview_cache", Context.MODE_PRIVATE)
 

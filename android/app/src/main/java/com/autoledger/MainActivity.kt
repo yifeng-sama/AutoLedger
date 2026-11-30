@@ -91,6 +91,7 @@ import com.autoledger.ui.AutoLedgerTheme
 import com.autoledger.ui.BudgetAndCustodyDialog
 import com.autoledger.ui.CalendarAndToolsTab
 import com.autoledger.ui.EditTransactionFullDialog
+import com.autoledger.ui.HistoryImportDialog
 import com.autoledger.ui.LedgerIcons
 import com.autoledger.ui.LocalLedgerColors
 import com.autoledger.ui.ManualAddDialog
@@ -230,6 +231,7 @@ fun AutoLedgerMainScreen(
 
     var showManualAddMode by remember { mutableStateOf<String?>(null) }
     var showBudgetDialog by remember { mutableStateOf(false) }
+    var showHistoryImportDialog by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<ServerTransactionItem?>(null) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
@@ -266,6 +268,13 @@ fun AutoLedgerMainScreen(
     LaunchedEffect(Unit) {
         OtpArrivalWatcher.ensureRunning(context)
         SmsInboxObserver.ensureRegistered(context)
+    }
+
+    // 只要未取快递列表变化，自动同步刷新澎湃超级岛与状态栏左上角实时胶囊（全部已取自动消失）
+    LaunchedEffect(pickupCodes) {
+        withContext(Dispatchers.IO) {
+            LedgerNotificationHelper.syncPickupLiveNotification(context, pickupCodes, alertOnNew = false)
+        }
     }
 
     // 静默同步热配置规则（0KB 免发包生效）并检查是否有新版增量/全量 OTA
@@ -1428,6 +1437,7 @@ fun AutoLedgerMainScreen(
                         onOpenOtpVault = { showOtpVaultDialog = true },
                         onRefreshOtpStatus = { otpRefreshTrigger++ },
                         onOpenBudgetDialog = { showBudgetDialog = true },
+                        onOpenHistoryImport = { showHistoryImportDialog = true },
                         onOpenUpdateDialog = { upd ->
                             availableUpdate = upd
                             showUpdateDialog = true
@@ -1472,6 +1482,10 @@ fun AutoLedgerMainScreen(
         ManualAddDialog(
             defaultMode = mode,
             custodyName = overview?.custodySummary?.name ?: "亲属卡/代管",
+            onOpenHistoryImport = {
+                showManualAddMode = null
+                showHistoryImportDialog = true
+            },
             onDismiss = { showManualAddMode = null },
             onSubmit = { res ->
                 showManualAddMode = null
@@ -1582,6 +1596,16 @@ fun AutoLedgerMainScreen(
                     }
                 }
             }
+        )
+    }
+
+    if (showHistoryImportDialog) {
+        HistoryImportDialog(
+            prefs = prefs,
+            defaultOwner = selectedOwner,
+            custodyName = overview?.custodySummary?.name ?: "亲属卡",
+            onDismiss = { showHistoryImportDialog = false },
+            onImportCompleted = { refreshTrigger++ }
         )
     }
 
