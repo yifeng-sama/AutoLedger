@@ -1,0 +1,571 @@
+package com.autoledger.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.autoledger.data.CategoryStatItem
+import com.autoledger.data.DayStatItem
+import com.autoledger.data.OverviewParser
+import java.util.Calendar
+import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToLong
+
+/**
+ * 独立 6 大类色盘环形图：绝不与任何主题强调色重合；点击图例或扇区即可聚焦单项，中心同步切换。
+ */
+@Composable
+fun CategoryDonutChart(
+    categories: List<CategoryStatItem>,
+    totalExpenseCents: Long,
+    selectedCategory: String?,
+    onSelectCategory: (String?) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+
+    if (categories.isEmpty() || totalExpenseCents <= 0L) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("当月暂无支出分类数据", style = PulseType.meta, color = sem.textMuted)
+        }
+        return
+    }
+
+    val total = categories.sumOf { it.amountCents }.coerceAtLeast(1L).toDouble()
+    val sweeps = categories.map { (it.amountCents / total * 360.0).toFloat() }
+    val selectedItem = selectedCategory?.let { sel -> categories.firstOrNull { it.category == sel } }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(120.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .size(116.dp)
+                    .pointerInput(categories, selectedCategory) {
+                        detectTapGestures { offset ->
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val dx = offset.x - cx
+                            val dy = offset.y - cy
+                            val dist = hypot(dx, dy)
+                            val radius = minOf(size.width, size.height) / 2f
+                            if (dist < radius * 0.45f) {
+                                onSelectCategory(null)
+                                return@detectTapGestures
+                            }
+                            if (dist <= radius) {
+                                var angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat() + 90f
+                                if (angle < 0f) angle += 360f
+                                var acc = 0f
+                                for (i in categories.indices) {
+                                    acc += sweeps[i]
+                                    if (angle <= acc) {
+                                        val clicked = categories[i].category
+                                        onSelectCategory(if (clicked == selectedCategory) null else clicked)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+            ) {
+                val baseStroke = 13.dp.toPx()
+                val selectedStroke = 17.dp.toPx()
+                val inset = selectedStroke / 2f + 1.dp.toPx()
+                val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
+                val topLeft = Offset(inset, inset)
+
+                var startAngle = -90f
+                categories.forEachIndexed { idx, item ->
+                    val sweep = sweeps[idx]
+                    val isSel = item.category == selectedCategory
+                    val color = categoryDotColor(item.category, sem.isDark)
+                    val alpha = if (selectedCategory == null || isSel) 1f else 0.25f
+                    drawArc(
+                        color = color.copy(alpha = alpha),
+                        startAngle = startAngle,
+                        sweepAngle = (sweep - 1.5f).coerceAtLeast(1.5f),
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = if (isSel) selectedStroke else baseStroke, cap = StrokeCap.Butt)
+                    )
+                    startAngle += sweep
+                }
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = selectedItem?.category ?: "净支出",
+                    style = PulseType.caption,
+                    color = sem.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "¥${compactYuan(selectedItem?.amountCents ?: totalExpenseCents)}",
+                    style = PulseType.titleSmall,
+                    color = sem.textPrimary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (selectedItem != null) {
+                    Text(
+                        text = "${selectedItem.percent.toInt()}%",
+                        style = PulseType.caption,
+                        color = sem.accent,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            categories.take(6).forEach { item ->
+                val color = categoryDotColor(item.category, sem.isDark)
+                val isSel = item.category == selectedCategory
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSel) sem.subCardBg else Color.Transparent)
+                        .clickable { onSelectCategory(if (isSel) null else item.category) }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(color)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = item.category,
+                        style = PulseType.label,
+                        fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                        color = sem.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "¥${String.format(Locale.US, "%.0f", item.amountCents / 100.0)}",
+                        style = PulseType.label,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sem.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "${item.percent.toInt()}%",
+                        style = PulseType.caption,
+                        color = sem.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.width(30.dp),
+                        textAlign = TextAlign.End
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 每日消费柱状图：保留零消费日短桩，叠加虚线日均参考线，字号严格 ≥ 11sp。
+ */
+@Composable
+fun DailyBarChart(
+    days: List<DayStatItem>,
+    selectedDay: Int?,
+    onSelectDay: (Int) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val maxExpense = days.maxOfOrNull { it.expenseCents } ?: 0L
+    if (maxExpense <= 0L) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("当月暂无每日支出趋势", style = PulseType.meta, color = sem.textMuted)
+        }
+        return
+    }
+
+    val activeDays = days.count { it.expenseCents > 0L }.coerceAtLeast(1)
+    val avgExpense = days.sumOf { it.expenseCents } / activeDays
+    val avgRatio = (avgExpense.toFloat() / maxExpense.toFloat()).coerceIn(0f, 1f)
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "消费日均 ${formatMoneyYuan(avgExpense, whole = true)}",
+                style = PulseType.caption,
+                color = sem.textMuted
+            )
+            Text(
+                text = "单日最高 ${formatMoneyYuan(maxExpense, whole = true)}",
+                style = PulseType.caption,
+                color = sem.textSecondary
+            )
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // 虚线均值参考线
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(86.dp)
+            ) {
+                val y = size.height * (1f - avgRatio)
+                drawLine(
+                    color = sem.textMuted.copy(alpha = 0.55f),
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()))
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                days.forEach { d ->
+                    val ratio = (d.expenseCents.toFloat() / maxExpense.toFloat()).coerceIn(0f, 1f)
+                    val barH = if (d.expenseCents > 0L) (ratio * 80f).coerceAtLeast(6f) else 3f
+                    val isSel = selectedDay == d.day
+                    val barColor = when {
+                        isSel -> sem.accent
+                        d.expenseCents > 0L -> sem.accent.copy(alpha = 0.55f)
+                        else -> sem.faint.copy(alpha = 0.45f)
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(20.dp)
+                            .clickable { onSelectDay(d.day) }
+                    ) {
+                        Box(
+                            modifier = Modifier.height(86.dp),
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(10.dp)
+                                    .height(barH.dp)
+                                    .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                                    .background(barColor)
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "${d.day}",
+                            style = PulseType.caption,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSel) sem.accent else sem.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 4 级量化热力月历（12% / 24% / 38% / 54% 混合）：
+ * - 选中日期使用 2dp 墨色外环，绝不遮盖当日消费热力色阶；
+ * - 今日以主题色下划线标出；到期提醒日右上角显示 5dp 紧急点；
+ * - 底部自带 5 级热力图例，金额字号严格 ≥ 11sp。
+ */
+@Composable
+fun MonthlyCalendarGrid(
+    ym: String,
+    days: List<DayStatItem>,
+    selectedDay: Int?,
+    onSelectDay: (Int) -> Unit,
+    dueDays: Set<Int> = emptySet()
+) {
+    val sem = LocalLedgerColors.current
+    val (year, month, daysInMonth) = OverviewParser.parseYmInfo(ym)
+    val todayCal = Calendar.getInstance()
+    val isCurrentMonth = todayCal.get(Calendar.YEAR) == year && (todayCal.get(Calendar.MONTH) + 1) == month
+    val todayDay = if (isCurrentMonth) todayCal.get(Calendar.DAY_OF_MONTH) else -1
+
+    val firstDayOfWeek = Calendar.getInstance().apply { set(year, month - 1, 1) }.get(Calendar.DAY_OF_WEEK)
+    val leadingBlanks = (firstDayOfWeek + 5) % 7
+    val dayMap = days.associateBy { it.day }
+    val maxDayExpense = days.maxOfOrNull { it.expenseCents }?.coerceAtLeast(1L) ?: 1L
+    val weekHeaders = listOf("一", "二", "三", "四", "五", "六", "日")
+
+    val heatColors = listOf(
+        Color.Transparent,
+        lerp(sem.cardBg, sem.accent, 0.12f),
+        lerp(sem.cardBg, sem.accent, 0.24f),
+        lerp(sem.cardBg, sem.accent, 0.38f),
+        lerp(sem.cardBg, sem.accent, 0.54f)
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            weekHeaders.forEach { w ->
+                Text(
+                    text = w,
+                    style = PulseType.caption,
+                    color = sem.textMuted,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        val totalCells = leadingBlanks + daysInMonth
+        val rows = (totalCells + 6) / 7
+        val dayNumStyle = TextStyle(
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
+            fontFeatureSettings = "tnum",
+            platformStyle = PlatformTextStyle(includeFontPadding = false)
+        )
+        val dayAmtStyle = TextStyle(
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            fontFeatureSettings = "tnum",
+            platformStyle = PlatformTextStyle(includeFontPadding = false)
+        )
+
+        for (r in 0 until rows) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                for (c in 0 until 7) {
+                    val idx = r * 7 + c
+                    val dayNum = idx - leadingBlanks + 1
+                    if (dayNum !in 1..daysInMonth) {
+                        Spacer(Modifier.weight(1f).heightIn(min = 46.dp))
+                    } else {
+                        val stat = dayMap[dayNum]
+                        val exp = stat?.expenseCents ?: 0L
+                        val inc = stat?.incomeCents ?: 0L
+                        val isSel = selectedDay == dayNum
+                        val isToday = dayNum == todayDay
+                        val hasDue = dayNum in dueDays
+                        val heatLevel = when {
+                            exp <= 0L -> 0
+                            exp * 4L <= maxDayExpense -> 1
+                            exp * 2L <= maxDayExpense -> 2
+                            exp * 4L <= maxDayExpense * 3L -> 3
+                            else -> 4
+                        }
+                        val cellBg = when {
+                            heatLevel > 0 -> heatColors[heatLevel]
+                            inc > 0L -> sem.successBg
+                            else -> Color.Transparent
+                        }
+                        val cellShape = RoundedCornerShape(8.dp)
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .clip(cellShape)
+                                .background(cellBg)
+                                .then(
+                                    if (isSel) Modifier.border(2.dp, sem.textPrimary, cellShape)
+                                    else Modifier
+                                )
+                                .clickable { onSelectDay(dayNum) }
+                                .padding(vertical = 4.dp, horizontal = 1.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "$dayNum",
+                                    style = dayNumStyle,
+                                    fontWeight = if (isToday || isSel || exp > 0L) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isToday) sem.accent else sem.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                when {
+                                    isToday && exp <= 0L -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(12.dp)
+                                                .height(2.dp)
+                                                .clip(CircleShape)
+                                                .background(sem.accent)
+                                        )
+                                    }
+                                    exp > 0L -> {
+                                        Text(
+                                            text = compactWholeYuan(exp),
+                                            style = dayAmtStyle,
+                                            color = sem.textSecondary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Clip
+                                        )
+                                    }
+                                    inc > 0L -> {
+                                        Text(
+                                            text = "+${compactWholeYuan(inc)}",
+                                            style = dayAmtStyle,
+                                            color = sem.successText,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Clip
+                                        )
+                                    }
+                                    else -> {
+                                        Spacer(Modifier.height(13.dp))
+                                    }
+                                }
+                            }
+                            if (hasDue) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 4.dp)
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(sem.dangerText)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部量化热力图例
+        HorizontalDivider(thickness = 0.75.dp, color = sem.divider, modifier = Modifier.padding(top = 6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("少", style = PulseType.caption, color = sem.textMuted)
+                heatColors.forEachIndexed { idx, col ->
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(if (idx == 0) sem.subCardBg else col)
+                            .border(0.5.dp, sem.border, RoundedCornerShape(3.dp))
+                    )
+                }
+                Text("多", style = PulseType.caption, color = sem.textMuted)
+            }
+            if (dueDays.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(sem.dangerText)
+                    )
+                    Text("含到期提醒", style = PulseType.caption, color = sem.textMuted)
+                }
+            }
+        }
+    }
+}
+
+fun compactWholeYuan(cents: Long): String {
+    val yuan = (cents / 100.0).roundToLong()
+    return when {
+        yuan >= 10_000L -> String.format(Locale.US, "%.1fw", yuan / 10_000.0)
+        yuan >= 1_000L -> String.format(Locale.US, "%.1fk", yuan / 1_000.0)
+        else -> "$yuan"
+    }
+}
+
+fun compactYuan(cents: Long): String {
+    val yuan = cents / 100.0
+    return when {
+        yuan >= 10_000 -> String.format(Locale.US, "%.1fw", yuan / 10_000.0)
+        yuan >= 1_000 -> String.format(Locale.US, "%.1fk", yuan / 1_000.0)
+        cents % 100L == 0L -> "${cents / 100L}"
+        else -> String.format(Locale.US, "%.0f", yuan)
+    }
+}

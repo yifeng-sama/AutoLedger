@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoLedger 自动记账</string>
+    <string name="accessibility_label">AutoLedger 支付自动识别</string>
+    <string name="accessibility_description">仅在微信或支付宝出现“支付成功”页面时读取金额与商户，用于自动弹出记账通知，数据仅保存在你的手机与自建服务器，绝不上传截图。</string>
+    <string name="notification_listener_label">AutoLedger 支付通知补齐</string>
+</resources>

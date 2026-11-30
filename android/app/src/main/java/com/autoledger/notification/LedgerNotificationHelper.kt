@@ -1,0 +1,473 @@
+package com.autoledger.notification
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
+import androidx.core.content.ContextCompat
+import com.autoledger.MainActivity
+import com.autoledger.OtpQuickPullActivity
+import com.autoledger.QuickPurposeActivity
+import com.autoledger.R
+import com.autoledger.data.LocalTransaction
+import com.autoledger.data.Prefs
+
+object LedgerNotificationHelper {
+
+    const val CHANNEL_ID_CAPTURE = "auto_ledger_capture_v2"
+    const val CHANNEL_ID_SUB_REMIND = "auto_ledger_sub_remind_v1"
+    const val CHANNEL_ID_OTP = "auto_ledger_otp_v1"
+    const val KEY_TEXT_REPLY = "key_purpose_reply"
+    const val ACTION_CONFIRM_TX = "cn.personal.autoledger.ACTION_CONFIRM_TX"
+    const val ACTION_REPLY_PURPOSE = "cn.personal.autoledger.ACTION_REPLY_PURPOSE"
+    const val ACTION_UNDO_TX = "cn.personal.autoledger.ACTION_UNDO_TX"
+    const val ACTION_SUB_PLAN_RENEW = "cn.personal.autoledger.ACTION_SUB_PLAN_RENEW"
+    const val ACTION_SUB_SKIP_RENEW = "cn.personal.autoledger.ACTION_SUB_SKIP_RENEW"
+    const val ACTION_SUB_TO_MANUAL_SKIP = "cn.personal.autoledger.ACTION_SUB_TO_MANUAL_SKIP"
+    const val ACTION_OTP_DISMISS = "cn.personal.autoledger.ACTION_OTP_DISMISS"
+    const val EXTRA_CLIENT_EVENT_ID = "extra_client_event_id"
+    const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
+    const val EXTRA_OPEN_TAB = "extra_open_tab"
+    const val EXTRA_OPEN_OTP_VAULT = "extra_open_otp_vault"
+    const val EXTRA_SUB_ID = "extra_sub_id"
+    const val EXTRA_SUB_NAME = "extra_sub_name"
+    const val EXTRA_OTP_ID = "extra_otp_id"
+    const val EXTRA_OTP_SOURCE = "extra_otp_source"
+
+    fun ensureChannels(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                CHANNEL_ID_CAPTURE,
+                "支付捕获与记账通知",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "捕获到微信、支付宝或工行/招行消费后弹出横幅/焦点通知，可一键确认无误上传、修改花销目的或误记撤销"
+                enableVibration(true)
+                setBypassDnd(true)
+            }
+            nm.createNotificationChannel(channel)
+            val subChannel = NotificationChannel(
+                CHANNEL_ID_SUB_REMIND,
+                "会员到期续费提醒",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "会员到期前 5 天提醒你是否关闭自动续费"
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(subChannel)
+            val otpChannel = NotificationChannel(
+                CHANNEL_ID_OTP,
+                "加密验证码到达通知",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "发件手机收到加密验证码并上传云端后立即弹出横幅，可一键选择拉取解码复制或关闭通知"
+                enableVibration(true)
+                setBypassDnd(true)
+            }
+            nm.createNotificationChannel(otpChannel)
+        }
+    }
+
+    fun otpNotificationId(otpId: String): Int = 92_000 + ((otpId.hashCode() and 0x0FFF))
+
+    fun cancelOtpNotification(context: Context, otpId: String) {
+        NotificationManagerCompat.from(context).cancel(otpNotificationId(otpId))
+    }
+
+    /**
+     * 收到云端加密验证码到达信号后弹出高优先级通知：
+     * - 通知正文绝不含验证码明文；
+     * - 按钮 1「拉取解码并复制」：打开透明轻浮窗拉取密文、本机 ChaCha20-Poly1305 解密并直接写入剪贴板；
+     * - 按钮 2「不拉取·关闭」：直接关闭通知，不拉取也不解密。
+     */
+    fun showOtpArrivalNotification(
+        context: Context,
+        otpId: String,
+        sourceDevice: String,
+        remainingSeconds: Int
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val prefs = Prefs(context)
+        val notifId = otpNotificationId(otpId)
+        val title = "🔐 收到加密验证码（来自 $sourceDevice）"
+        val body = "密文已到达云端（约 ${remainingSeconds} 秒后自动销毁）。是否现在拉取并在本机解码复制到剪贴板？"
+
+        // 点击通知本体打开 App 并弹出验证码收件箱（可查看完整短信正文）
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_OTP_VAULT, true)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Action 1: 拉取解码并复制到剪贴板（通过透明轻 Activity 确保 Android 10~15 剪贴板 100% 可写）
+        val pullIntent = Intent(context, OtpQuickPullActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OTP_ID, otpId)
+            putExtra(EXTRA_OTP_SOURCE, sourceDevice)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val pullPi = PendingIntent.getActivity(
+            context,
+            notifId + 1,
+            pullIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Action 2: 不拉取，直接关闭通知
+        val dismissIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_OTP_DISMISS
+            putExtra(EXTRA_OTP_ID, otpId)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val dismissPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 2,
+            dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val extraBundle = Bundle()
+        // 澎湃 OS 注入超级岛 + 焦点悬浮卡片协议（解决部分 ROM 新建渠道默认关闭悬浮横幅的问题）
+        if (prefs.enableHyperFocus) {
+            HyperFocusHelper.attachOtpHyperFocusExtras(
+                context = context,
+                sourceDevice = sourceDevice,
+                remainingSeconds = remainingSeconds,
+                title = title,
+                body = body,
+                pullPi = pullPi,
+                dismissPi = dismissPi,
+                targetExtras = extraBundle
+            )
+        }
+
+        // 复用已授权悬浮与焦点的主通知渠道 CHANNEL_ID_CAPTURE，无需手动进系统通知分类再开一遍悬浮权限！
+        val targetChannel = if (HyperFocusHelper.isXiaomiFamily()) CHANNEL_ID_CAPTURE else CHANNEL_ID_OTP
+
+        val notification = NotificationCompat.Builder(context, targetChannel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setTimeoutAfter(remainingSeconds.coerceIn(30, 600) * 1000L)
+            .setContentIntent(openPi)
+            .addAction(0, "拉取解码并复制", pullPi)
+            .addAction(0, "不拉取·关闭", dismissPi)
+            .addExtras(extraBundle)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    fun showSubscriptionReminderNotification(
+        context: Context,
+        subId: Long,
+        name: String,
+        expireDate: String,
+        daysLeft: Int,
+        amountCents: Long,
+        autoRenew: Boolean,
+        renewMode: String = if (autoRenew) "auto" else "manual",
+        planRenew: Boolean = autoRenew,
+        priceEstimated: Boolean = false
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val dayDesc = if (daysLeft <= 0) "今天到期" else "还剩 $daysLeft 天到期"
+        val estTag = if (priceEstimated) "预估 " else ""
+        val yuan = String.format(java.util.Locale.US, "%.2f", amountCents / 100.0)
+        val isAuto = renewMode == "auto"
+
+        val title = if (isAuto) {
+            "⏰ 自动续费预警：$name（$dayDesc）"
+        } else {
+            "⏰ 手动续费询问：$name（$dayDesc）"
+        }
+        val body = if (isAuto) {
+            "到期日 $expireDate · 自动续费 ${estTag}¥$yuan（已入预扣）。如不再续费，请提前停续或点下方转为手动！"
+        } else {
+            val statusStr = if (planRenew) "已计入本月预扣" else "暂未计入账单"
+            "到期日 $expireDate · 手动续费 ${estTag}¥$yuan（$statusStr）。本次准备续费并计入账单吗？"
+        }
+
+        val notifId = 80_000 + (subId.toInt() and 0x0FFF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        fun buildSubActionPi(action: String, reqOffset: Int): PendingIntent {
+            val i = Intent(context, NotificationActionReceiver::class.java).apply {
+                this.action = action
+                putExtra(EXTRA_SUB_ID, subId)
+                putExtra(EXTRA_SUB_NAME, name)
+                putExtra(EXTRA_NOTIFICATION_ID, notifId)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                notifId + reqOffset,
+                i,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+
+        if (isAuto) {
+            builder.addAction(0, "继续自动续费", buildSubActionPi(ACTION_SUB_PLAN_RENEW, 1))
+            builder.addAction(0, "改手动/暂不续", buildSubActionPi(ACTION_SUB_TO_MANUAL_SKIP, 2))
+        } else {
+            builder.addAction(0, "计划续费(入账)", buildSubActionPi(ACTION_SUB_PLAN_RENEW, 1))
+            builder.addAction(0, "暂不续费(不入账)", buildSubActionPi(ACTION_SUB_SKIP_RENEW, 2))
+        }
+
+        NotificationManagerCompat.from(context).notify(notifId, builder.build())
+    }
+
+    fun showSubscriptionCalibratedNotification(
+        context: Context,
+        name: String,
+        newAmountCents: Long,
+        newExpireDate: String,
+        wasEstimated: Boolean
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+        val yuan = String.format(java.util.Locale.US, "%.2f", newAmountCents / 100.0)
+        val title = "✅ 会员续费已自动校准：$name"
+        val body = buildString {
+            append("实付 ¥$yuan，")
+            if (wasEstimated) append("已将预估价自动修正为实付价，") else append("已更新下期价格，")
+            append("到期日顺延至 $newExpireDate。")
+        }
+        val notifId = 85_000 + (name.hashCode() and 0x0FFF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    fun notificationIdFor(clientEventId: String): Int {
+        return (clientEventId.hashCode() and 0x7FFFFFFF) % 900_000 + 10_000
+    }
+
+    fun showCapturedNotification(
+        context: Context,
+        tx: LocalTransaction,
+        statusHint: String? = null
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val prefs = Prefs(context)
+        val notifId = notificationIdFor(tx.clientEventId)
+        val dirLabel = when (tx.direction) {
+            "income" -> "收入"
+            "transfer" -> "互转"
+            else -> "支出"
+        }
+        val ownerPrefix = if (tx.owner == "custody") "[亲属卡] " else ""
+        val title = "$ownerPrefix${channelShortName(tx.channel)}$dirLabel ¥${tx.formattedAmount()} · ${tx.category}"
+        val merchantPart = if (tx.merchant.isNotBlank()) "商户：${tx.merchant} | " else ""
+        val purposePart = if (tx.purpose.isNotBlank()) "目的：${tx.purpose}" else "请确认或修改花销目的"
+        val body = buildString {
+            append(merchantPart)
+            append(purposePart)
+            if (!statusHint.isNullOrBlank()) {
+                append("\n")
+                append(statusHint)
+            }
+        }
+
+        // 点击通知本体打开 App
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Action 1: 确认无误（直接上传并删除通知）
+        val confirmIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_CONFIRM_TX
+            putExtra(EXTRA_CLIENT_EVENT_ID, tx.clientEventId)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val confirmPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 1,
+            confirmIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val confirmAction = NotificationCompat.Action.Builder(
+            R.drawable.ic_notification,
+            "确认无误",
+            confirmPi
+        ).build()
+
+        // Action 2 (原生通知): 修改目的（通知栏 RemoteInput 直接输入，发送后直传并删通知）
+        val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
+            .setLabel("输入花销目的（如：请同事午饭）")
+            .build()
+
+        val replyIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_REPLY_PURPOSE
+            putExtra(EXTRA_CLIENT_EVENT_ID, tx.clientEventId)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val replyPi = PendingIntent.getBroadcast(context, notifId + 2, replyIntent, replyFlags)
+
+        val replyAction = NotificationCompat.Action.Builder(
+            R.drawable.ic_notification,
+            "修改目的",
+            replyPi
+        ).addRemoteInput(remoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+
+        // Action 3: 误记撤销
+        val undoIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_UNDO_TX
+            putExtra(EXTRA_CLIENT_EVENT_ID, tx.clientEventId)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val undoPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 3,
+            undoIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val undoAction = NotificationCompat.Action.Builder(
+            R.drawable.ic_notification,
+            "误记撤销",
+            undoPi
+        ).build()
+
+        val extraBundle = Bundle()
+        // 澎湃 OS 焦点通知 + 超级岛 (HyperIsland) 注入
+        if (prefs.enableHyperFocus) {
+            val editActivityIntent = Intent(context, QuickPurposeActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_CLIENT_EVENT_ID, tx.clientEventId)
+                putExtra(EXTRA_NOTIFICATION_ID, notifId)
+            }
+            val editActivityPi = PendingIntent.getActivity(
+                context,
+                notifId + 4,
+                editActivityIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            HyperFocusHelper.attachHyperFocusExtras(
+                context = context,
+                tx = tx,
+                title = title,
+                body = body,
+                confirmPi = confirmPi,
+                editActivityPi = editActivityPi,
+                undoPi = undoPi,
+                targetExtras = extraBundle
+            )
+        }
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_CAPTURE)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(confirmAction)
+            .addAction(replyAction)
+            .addAction(undoAction)
+            .addExtras(extraBundle)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    fun cancelNotification(context: Context, clientEventId: String) {
+        NotificationManagerCompat.from(context).cancel(notificationIdFor(clientEventId))
+    }
+
+    fun cancelNotificationById(context: Context, notifId: Int) {
+        NotificationManagerCompat.from(context).cancel(notifId)
+    }
+
+    private fun channelShortName(channel: String): String = when (channel) {
+        "wechat" -> "微信"
+        "alipay" -> "支付宝"
+        "sms_icbc" -> "工行短信"
+        "sms_cmb" -> "招行短信"
+        else -> "记账"
+    }
+
+    fun canPostNotifications(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+}
