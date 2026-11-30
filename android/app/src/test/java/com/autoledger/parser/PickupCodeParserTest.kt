@@ -66,6 +66,48 @@ class PickupCodeParserTest {
     }
 
     @Test
+    fun parsesYixiaogeJdStationAndDuoduoPatterns() {
+        // 1. 驿小哥「请凭 A21-1-1584 到店 XX 店提取」（使用通用脱敏地名）
+        val yxg = PickupCodeParser.parseAll(
+            "106900003001",
+            "【驿小哥】您好，您微信小店的顺丰 快递1001已到，请凭A21-1-1584到店阳光大学南院店提取。"
+        )
+        assertEquals(1, yxg.size)
+        assertEquals("A21-1-1584", yxg[0].code)
+        assertEquals("驿小哥", yxg[0].carrier)
+        assertEquals("阳光大学南院店", yxg[0].station)
+
+        // 2. 京东快递服务站「请凭取件码 T2347 到取走您的京东快递包裹」
+        val jdStation = PickupCodeParser.parseAll(
+            "106900003002",
+            "【京东快递服务站】请凭取件码T2347到取走您的京东快递包裹"
+        )
+        assertEquals(1, jdStation.size)
+        assertEquals("T2347", jdStation[0].code)
+        assertEquals("京东快递服务站", jdStation[0].carrier)
+        assertEquals("京东快递服务站", jdStation[0].station)
+
+        // 3. 圆通 / 申通「凭 308-4-5422 到多多驿站取尾号 XXXX 包裹」
+        val yto = PickupCodeParser.parseAll(
+            "106900003003",
+            "【圆通快递】凭308-4-5422到多多驿站取尾号0001包裹"
+        )
+        assertEquals(1, yto.size)
+        assertEquals("308-4-5422", yto[0].code)
+        assertEquals("圆通", yto[0].carrier)
+        assertEquals("多多驿站", yto[0].station)
+
+        val sto = PickupCodeParser.parseAll(
+            "106900003004",
+            "【申通快递】凭306-5-6507到多多驿站取尾号0002包裹"
+        )
+        assertEquals(1, sto.size)
+        assertEquals("306-5-6507", sto[0].code)
+        assertEquals("申通", sto[0].carrier)
+        assertEquals("多多驿站", sto[0].station)
+    }
+
+    @Test
     fun rejectsLoginOtpAndBankSms() {
         assertNull(
             PickupCodeParser.parse(
