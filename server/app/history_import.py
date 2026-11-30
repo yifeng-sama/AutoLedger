@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import sqlite3
 import time
 import uuid
 from difflib import SequenceMatcher
@@ -696,12 +697,21 @@ def commit_history_import_decisions(
     decisions: List[Dict[str, Any]],
     owner: str = "me",
     user_id: int = 1,
-) -> Dict[str, int]:
-    """按用户最终决策批量写入历史账单（insert / overwrite / skip）。"""
+) -> Dict[str, Any]:
+    """
+    按用户最终决策批量写入历史账单（insert / overwrite / skip），
+    同时在同一事务内持久化导入批次快照（新增 ID 列表 + 覆盖前完整旧记录快照），支持一键无损撤回。
+    """
     inserted = 0
     overwritten = 0
     skipped = 0
+    total_amount_cents = 0
+    inserted_tx_ids: List[int] = []
+    overwritten_snapshots: List[Dict[str, Any]] = []
+    sample_merchants: List[str] = []
     now_ms = int(time.time() * 1000)
+    batch_key = f"impb_{now_ms}_{uuid.uuid4().hex[:6]}"
+    batch_id: Optional[int] = None
 
     with db.connection() as conn:
         for dec in decisions:
@@ -729,12 +739,34 @@ def commit_history_import_decisions(
                     skipped += 1
                     continue
                 row = conn.execute(
-                    "SELECT id FROM transactions WHERE id = ? AND user_id = ?",
+                    """
+                    SELECT id, occurred_at, amount_cents, direction, channel,
+                           payment_method, merchant, category, purpose,
+                           purpose_source, owner, updated_at
+                    FROM transactions
+                    WHERE id = ? AND user_id = ? AND is_deleted = 0
+                    """,
                     (int(existing_id), user_id),
                 ).fetchone()
                 if not row:
                     skipped += 1
                     continue
+                overwritten_snapshots.append(
+                    {
+                        "id": int(row["id"]),
+                        "occurred_at": int(row["occurred_at"]),
+                        "amount_cents": int(row["amount_cents"]),
+                        "direction": str(row["direction"]),
+                        "channel": str(row["channel"]),
+                        "payment_method": str(row["payment_method"] or ""),
+                        "merchant": str(row["merchant"] or ""),
+                        "category": str(row["category"] or "其他"),
+                        "purpose": str(row["purpose"] or ""),
+                        "purpose_source": str(row["purpose_source"] or "auto"),
+                        "owner": str(row["owner"] or "me"),
+                        "updated_at": int(row["updated_at"]),
+                    }
+                )
                 conn.execute(
                     """
                     UPDATE transactions
@@ -759,9 +791,12 @@ def commit_history_import_decisions(
                     ),
                 )
                 overwritten += 1
+                total_amount_cents += amount_cents
+                if len(sample_merchants) < 4 and merchant not in sample_merchants:
+                    sample_merchants.append(merchant)
             elif action in ("insert", "keep_both"):
                 ceid = f"import-{user_id}-{occurred_at}-{amount_cents}-{uuid.uuid4().hex[:8]}"
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO transactions (
                         user_id, client_event_id, occurred_at, amount_cents, direction,
@@ -788,8 +823,295 @@ def commit_history_import_decisions(
                         now_ms,
                     ),
                 )
+                if cur.lastrowid is not None:
+                    inserted_tx_ids.append(int(cur.lastrowid))
                 inserted += 1
+                total_amount_cents += amount_cents
+                if len(sample_merchants) < 4 and merchant not in sample_merchants:
+                    sample_merchants.append(merchant)
             else:
                 skipped += 1
 
-    return {"inserted": inserted, "overwritten": overwritten, "skipped": skipped}
+        if inserted > 0 or overwritten > 0:
+            bcur = conn.execute(
+                """
+                INSERT INTO import_batches (
+                    user_id, batch_key, owner, inserted_count, overwritten_count, skipped_count,
+                    total_amount_cents, sample_merchants_json, inserted_tx_ids_json,
+                    overwritten_snapshots_json, is_reverted, reverted_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                """,
+                (
+                    user_id,
+                    batch_key,
+                    "custody" if owner == "custody" else "me",
+                    inserted,
+                    overwritten,
+                    skipped,
+                    total_amount_cents,
+                    json.dumps(sample_merchants, ensure_ascii=False),
+                    json.dumps(inserted_tx_ids),
+                    json.dumps(overwritten_snapshots, ensure_ascii=False),
+                    now_ms,
+                ),
+            )
+            batch_id = int(bcur.lastrowid) if bcur.lastrowid is not None else None
+
+    return {
+        "inserted": inserted,
+        "overwritten": overwritten,
+        "skipped": skipped,
+        "batch_id": batch_id,
+        "batch_key": batch_key if batch_id is not None else "",
+    }
+
+
+def list_import_batches(
+    db: Database,
+    user_id: int = 1,
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    """
+    列出当前用户的手动历史导入批次（按时间倒序），并自动识别升级前遗留的旧版历史导入记录作为可撤回批次。
+    """
+    batches: List[Dict[str, Any]] = []
+    tracked_tx_ids: set[int] = set()
+
+    with db.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM import_batches
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (user_id, max(1, min(limit, 100))),
+        ).fetchall()
+
+        for row in rows:
+            ins_ids = json.loads(row["inserted_tx_ids_json"] or "[]")
+            ov_snaps = json.loads(row["overwritten_snapshots_json"] or "[]")
+            samples = json.loads(row["sample_merchants_json"] or "[]")
+            for tid in ins_ids:
+                tracked_tx_ids.add(int(tid))
+
+            active_inserted = 0
+            if ins_ids and not int(row["is_reverted"]):
+                placeholders = ",".join("?" for _ in ins_ids)
+                cnt_row = conn.execute(
+                    f"SELECT COUNT(*) FROM transactions WHERE user_id = ? AND is_deleted = 0 AND id IN ({placeholders})",
+                    [user_id, *[int(x) for x in ins_ids]],
+                ).fetchone()
+                active_inserted = int(cnt_row[0]) if cnt_row else 0
+
+            is_reverted = bool(int(row["is_reverted"]))
+            batches.append(
+                {
+                    "id": int(row["id"]),
+                    "batch_key": str(row["batch_key"]),
+                    "owner": str(row["owner"] or "me"),
+                    "inserted_count": int(row["inserted_count"]),
+                    "active_inserted_count": active_inserted,
+                    "overwritten_count": int(row["overwritten_count"]),
+                    "skipped_count": int(row["skipped_count"]),
+                    "total_amount_cents": int(row["total_amount_cents"]),
+                    "sample_merchants": [str(m) for m in samples if str(m).strip()][:4],
+                    "is_reverted": is_reverted,
+                    "reverted_at": int(row["reverted_at"] or 0),
+                    "created_at": int(row["created_at"]),
+                    "is_legacy": False,
+                    "can_rollback": (not is_reverted) and (active_inserted > 0 or len(ov_snaps) > 0),
+                }
+            )
+
+        # 自动发现旧版（升级 v2.2.0 前）手动历史截图导入但未写入 import_batches 表的有效记录，按提交时间聚合为可撤回批次
+        legacy_rows = conn.execute(
+            """
+            SELECT id, owner, merchant, amount_cents, created_at
+            FROM transactions
+            WHERE user_id = ?
+              AND is_deleted = 0
+              AND (client_event_id LIKE 'import-%' OR device_name = '历史截图导入')
+            ORDER BY created_at DESC
+            LIMIT 500
+            """,
+            (user_id,),
+        ).fetchall()
+
+        legacy_groups: List[List[sqlite3.Row]] = []
+        for lr in legacy_rows:
+            tid = int(lr["id"])
+            if tid in tracked_tx_ids:
+                continue
+            ts = int(lr["created_at"])
+            if legacy_groups and abs(int(legacy_groups[-1][-1]["created_at"]) - ts) <= 10_000:
+                legacy_groups[-1].append(lr)
+            else:
+                legacy_groups.append([lr])
+
+        for grp in legacy_groups:
+            min_ts = min(int(r["created_at"]) for r in grp)
+            max_ts = max(int(r["created_at"]) for r in grp)
+            owners = {str(r["owner"] or "me") for r in grp}
+            grp_owner = next(iter(owners)) if len(owners) == 1 else "me"
+            samples_leg: List[str] = []
+            tot_cents = 0
+            for r in grp:
+                tot_cents += int(r["amount_cents"] or 0)
+                m = str(r["merchant"] or "").strip()
+                if m and m not in samples_leg and len(samples_leg) < 4:
+                    samples_leg.append(m)
+            batches.append(
+                {
+                    "id": -max_ts,
+                    "batch_key": f"legacy_{min_ts}_{max_ts}",
+                    "owner": grp_owner,
+                    "inserted_count": len(grp),
+                    "active_inserted_count": len(grp),
+                    "overwritten_count": 0,
+                    "skipped_count": 0,
+                    "total_amount_cents": tot_cents,
+                    "sample_merchants": samples_leg,
+                    "is_reverted": False,
+                    "reverted_at": 0,
+                    "created_at": max_ts,
+                    "is_legacy": True,
+                    "can_rollback": True,
+                }
+            )
+
+    batches.sort(key=lambda x: int(x["created_at"]), reverse=True)
+    return batches[:limit]
+
+
+def rollback_import_batch(
+    db: Database,
+    batch_key: str,
+    user_id: int = 1,
+) -> Dict[str, Any]:
+    """
+    原子撤回指定批次的手动历史导入：
+    - 软删除该批次新增的所有交易；
+    - 无损恢复该批次覆盖的所有旧交易至导入前原貌；
+    - 兼容旧版（v2.2.0 之前）历史截图导入批次撤回。
+    """
+    clean_key = (batch_key or "").strip()
+    if not clean_key:
+        raise ValueError("批次标识不能为空")
+    now_ms = int(time.time() * 1000)
+
+    # 分支 1：兼容旧版历史导入虚拟批次 legacy_<min_ts>_<max_ts>
+    leg_m = re.match(r"^legacy_(\d+)_(\d+)$", clean_key)
+    if leg_m:
+        min_ts = int(leg_m.group(1))
+        max_ts = int(leg_m.group(2))
+        if min_ts > max_ts or (max_ts - min_ts) > 600_000:
+            raise ValueError("无效的历史批次时间区间")
+        with db.connection() as conn:
+            # 排除已被真实批次追踪的 ID，防止误删
+            tracked_ids: set[int] = set()
+            for br in conn.execute(
+                "SELECT inserted_tx_ids_json FROM import_batches WHERE user_id = ?",
+                (user_id,),
+            ).fetchall():
+                for tid in json.loads(br["inserted_tx_ids_json"] or "[]"):
+                    tracked_ids.add(int(tid))
+
+            cand_rows = conn.execute(
+                """
+                SELECT id FROM transactions
+                WHERE user_id = ?
+                  AND is_deleted = 0
+                  AND created_at >= ? AND created_at <= ?
+                  AND (client_event_id LIKE 'import-%' OR device_name = '历史截图导入')
+                """,
+                (user_id, min_ts, max_ts),
+            ).fetchall()
+            target_ids = [int(r["id"]) for r in cand_rows if int(r["id"]) not in tracked_ids]
+            if not target_ids:
+                raise LookupError("未找到可撤回的旧版导入记录（可能已撤回或删除）")
+            deleted_inserted = 0
+            for tid in target_ids:
+                cur = conn.execute(
+                    "UPDATE transactions SET is_deleted = 1, updated_at = ? WHERE id = ? AND user_id = ? AND is_deleted = 0",
+                    (now_ms, tid, user_id),
+                )
+                deleted_inserted += int(cur.rowcount or 0)
+        return {
+            "batch_key": clean_key,
+            "deleted_inserted": deleted_inserted,
+            "restored_overwritten": 0,
+            "is_legacy": True,
+        }
+
+    # 分支 2：标准导入批次（按 batch_key 或数字 ID 查询）
+    with db.connection() as conn:
+        if clean_key.isdigit():
+            row = conn.execute(
+                "SELECT * FROM import_batches WHERE id = ? AND user_id = ?",
+                (int(clean_key), user_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM import_batches WHERE batch_key = ? AND user_id = ?",
+                (clean_key, user_id),
+            ).fetchone()
+
+        if not row:
+            raise LookupError("导入批次不存在")
+        if int(row["is_reverted"]):
+            raise ValueError("该批导入已经撤回，无需重复操作")
+
+        ins_ids = [int(x) for x in json.loads(row["inserted_tx_ids_json"] or "[]")]
+        ov_snaps = json.loads(row["overwritten_snapshots_json"] or "[]")
+
+        deleted_inserted = 0
+        for tid in ins_ids:
+            cur = conn.execute(
+                "UPDATE transactions SET is_deleted = 1, updated_at = ? WHERE id = ? AND user_id = ? AND is_deleted = 0",
+                (now_ms, tid, user_id),
+            )
+            deleted_inserted += int(cur.rowcount or 0)
+
+        restored_overwritten = 0
+        for snap in ov_snaps:
+            if not isinstance(snap, dict) or snap.get("id") is None:
+                continue
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET occurred_at = ?, amount_cents = ?, direction = ?, channel = ?,
+                    payment_method = ?, merchant = ?, category = ?, purpose = ?,
+                    purpose_source = ?, owner = ?, updated_at = ?
+                WHERE id = ? AND user_id = ? AND is_deleted = 0
+                """,
+                (
+                    int(snap["occurred_at"]),
+                    int(snap["amount_cents"]),
+                    str(snap["direction"]),
+                    str(snap["channel"]),
+                    str(snap.get("payment_method") or ""),
+                    str(snap.get("merchant") or ""),
+                    str(snap.get("category") or "其他"),
+                    str(snap.get("purpose") or ""),
+                    str(snap.get("purpose_source") or "auto"),
+                    str(snap.get("owner") or "me"),
+                    now_ms,
+                    int(snap["id"]),
+                    user_id,
+                ),
+            )
+            restored_overwritten += int(cur.rowcount or 0)
+
+        conn.execute(
+            "UPDATE import_batches SET is_reverted = 1, reverted_at = ? WHERE id = ? AND user_id = ?",
+            (now_ms, int(row["id"]), user_id),
+        )
+
+    return {
+        "batch_id": int(row["id"]),
+        "batch_key": str(row["batch_key"]),
+        "deleted_inserted": deleted_inserted,
+        "restored_overwritten": restored_overwritten,
+        "is_legacy": False,
+    }

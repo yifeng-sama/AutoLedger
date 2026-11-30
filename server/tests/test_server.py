@@ -1976,6 +1976,90 @@ class AutoLedgerServerTests(unittest.TestCase):
         self.assertEqual(overwritten_tx["merchant"], "海底捞")
         self.assertEqual(overwritten_tx["category"], "餐饮")
 
+        # 5. 校验批次列表与一键无损撤回（删除新增 2 笔 + 覆盖的 1 笔精确还原回导入前原貌）
+        batch_key = c["batch_key"]
+        self.assertTrue(batch_key.startswith("impb_"))
+        batches_res = self.client.get("/api/import/batches", headers=self.headers)
+        self.assertEqual(batches_res.status_code, 200)
+        bdata = batches_res.json()
+        self.assertEqual(bdata["rollbackable_count"], 1)
+        b0 = bdata["items"][0]
+        self.assertEqual(b0["batch_key"], batch_key)
+        self.assertEqual(b0["inserted_count"], 2)
+        self.assertEqual(b0["overwritten_count"], 1)
+        self.assertTrue(b0["can_rollback"])
+
+        rb_res = self.client.post(f"/api/import/batches/{batch_key}/rollback", headers=self.headers)
+        self.assertEqual(rb_res.status_code, 200)
+        rb = rb_res.json()
+        self.assertEqual(rb["deleted_inserted"], 2)
+        self.assertEqual(rb["restored_overwritten"], 1)
+
+        # 撤回后应完全恢复为导入前的 2 笔记录，且被覆盖的那笔恢复原商户、原分类与原备注
+        after_rb_txs = self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"]
+        self.assertEqual(len(after_rb_txs), 2)
+        restored_tx = next(t for t in after_rb_txs if t["id"] == conflict_existing_id)
+        self.assertEqual(restored_tx["merchant"], "扫码消费")
+        self.assertEqual(restored_tx["category"], "其他")
+        self.assertEqual(restored_tx["purpose"], "旧备注")
+
+        # 重复撤回同一批次应安全拦截返回 400
+        dup_rb = self.client.post(f"/api/import/batches/{batch_key}/rollback", headers=self.headers)
+        self.assertEqual(dup_rb.status_code, 400)
+
+    def test_v220_legacy_import_batch_discovery_and_rollback(self):
+        """校验升级 v2.2.0 之前已手动导入（无 import_batches 记录）的旧版账单仍可被自动聚合识别并一键撤回。"""
+        import sqlite3
+
+        legacy_ts = 1764000000000
+        db_path = os.path.join(self.tmpdir.name, "test.db")
+        with sqlite3.connect(db_path) as conn:
+            for idx, (m, amt) in enumerate([("示例便利店", 1500), ("示例奶茶", 2200)]):
+                conn.execute(
+                    """
+                    INSERT INTO transactions (
+                        user_id, client_event_id, occurred_at, amount_cents, direction,
+                        channel, payment_method, card_last4, merchant, category,
+                        purpose, purpose_source, device_name, raw_text, merged_sources,
+                        owner, tx_kind, reimburse_status, reimburse_amount_cents,
+                        reimburse_note, created_at, updated_at
+                    ) VALUES (1, ?, ?, ?, 'expense', 'wechat', '零钱', '', ?, '餐饮', '', 'import',
+                              '历史截图导入', '', '["import:wechat"]', 'me', 'normal', 'none', 0, '', ?, ?)
+                    """,
+                    (f"import-1-{legacy_ts}-{amt}-leg{idx}", legacy_ts, amt, m, legacy_ts + idx * 100, legacy_ts + idx * 100),
+                )
+            # 同时放一条正常自动记账，确认撤回旧版导入时绝不会误删正常账单
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    user_id, client_event_id, occurred_at, amount_cents, direction,
+                    channel, payment_method, card_last4, merchant, category,
+                    purpose, purpose_source, device_name, raw_text, merged_sources,
+                    owner, tx_kind, reimburse_status, reimburse_amount_cents,
+                    reimburse_note, created_at, updated_at
+                ) VALUES (1, 'normal-tx-keep', ?, 3000, 'expense', 'wechat', '零钱', '', '正常消费', '餐饮',
+                          '午饭', 'auto', 'Android', '', '["wechat"]', 'me', 'normal', 'none', 0, '', ?, ?)
+                """,
+                (legacy_ts, legacy_ts, legacy_ts),
+            )
+
+        res = self.client.get("/api/import/batches", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        items = res.json()["items"]
+        self.assertEqual(len(items), 1)
+        leg = items[0]
+        self.assertTrue(leg["is_legacy"])
+        self.assertEqual(leg["inserted_count"], 2)
+        self.assertTrue(leg["batch_key"].startswith("legacy_"))
+
+        rb = self.client.post(f"/api/import/batches/{leg['batch_key']}/rollback", headers=self.headers)
+        self.assertEqual(rb.status_code, 200)
+        self.assertEqual(rb.json()["deleted_inserted"], 2)
+
+        rem = self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"]
+        self.assertEqual(len(rem), 1)
+        self.assertEqual(rem[0]["merchant"], "正常消费")
+
 
 if __name__ == "__main__":
     unittest.main()

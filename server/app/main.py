@@ -82,7 +82,9 @@ from .history_import import (
     commit_history_import_decisions,
     compare_candidates_with_ledger,
     deduplicate_candidates_across_screenshots,
+    list_import_batches,
     parse_ocr_screenshot_lines,
+    rollback_import_batch,
     try_parse_screenshots_with_llm,
 )
 from .otp_relay import OtpRelayStore
@@ -2352,6 +2354,30 @@ def create_app(
             user_id=uid,
         )
         return {"ok": True, **summary}
+
+    @app.get("/api/import/batches")
+    async def get_history_import_batches(
+        limit: int = Query(default=30, ge=1, le=100),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        items = list_import_batches(db=db, user_id=uid, limit=limit)
+        rollbackable = sum(1 for x in items if x.get("can_rollback"))
+        return {"ok": True, "items": items, "rollbackable_count": rollbackable}
+
+    @app.post("/api/import/batches/{batch_key}/rollback")
+    async def rollback_history_import_batch(
+        batch_key: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        try:
+            res = rollback_import_batch(db=db, batch_key=batch_key, user_id=uid)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, **res}
 
     # --- 周期性固定账单管理 ---
     @app.get("/api/recurring")

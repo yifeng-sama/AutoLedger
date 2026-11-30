@@ -292,6 +292,25 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pickup_codes_user_status
                     ON pickup_codes(user_id, is_picked, received_at DESC);
+
+                CREATE TABLE IF NOT EXISTS import_batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    batch_key TEXT NOT NULL UNIQUE,
+                    owner TEXT NOT NULL DEFAULT 'me',
+                    inserted_count INTEGER NOT NULL DEFAULT 0,
+                    overwritten_count INTEGER NOT NULL DEFAULT 0,
+                    skipped_count INTEGER NOT NULL DEFAULT 0,
+                    total_amount_cents INTEGER NOT NULL DEFAULT 0,
+                    sample_merchants_json TEXT NOT NULL DEFAULT '[]',
+                    inserted_tx_ids_json TEXT NOT NULL DEFAULT '[]',
+                    overwritten_snapshots_json TEXT NOT NULL DEFAULT '[]',
+                    is_reverted INTEGER NOT NULL DEFAULT 0,
+                    reverted_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_import_batches_user
+                    ON import_batches(user_id, created_at DESC);
                 """
             )
 
