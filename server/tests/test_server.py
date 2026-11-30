@@ -1743,6 +1743,109 @@ class AutoLedgerServerTests(unittest.TestCase):
         remaining = self.client.get("/api/friend-loans", headers=self.headers).json()["items"]
         self.assertEqual(len(remaining), 1)
 
+    def test_v213_pickup_codes_dedup_toggle_and_clear(self):
+        now_ms = int(time.time() * 1000)
+
+        # 1. 创建取件码（模拟短信捕获上报）
+        r1 = self.client.post(
+            "/api/pickup-codes",
+            headers=self.headers,
+            json={
+                "code": "12-3-4567",
+                "station": "阳光小区菜鸟驿站",
+                "carrier": "菜鸟驿站",
+                "raw_text": "【菜鸟驿站】您的包裹已到阳光小区菜鸟驿站，凭取件码12-3-4567到店领取",
+                "sender": "106900001234",
+                "source_device": "主力机",
+                "received_at": now_ms,
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertFalse(r1.json()["deduplicated"])
+        item1 = r1.json()["pickup_code"]
+        self.assertEqual(item1["code"], "12-3-4567")
+        self.assertFalse(item1["is_picked"])
+
+        # 2. 三路并发（广播+短信箱+通知栏）上报同一取件码 -> 24小时内自动防重，不生成重复记录
+        r1_dup = self.client.post(
+            "/api/pickup-codes",
+            headers=self.headers,
+            json={
+                "code": "12-3-4567",
+                "station": "阳光小区菜鸟驿站",
+                "carrier": "菜鸟驿站",
+                "received_at": now_ms + 3000,
+            },
+        )
+        self.assertEqual(r1_dup.status_code, 200)
+        self.assertTrue(r1_dup.json()["deduplicated"])
+        self.assertEqual(r1_dup.json()["pickup_code"]["id"], item1["id"])
+
+        # 3. 再创建第二条取件码（丰巢）
+        r2 = self.client.post(
+            "/api/pickup-codes",
+            headers=self.headers,
+            json={
+                "code": "839201",
+                "station": "小区东门丰巢柜",
+                "carrier": "丰巢",
+                "received_at": now_ms + 60_000,
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        item2 = r2.json()["pickup_code"]
+
+        listing = self.client.get("/api/pickup-codes", headers=self.headers).json()
+        self.assertEqual(listing["unpicked_count"], 2)
+        self.assertEqual(listing["picked_count"], 0)
+        self.assertEqual(listing["items"][0]["id"], item2["id"])  # 最新未取排最前
+
+        # 4. 切换状态：标为「已取」-> 排序自动沉底；再切回「未取」-> 恢复未取
+        st_picked = self.client.post(
+            f"/api/pickup-codes/{item2['id']}/status",
+            headers=self.headers,
+            json={"is_picked": True},
+        )
+        self.assertEqual(st_picked.status_code, 200)
+        self.assertTrue(st_picked.json()["pickup_code"]["is_picked"])
+        self.assertGreater(st_picked.json()["pickup_code"]["picked_at"], 0)
+
+        after_pick = self.client.get("/api/pickup-codes", headers=self.headers).json()
+        self.assertEqual(after_pick["unpicked_count"], 1)
+        self.assertEqual(after_pick["picked_count"], 1)
+        self.assertEqual(after_pick["items"][0]["id"], item1["id"])  # 未取置顶
+
+        st_revert = self.client.post(
+            f"/api/pickup-codes/{item2['id']}/status",
+            headers=self.headers,
+            json={"is_picked": False},
+        )
+        self.assertEqual(st_revert.status_code, 200)
+        self.assertFalse(st_revert.json()["pickup_code"]["is_picked"])
+        self.assertEqual(st_revert.json()["pickup_code"]["picked_at"], 0)
+
+        # 5. 编辑、清理已取与删除
+        upd = self.client.put(
+            f"/api/pickup-codes/{item1['id']}",
+            headers=self.headers,
+            json={"station": "北门菜鸟驿站", "note": "大件"},
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["pickup_code"]["station"], "北门菜鸟驿站")
+        self.assertEqual(upd.json()["pickup_code"]["note"], "大件")
+
+        self.client.post(f"/api/pickup-codes/{item1['id']}/status", headers=self.headers, json={"is_picked": True})
+        cleared = self.client.post("/api/pickup-codes/clear-picked", headers=self.headers).json()
+        self.assertEqual(cleared["deleted"], 1)
+
+        rem = self.client.get("/api/pickup-codes", headers=self.headers).json()
+        self.assertEqual(len(rem["items"]), 1)
+        self.assertEqual(rem["items"][0]["id"], item2["id"])
+
+        del_res = self.client.delete(f"/api/pickup-codes/{item2['id']}", headers=self.headers)
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(len(self.client.get("/api/pickup-codes", headers=self.headers).json()["items"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

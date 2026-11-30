@@ -383,3 +383,26 @@ class FriendLoanStatusRequest(BaseModel):
     record_expense: bool = Field(default=False)
     payment_method: str = Field(default="朋友还款")
     note: str = Field(default="", max_length=120)
+
+
+class PickupCodeCreate(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64)
+    station: str = Field(default="", max_length=120)
+    carrier: str = Field(default="", max_length=48)
+    raw_text: str = Field(default="", max_length=500)
+    sender: str = Field(default="", max_length=64)
+    source_device: str = Field(default="", max_length=64)
+    received_at: Optional[int] = None
+    note: str = Field(default="", max_length=160)
+
+
+class PickupCodeUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    station: Optional[str] = Field(default=None, max_length=120)
+    carrier: Optional[str] = Field(default=None, max_length=48)
+    note: Optional[str] = Field(default=None, max_length=160)
+    is_picked: Optional[bool] = None
+
+
+class PickupCodeStatusRequest(BaseModel):
+    is_picked: bool

@@ -273,6 +273,25 @@ class Database:
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pickup_codes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    code TEXT NOT NULL,
+                    station TEXT NOT NULL DEFAULT '',
+                    carrier TEXT NOT NULL DEFAULT '',
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT '',
+                    source_device TEXT NOT NULL DEFAULT '',
+                    received_at INTEGER NOT NULL,
+                    is_picked INTEGER NOT NULL DEFAULT 0,
+                    picked_at INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pickup_codes_user_status
+                    ON pickup_codes(user_id, is_picked, received_at DESC);
                 """
             )
 
@@ -896,6 +915,80 @@ class Database:
             else:
                 row = conn.execute("SELECT * FROM friend_loans WHERE id = ?", (loan_id,)).fetchone()
             return self.row_to_friend_loan(row) if row else None
+
+    @staticmethod
+    def row_to_pickup_code(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["received_at"] = int(d.get("received_at") or 0)
+        d["is_picked"] = bool(d.get("is_picked", 0))
+        d["picked_at"] = int(d.get("picked_at") or 0)
+        d["created_at"] = int(d.get("created_at") or 0)
+        d["updated_at"] = int(d.get("updated_at") or 0)
+        return d
+
+    def list_pickup_codes(
+        self,
+        user_id: Optional[int] = None,
+        include_picked: bool = True,
+        limit: int = 80,
+    ) -> List[Dict[str, Any]]:
+        where = ["1 = 1"]
+        params: List[Any] = []
+        if user_id is not None:
+            where.append("user_id = ?")
+            params.append(user_id)
+        if not include_picked:
+            where.append("is_picked = 0")
+        params.append(max(1, min(int(limit), 200)))
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM pickup_codes WHERE {' AND '.join(where)} "
+                "ORDER BY is_picked ASC, received_at DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self.row_to_pickup_code(r) for r in rows]
+
+    def find_pickup_code(self, item_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM pickup_codes WHERE id = ? AND user_id = ?",
+                    (item_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM pickup_codes WHERE id = ?", (item_id,)).fetchone()
+            return self.row_to_pickup_code(row) if row else None
+
+    def find_recent_duplicate_pickup_code(
+        self,
+        user_id: int,
+        code: str,
+        received_at: int,
+        unpicked_window_ms: int = 24 * 3600 * 1000,
+        picked_window_ms: int = 10 * 60 * 1000,
+    ) -> Optional[Dict[str, Any]]:
+        norm_code = (code or "").strip().upper()
+        if not norm_code:
+            return None
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM pickup_codes
+                WHERE user_id = ? AND UPPER(TRIM(code)) = ?
+                ORDER BY received_at DESC, id DESC
+                LIMIT 5
+                """,
+                (user_id, norm_code),
+            ).fetchall()
+        for r in rows:
+            item = self.row_to_pickup_code(r)
+            delta = abs(int(received_at) - int(item["received_at"]))
+            if not item["is_picked"] and delta <= unpicked_window_ms:
+                return item
+            if item["is_picked"] and delta <= picked_window_ms:
+                return item
+        return None
 
     def get_category_budgets_map(self, ym: str, owner: str = "me", user_id: int = 1) -> Dict[str, int]:
         with self.connection() as conn:

@@ -55,6 +55,9 @@ from .models import (
     PhonePlanCreate,
     PhonePlanRechargeRequest,
     PhonePlanUpdate,
+    PickupCodeCreate,
+    PickupCodeStatusRequest,
+    PickupCodeUpdate,
     PlannedExpenseCreate,
     PlannedExpenseSettleRequest,
     PlannedExpenseUpdate,
@@ -320,7 +323,7 @@ def create_app(
         return {
             "ok": True,
             "service": "auto-ledger",
-            "version": "2.1.0",
+            "version": "2.1.3",
             "server_time": int(time.time() * 1000),
             "encrypted_transport_enabled": bool(resolved_transport_secret),
             "encrypted_transport_required": False,
@@ -2112,6 +2115,158 @@ def create_app(
         with db.connection() as conn:
             conn.execute("DELETE FROM friend_loans WHERE id = ? AND user_id = ?", (loan_id, uid))
         return {"ok": True, "id": loan_id}
+
+    # --- 快递取件码自动记住与首页管理（支持未取 / 已取双向切换 + 24h 防重） ---
+    @app.get("/api/pickup-codes")
+    async def list_pickup_codes(
+        include_picked: bool = Query(default=True),
+        limit: int = Query(default=80, ge=1, le=200),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        items = db.list_pickup_codes(user_id=uid, include_picked=include_picked, limit=limit)
+        all_rows = items if include_picked else db.list_pickup_codes(user_id=uid, include_picked=True, limit=200)
+        unpicked_count = sum(1 for x in all_rows if not x.get("is_picked"))
+        picked_count = sum(1 for x in all_rows if x.get("is_picked"))
+        return {
+            "items": items,
+            "unpicked_count": unpicked_count,
+            "picked_count": picked_count,
+        }
+
+    @app.post("/api/pickup-codes")
+    async def create_pickup_code(
+        payload: PickupCodeCreate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        now_ms = int(time.time() * 1000)
+        norm_code = payload.code.strip()
+        if not norm_code:
+            raise HTTPException(status_code=400, detail="取件码不能为空")
+        recv_at = int(payload.received_at) if payload.received_at and payload.received_at > 0 else now_ms
+
+        dup = db.find_recent_duplicate_pickup_code(user_id=uid, code=norm_code, received_at=recv_at)
+        if dup is not None:
+            # 若已有同码未取记录但新来源补全了驿站/快递信息，则顺便补齐空字段
+            patch_fields: Dict[str, Any] = {}
+            if not dup.get("station") and payload.station.strip():
+                patch_fields["station"] = payload.station.strip()
+            if not dup.get("carrier") and payload.carrier.strip():
+                patch_fields["carrier"] = payload.carrier.strip()
+            if not dup.get("raw_text") and payload.raw_text.strip():
+                patch_fields["raw_text"] = payload.raw_text.strip()[:500]
+            if patch_fields:
+                patch_fields["updated_at"] = now_ms
+                set_sql = ", ".join(f"{k} = ?" for k in patch_fields.keys())
+                with db.connection() as conn:
+                    conn.execute(
+                        f"UPDATE pickup_codes SET {set_sql} WHERE id = ? AND user_id = ?",
+                        list(patch_fields.values()) + [dup["id"], uid],
+                    )
+                dup = db.find_pickup_code(dup["id"], user_id=uid) or dup
+            return {"ok": True, "deduplicated": True, "pickup_code": dup}
+
+        with db.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO pickup_codes (
+                    user_id, code, station, carrier, raw_text, sender,
+                    source_device, received_at, is_picked, picked_at, note,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    norm_code,
+                    payload.station.strip(),
+                    payload.carrier.strip(),
+                    payload.raw_text.strip()[:500],
+                    payload.sender.strip(),
+                    payload.source_device.strip(),
+                    recv_at,
+                    payload.note.strip(),
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            item_id = int(cur.lastrowid)
+        created = db.find_pickup_code(item_id, user_id=uid)
+        return {"ok": True, "deduplicated": False, "pickup_code": created}
+
+    @app.put("/api/pickup-codes/{item_id}")
+    async def update_pickup_code(
+        item_id: int,
+        payload: PickupCodeUpdate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_pickup_code(item_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="取件码记录不存在")
+        data = payload.model_dump(exclude_none=True)
+        now_ms = int(time.time() * 1000)
+        if "code" in data:
+            data["code"] = data["code"].strip()
+            if not data["code"]:
+                raise HTTPException(status_code=400, detail="取件码不能为空")
+        for key in ("station", "carrier", "note"):
+            if key in data:
+                data[key] = data[key].strip()
+        if "is_picked" in data:
+            is_picked = bool(data["is_picked"])
+            data["is_picked"] = 1 if is_picked else 0
+            data["picked_at"] = now_ms if is_picked else 0
+        if not data:
+            return {"ok": True, "pickup_code": existing}
+        data["updated_at"] = now_ms
+        set_sql = ", ".join(f"{k} = ?" for k in data.keys())
+        with db.connection() as conn:
+            conn.execute(
+                f"UPDATE pickup_codes SET {set_sql} WHERE id = ? AND user_id = ?",
+                list(data.values()) + [item_id, uid],
+            )
+        updated = db.find_pickup_code(item_id, user_id=uid)
+        return {"ok": True, "pickup_code": updated}
+
+    @app.post("/api/pickup-codes/{item_id}/status")
+    async def set_pickup_code_status(
+        item_id: int,
+        payload: PickupCodeStatusRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_pickup_code(item_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="取件码记录不存在")
+        now_ms = int(time.time() * 1000)
+        is_picked_int = 1 if payload.is_picked else 0
+        picked_at = now_ms if payload.is_picked else 0
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE pickup_codes SET is_picked = ?, picked_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (is_picked_int, picked_at, now_ms, item_id, uid),
+            )
+        updated = db.find_pickup_code(item_id, user_id=uid)
+        return {"ok": True, "pickup_code": updated}
+
+    @app.delete("/api/pickup-codes/{item_id}")
+    async def delete_pickup_code(item_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_pickup_code(item_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="取件码记录不存在")
+        with db.connection() as conn:
+            conn.execute("DELETE FROM pickup_codes WHERE id = ? AND user_id = ?", (item_id, uid))
+        return {"ok": True, "id": item_id}
+
+    @app.post("/api/pickup-codes/clear-picked")
+    async def clear_picked_codes(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        uid = int(user["id"])
+        with db.connection() as conn:
+            cur = conn.execute("DELETE FROM pickup_codes WHERE user_id = ? AND is_picked = 1", (uid,))
+            deleted = int(cur.rowcount or 0)
+        return {"ok": True, "deleted": deleted}
 
     # --- 周期性固定账单管理 ---
     @app.get("/api/recurring")
