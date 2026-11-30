@@ -47,6 +47,8 @@ from .models import (
     FriendLoanCreate,
     FriendLoanStatusRequest,
     FriendLoanUpdate,
+    HistoryImportCommitRequest,
+    HistoryImportPreviewRequest,
     IngestResponse,
     InviteCodeUpdateRequest,
     LoginRequest,
@@ -76,6 +78,13 @@ from .models import (
 from .commitments import compute_monthly_commitment_summary
 from .credit_bills import enrich_credit_bill, normalize_monthly_bills
 from .friend_loans import enrich_friend_loan, normalize_due_fields
+from .history_import import (
+    commit_history_import_decisions,
+    compare_candidates_with_ledger,
+    deduplicate_candidates_across_screenshots,
+    parse_ocr_screenshot_lines,
+    try_parse_screenshots_with_llm,
+)
 from .otp_relay import OtpRelayStore
 from .phone_plans import enrich_phone_plan, initial_deducted_ym, sync_phone_plan_deductions
 from .planning import (
@@ -323,7 +332,7 @@ def create_app(
         return {
             "ok": True,
             "service": "auto-ledger",
-            "version": "2.1.3",
+            "version": "2.1.5",
             "server_time": int(time.time() * 1000),
             "encrypted_transport_enabled": bool(resolved_transport_secret),
             "encrypted_transport_required": False,
@@ -2267,6 +2276,82 @@ def create_app(
             cur = conn.execute("DELETE FROM pickup_codes WHERE user_id = ? AND is_picked = 1", (uid,))
             deleted = int(cur.rowcount or 0)
         return {"ok": True, "deleted": deleted}
+
+    # --- 多截图历史账单导入（跨图自动去重合并 + 与软件内现有账本冲突比对，由用户决定保留版本） ---
+    @app.post("/api/import/preview-screenshots")
+    async def preview_history_import(
+        payload: HistoryImportPreviewRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        screenshots_dicts = [s.model_dump() for s in payload.screenshots]
+
+        raw_candidates: List[Dict[str, Any]] = []
+        used_engine = "rule"
+        if payload.use_llm:
+            llm_items = await try_parse_screenshots_with_llm(
+                screenshots=screenshots_dicts,
+                db=db,
+                owner=payload.owner,
+                user_id=uid,
+                today=today,
+            )
+            if llm_items:
+                raw_candidates = llm_items
+                used_engine = "llm"
+
+        if not raw_candidates:
+            for s in screenshots_dicts:
+                raw_candidates.extend(
+                    parse_ocr_screenshot_lines(
+                        image_index=int(s.get("image_index") or 1),
+                        ocr_lines=list(s.get("ocr_lines") or []),
+                        db=db,
+                        owner=payload.owner,
+                        user_id=uid,
+                        today=today,
+                    )
+                )
+
+        deduped, cross_dup_removed = deduplicate_candidates_across_screenshots(raw_candidates)
+        preview_items = compare_candidates_with_ledger(
+            db=db,
+            candidates=deduped,
+            owner=payload.owner,
+            user_id=uid,
+        )
+
+        new_count = sum(1 for x in preview_items if x["status"] == "new")
+        conflict_count = sum(1 for x in preview_items if x["status"] == "conflict")
+        identical_count = sum(1 for x in preview_items if x["status"] == "identical")
+
+        return {
+            "ok": True,
+            "engine": used_engine,
+            "screenshot_count": len(screenshots_dicts),
+            "raw_extracted_count": len(raw_candidates),
+            "cross_screenshot_deduped": cross_dup_removed,
+            "total_unique_count": len(preview_items),
+            "new_count": new_count,
+            "conflict_count": conflict_count,
+            "identical_count": identical_count,
+            "items": preview_items,
+        }
+
+    @app.post("/api/import/commit")
+    async def commit_history_import(
+        payload: HistoryImportCommitRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        summary = commit_history_import_decisions(
+            db=db,
+            decisions=[d.model_dump() for d in payload.decisions],
+            owner=payload.owner,
+            user_id=uid,
+        )
+        return {"ok": True, **summary}
 
     # --- 周期性固定账单管理 ---
     @app.get("/api/recurring")

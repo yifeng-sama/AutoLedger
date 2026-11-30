@@ -406,3 +406,33 @@ class PickupCodeUpdate(BaseModel):
 
 class PickupCodeStatusRequest(BaseModel):
     is_picked: bool
+
+
+class HistoryScreenshotInput(BaseModel):
+    image_index: int = Field(default=1, ge=1, le=50)
+    ocr_lines: List[str] = Field(default_factory=list, max_length=400)
+
+
+class HistoryImportPreviewRequest(BaseModel):
+    screenshots: List[HistoryScreenshotInput] = Field(..., min_length=1, max_length=30)
+    owner: str = Field(default="me", pattern="^(me|custody)$")
+    use_llm: bool = Field(default=True)
+
+
+class HistoryImportDecisionItem(BaseModel):
+    action: str = Field(..., pattern="^(insert|overwrite|use_imported|keep_existing|keep_both|skip)$")
+    existing_id: Optional[int] = None
+    merchant: str = Field(default="", max_length=64)
+    amount_cents: int = Field(default=0, ge=0, le=50000000)
+    direction: str = Field(default="expense", pattern="^(expense|income|transfer)$")
+    occurred_at: int = Field(default=0, ge=0)
+    channel: str = Field(default="manual", max_length=32)
+    payment_method: str = Field(default="", max_length=48)
+    category: str = Field(default="其他", max_length=32)
+    purpose: str = Field(default="", max_length=80)
+    owner: str = Field(default="me", pattern="^(me|custody)$")
+
+
+class HistoryImportCommitRequest(BaseModel):
+    owner: str = Field(default="me", pattern="^(me|custody)$")
+    decisions: List[HistoryImportDecisionItem] = Field(..., min_length=1, max_length=500)

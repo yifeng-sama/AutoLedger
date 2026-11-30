@@ -1846,6 +1846,136 @@ class AutoLedgerServerTests(unittest.TestCase):
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(len(self.client.get("/api/pickup-codes", headers=self.headers).json()["items"]), 0)
 
+    def test_v215_history_import_multi_screenshot_dedup_and_conflict_resolution(self):
+        import datetime as dt
+        from app.qq_bot import TZ_SHANGHAI
+
+        # 1. 软件内先写入两条历史记录：
+        #    - 一条完全一致（瑞幸咖啡 18.00）
+        #    - 一条与新导入有冲突（金额时间相同 35.00，但软件里商户为「扫码消费」分类为「其他」，截图里为「海底捞」分类「餐饮」）
+        t_luckin = int(dt.datetime(2026, 11, 20, 9, 15, tzinfo=TZ_SHANGHAI).timestamp() * 1000)
+        t_hotpot = int(dt.datetime(2026, 11, 20, 18, 30, tzinfo=TZ_SHANGHAI).timestamp() * 1000)
+
+        r_ex1 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "hist-ex-1",
+                "occurred_at": t_luckin,
+                "amount_cents": 1800,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "瑞幸咖啡",
+                "category": "餐饮",
+                "purpose": "咖啡/饮品",
+            },
+        )
+        self.assertEqual(r_ex1.status_code, 200)
+
+        r_ex2 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "hist-ex-2",
+                "occurred_at": t_hotpot,
+                "amount_cents": 3500,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "扫码消费",
+                "category": "其他",
+                "purpose": "旧备注",
+            },
+        )
+        self.assertEqual(r_ex2.status_code, 200)
+        conflict_existing_id = r_ex2.json()["transaction"]["id"]
+
+        # 2. 模拟 2 张有重叠区域的滚动截图 OCR 文本（两张图都包含「星巴克 42.00」，且含月度汇总噪音行）
+        preview_res = self.client.post(
+            "/api/import/preview-screenshots",
+            headers=self.headers,
+            json={
+                "owner": "me",
+                "use_llm": False,
+                "screenshots": [
+                    {
+                        "image_index": 1,
+                        "ocr_lines": [
+                            "微信账单",
+                            "2026年11月",
+                            "支出¥999.00 收入¥0.00",
+                            "海底捞",
+                            "-35.00",
+                            "2026-11-20 18:30",
+                            "零钱",
+                            "星巴克",
+                            "-42.00",
+                            "2026-11-20 14:20",
+                        ],
+                    },
+                    {
+                        "image_index": 2,
+                        "ocr_lines": [
+                            "微信账单",
+                            "星巴克",
+                            "-42.00",
+                            "2026-11-20 14:20",
+                            "瑞幸咖啡",
+                            "-18.00",
+                            "2026-11-20 09:15",
+                            "全家便利店",
+                            "-12.50",
+                            "2026-11-19 20:05",
+                        ],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(preview_res.status_code, 200)
+        p = preview_res.json()
+        self.assertEqual(p["raw_extracted_count"], 5)
+        self.assertEqual(p["cross_screenshot_deduped"], 1)  # 两张图重叠的星巴克自动去重合并
+        self.assertEqual(p["total_unique_count"], 4)
+        self.assertEqual(p["new_count"], 2)       # 星巴克 + 全家便利店
+        self.assertEqual(p["conflict_count"], 1)  # 海底捞 vs 扫码消费
+        self.assertEqual(p["identical_count"], 1) # 瑞幸咖啡完全一致
+
+        by_merchant = {it["imported"]["merchant"]: it for it in p["items"]}
+        self.assertEqual(by_merchant["星巴克"]["imported"]["source_images"], [1, 2])
+        self.assertEqual(by_merchant["海底捞"]["status"], "conflict")
+        self.assertEqual(by_merchant["海底捞"]["existing"]["id"], conflict_existing_id)
+        self.assertIn("merchant", by_merchant["海底捞"]["diff_fields"])
+        self.assertIn("category", by_merchant["海底捞"]["diff_fields"])
+        self.assertEqual(by_merchant["瑞幸咖啡"]["status"], "identical")
+
+        # 3. 模拟用户决策：新记录导入、冲突项选择「用新导入覆盖」、完全一致项跳过
+        decisions = []
+        for it in p["items"]:
+            imp = it["imported"]
+            if it["status"] == "new":
+                decisions.append({"action": "insert", **imp})
+            elif it["status"] == "conflict":
+                decisions.append({"action": "overwrite", "existing_id": it["existing"]["id"], **imp})
+            else:
+                decisions.append({"action": "skip", **imp})
+
+        commit_res = self.client.post(
+            "/api/import/commit",
+            headers=self.headers,
+            json={"owner": "me", "decisions": decisions},
+        )
+        self.assertEqual(commit_res.status_code, 200)
+        c = commit_res.json()
+        self.assertEqual(c["inserted"], 2)
+        self.assertEqual(c["overwritten"], 1)
+        self.assertEqual(c["skipped"], 1)
+
+        # 4. 校验最终账本：共 4 笔（原 2 笔 + 新增 2 笔，冲突那笔已就地覆盖为「海底捞/餐饮」无重复）
+        all_txs = self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"]
+        self.assertEqual(len(all_txs), 4)
+        overwritten_tx = next(t for t in all_txs if t["id"] == conflict_existing_id)
+        self.assertEqual(overwritten_tx["merchant"], "海底捞")
+        self.assertEqual(overwritten_tx["category"], "餐饮")
+
 
 if __name__ == "__main__":
     unittest.main()
