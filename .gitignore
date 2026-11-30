@@ -1,0 +1,38 @@
+# 敏感密钥、数据库快照、签名证书、本地部署目标与构建产物绝不进入版本控制
+*.keystore
+*.jks
+keystore.properties
+.env
+.env.*
+!.env.cloud.example
+.deploy.local
+!.deploy.local.example
+server/data/
+dist/
+_draft/
+*.apk
+*.patch
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Android / Gradle / IDE 缓存与构建目录
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+.idea/
+*.iml
+
+# Python 缓存与测试产物
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# macOS / OS 临时文件
+.DS_Store
+Thumbs.db

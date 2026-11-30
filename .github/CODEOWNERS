@@ -1,0 +1,19 @@
+# AutoLedger 模块分工与代码所有权 (Code Owners)
+# 前端开发 & UX 设计: @yifeng-sama
+# 架构设计 & 后端开发: @afaem-1
+
+# 全局默认负责人
+*               @yifeng-sama
+
+# Android 客户端与前端 / UX 设计
+/android/       @yifeng-sama
+
+# 架构设计与后端服务
+/server/        @afaem-1
+
+# 文档、说明与法律声明
+/docs/          @yifeng-sama @afaem-1
+README.md       @yifeng-sama
+CHANGELOG.md    @yifeng-sama
+LICENSE         @yifeng-sama
+DISCLAIMER.md   @yifeng-sama
