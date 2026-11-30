@@ -217,6 +217,7 @@ fun AutoLedgerMainScreen(
     var creditBills by remember { mutableStateOf<List<CreditBillItem>>(emptyList()) }
     var friendLoans by remember { mutableStateOf<List<FriendLoanItem>>(emptyList()) }
     var pickupCodes by remember { mutableStateOf<List<PickupCodeItem>>(emptyList()) }
+    var pickupCodesLoaded by remember { mutableStateOf(false) }
     var showAddPickupDialog by remember { mutableStateOf(false) }
     var inspectingPickupCode by remember { mutableStateOf<PickupCodeItem?>(null) }
     var commitmentYm by remember { mutableStateOf(OverviewParser.currentYm()) }
@@ -270,8 +271,9 @@ fun AutoLedgerMainScreen(
         SmsInboxObserver.ensureRegistered(context)
     }
 
-    // 只要未取快递列表变化，自动同步刷新澎湃超级岛与状态栏左上角实时胶囊（全部已取自动消失）
-    LaunchedEffect(pickupCodes) {
+    // 仅在完成首次加载后再同步刷新超级岛与状态栏胶囊（避免启动瞬间 emptyList 误清除已有常驻通知）
+    LaunchedEffect(pickupCodes, pickupCodesLoaded) {
+        if (!pickupCodesLoaded) return@LaunchedEffect
         withContext(Dispatchers.IO) {
             LedgerNotificationHelper.syncPickupLiveNotification(context, pickupCodes, alertOnNew = false)
         }
@@ -312,6 +314,7 @@ fun AutoLedgerMainScreen(
         }
         overview = cachedOverlay
         pickupCodes = withContext(Dispatchers.IO) { db.listLocalPickupCodes() }
+        pickupCodesLoaded = true
 
         isLoadingOverview = true
         withContext(Dispatchers.IO) {

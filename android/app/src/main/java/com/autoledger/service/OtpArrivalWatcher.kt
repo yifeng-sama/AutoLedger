@@ -39,7 +39,8 @@ object OtpArrivalWatcher {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
         synchronized(lock) {
-            if (!prefs.otpReceiverNotifyEnabled || prefs.serverUrl.isBlank()) {
+            val needWatch = (prefs.otpReceiverNotifyEnabled || prefs.pickupLiveCapsuleEnabled) && prefs.serverUrl.isNotBlank()
+            if (!needWatch) {
                 watchJob?.cancel()
                 watchJob = null
                 return
@@ -51,12 +52,12 @@ object OtpArrivalWatcher {
                 var lastPickupSyncMs = 0L
                 while (isActive) {
                     val curPrefs = Prefs(appCtx)
-                    if (!curPrefs.otpReceiverNotifyEnabled || curPrefs.serverUrl.isBlank()) {
+                    if ((!curPrefs.otpReceiverNotifyEnabled && !curPrefs.pickupLiveCapsuleEnabled) || curPrefs.serverUrl.isBlank()) {
                         break
                     }
-                    // 顺便每 45 秒同步一次云端未取快递，让另一台未收短信的手机也能自动在超级岛 / 状态栏胶囊上同步显示与消除
+                    // 每 30 秒同步一次云端未取快递，确保两台手机均能自动上岛 / 上胶囊并在任意一端取件后自动消岛
                     val nowMs = System.currentTimeMillis()
-                    if (curPrefs.pickupLiveCapsuleEnabled && nowMs - lastPickupSyncMs >= 45_000L) {
+                    if (curPrefs.pickupLiveCapsuleEnabled && nowMs - lastPickupSyncMs >= 30_000L) {
                         lastPickupSyncMs = nowMs
                         try {
                             val db = LedgerDbHelper.getInstance(appCtx)
@@ -69,6 +70,10 @@ object OtpArrivalWatcher {
                             }
                         } catch (_: Exception) {
                         }
+                    }
+                    if (!curPrefs.otpReceiverNotifyEnabled) {
+                        delay(30_000L)
+                        continue
                     }
                     val sinceId = curPrefs.lastHandledOtpId
                     val (status, err) = BackendClient(curPrefs).waitOtpArrival(sinceId = sinceId, timeoutSec = 25)

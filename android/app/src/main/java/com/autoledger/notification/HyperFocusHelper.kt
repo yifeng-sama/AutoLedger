@@ -613,12 +613,14 @@ object HyperFocusHelper {
             )
         }
 
-        // 7 天驻留上限，确保只要未取就一直保留在超级岛上，全部标记已取后由客户端主动 cancel
-        val persistentSeconds = 7 * 24 * 3600
+        // HyperOS 规范：param_v2.timeout 单位为分钟（720 = 12小时），param_island.islandTimeout 单位为秒（43200 = 12小时），
+        // 后台周期同步与长轮询会自动续期，全部标记已取后由客户端立即 cancel 消岛。
+        val persistentIslandSec = 12 * 3600
+        val persistentCardMin = 12 * 60
         val paramIsland = JSONObject().apply {
             put("islandProperty", 1)
             put("islandPriority", 2)
-            put("islandTimeout", persistentSeconds)
+            put("islandTimeout", persistentIslandSec)
             put("dismissIsland", false)
             put("needCloseAnimation", true)
             put("highlightColor", accentLight)
@@ -635,7 +637,7 @@ object HyperFocusHelper {
             put("enableFloat", enableFloat)
             put("isShowNotification", true)
             put("islandFirstFloat", enableFloat)
-            put("timeout", persistentSeconds * 1000L)
+            put("timeout", persistentCardMin)
             put("aodTitle", "待取 $shortCode")
             put("aodPic", PIC_APP_KEY)
             put("baseInfo", baseInfo)

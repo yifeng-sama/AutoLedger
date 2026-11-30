@@ -1115,6 +1115,7 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
 
     var refreshTick by remember { mutableIntStateOf(0) }
     var rootStatusMsg by remember { mutableStateOf("") }
+    var pickupLiveDiagMsg by remember { mutableStateOf("") }
     var showGrantedPerms by remember { mutableStateOf(false) }
 
     var watchWechat by remember { mutableStateOf(prefs.watchWechat) }
@@ -1437,9 +1438,46 @@ private fun PermissionsAndMonitoringSection(prefs: Prefs) {
                 } else {
                     scope.launch(Dispatchers.IO) {
                         val list = LedgerDbHelper.getInstance(context).listLocalPickupCodes()
-                        LedgerNotificationHelper.syncPickupLiveNotification(context, list, alertOnNew = false)
+                        LedgerNotificationHelper.syncPickupLiveNotification(context, list, alertOnNew = true, forceRepush = true)
                     }
                 }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            val db = LedgerDbHelper.getInstance(context)
+                            val (remote, _) = BackendClient(prefs).fetchPickupCodes(includePicked = true, limit = 60)
+                            val list = if (remote != null) db.replaceSyncedPickupCacheAndMerge(remote) else db.listLocalPickupCodes()
+                            val report = LedgerNotificationHelper.diagnoseAndPushPickupLiveNotification(context, list)
+                            withContext(Dispatchers.Main) {
+                                pickupLiveDiagMsg = report
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("测试推送与诊断", style = PulseType.label, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = { LedgerNotificationHelper.openPromotedNotificationSettings(context) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("系统胶囊/通知权限", style = PulseType.label, maxLines = 1, softWrap = false)
+                }
+            }
+            if (pickupLiveDiagMsg.isNotBlank()) {
+                Text(
+                    text = pickupLiveDiagMsg,
+                    style = PulseType.meta,
+                    color = sem.textSecondary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                )
             }
             PulseInsetDivider(start = 16.dp)
             SettingsSwitchRow("通知栏免密/亲属卡补齐", "地铁乘车码、免密支付与亲属卡扣款", watchNotif) {
