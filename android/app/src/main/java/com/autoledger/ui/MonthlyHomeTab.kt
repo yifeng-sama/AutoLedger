@@ -74,6 +74,7 @@ fun MonthlyHomeTab(
     isLoading: Boolean,
     errorHint: String?,
     onRefresh: () -> Unit = {},
+    onToggleHideAmounts: () -> Unit = {},
     onShiftMonth: (Int) -> Unit,
     onSwitchOwner: (String) -> Unit,
     onOpenBudgetDialog: () -> Unit,
@@ -232,19 +233,30 @@ fun MonthlyHomeTab(
                             // 1. HeroSpend（大呼吸感留白，直接落在地面 n.bg）
                             if (isMe) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
+                                    val hideAmounts = LocalPrivacyHideAmounts.current
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("本月净支出", style = PulseType.meta, color = sem.textMuted)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text("本月净支出", style = PulseType.meta, color = sem.textMuted)
+                                            PrivacyEyeToggle(
+                                                hidden = hideAmounts,
+                                                onToggle = onToggleHideAmounts,
+                                                tint = sem.textMuted
+                                            )
+                                        }
                                         val mom = summary?.momPct
                                         val (momText, momTone) = if (mom != null) {
                                             val arrow = if (mom <= 0.0) "↓" else "↑"
                                             val tone = if (mom <= 0.0) PulsePillTone.Ok else PulsePillTone.Warn
                                             "$arrow ${String.format(Locale.US, "%.1f", kotlin.math.abs(mom))}% 较上月" to tone
                                         } else {
-                                            "上月 ${formatMoneyYuan(summary?.prevMonthExpenseCents ?: 0L, whole = true)}" to PulsePillTone.Neutral
+                                            "上月 ${displayMoneyYuan(summary?.prevMonthExpenseCents ?: 0L, whole = true)}" to PulsePillTone.Neutral
                                         }
                                         PulseStatusPill(text = momText, tone = momTone)
                                     }
@@ -328,7 +340,7 @@ fun MonthlyHomeTab(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 Text(
-                                                    text = if (budgetCents > 0L) "月预算 ${formatMoneyYuan(budgetCents, whole = true)}" else "尚未设定月预算",
+                                                    text = if (budgetCents > 0L) "月预算 ${displayMoneyYuan(budgetCents, whole = true)}" else "尚未设定月预算",
                                                     style = PulseType.label,
                                                     color = sem.textSecondary
                                                 )
@@ -453,6 +465,11 @@ fun MonthlyHomeTab(
                                                 style = PulseType.meta,
                                                 fontWeight = FontWeight.Medium,
                                                 color = sem.custodyText
+                                            )
+                                            PrivacyEyeToggle(
+                                                hidden = LocalPrivacyHideAmounts.current,
+                                                onToggle = onToggleHideAmounts,
+                                                tint = sem.custodyText
                                             )
                                         }
                                         Box(
@@ -605,7 +622,7 @@ fun MonthlyHomeTab(
                                             KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 13.dp)
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = "${custody?.name ?: "亲属卡"}余额 ${formatMoneyYuan(custody?.balanceCents ?: 0L, whole = true)}",
+                                                    text = "${custody?.name ?: "亲属卡"}余额 ${displayMoneyYuan(custody?.balanceCents ?: 0L, whole = true)}",
                                                     style = PulseType.rowTitle,
                                                     color = sem.textPrimary,
                                                     maxLines = 1,
@@ -613,7 +630,7 @@ fun MonthlyHomeTab(
                                                 )
                                                 Spacer(Modifier.height(3.dp))
                                                 Text(
-                                                    text = "本月代管支出 ${formatMoneyYuan(custody?.monthExpenseCents ?: 0L)}",
+                                                    text = "本月代管支出 ${displayMoneyYuan(custody?.monthExpenseCents ?: 0L)}",
                                                     style = PulseType.meta,
                                                     color = sem.textMuted,
                                                     maxLines = 1,
@@ -760,9 +777,9 @@ fun MonthlyHomeTab(
                                 val netDay = group.incomeCents - group.expenseCents
                                 Text(
                                     text = if (group.expenseCents > 0L && group.incomeCents > 0L) {
-                                        "支 ${formatMoneyYuan(group.expenseCents)} · 收 ${formatMoneyYuan(group.incomeCents)}"
+                                        "支 ${displayMoneyYuan(group.expenseCents)} · 收 ${displayMoneyYuan(group.incomeCents)}"
                                     } else {
-                                        formatMoneyYuan(netDay, signed = true)
+                                        displayMoneyYuan(netDay, signed = true)
                                     },
                                     style = PulseType.label,
                                     color = sem.textMuted,
@@ -969,8 +986,8 @@ fun MonthlyHomeTab(
                                                 Text(g.label, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1)
                                             }
                                             Text(
-                                                text = if (hasPlan) "${formatMoneyYuan(g.projectedCents, whole = true)} / ${formatMoneyYuan(g.plannedBudgetCents, whole = true)}"
-                                                else formatMoneyYuan(g.projectedCents, whole = true),
+                                                text = if (hasPlan) "${displayMoneyYuan(g.projectedCents, whole = true)} / ${displayMoneyYuan(g.plannedBudgetCents, whole = true)}"
+                                                else displayMoneyYuan(g.projectedCents, whole = true),
                                                 style = PulseType.body,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = sem.textPrimary
@@ -982,16 +999,18 @@ fun MonthlyHomeTab(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
+                                                val spentTxt = displayMoneyYuan(g.currentSpentCents, whole = true)
+                                                val preTxt = displayMoneyYuan(g.prechargeCents, whole = true)
                                                 Text(
                                                     text = buildString {
-                                                        append("已花 ${formatMoneyYuan(g.currentSpentCents, whole = true)}")
-                                                        if (g.prechargeCents > 0L) append(" · 待扣 ${formatMoneyYuan(g.prechargeCents, whole = true)}")
+                                                        append("已花 $spentTxt")
+                                                        if (g.prechargeCents > 0L) append(" · 待扣 $preTxt")
                                                     },
                                                     style = PulseType.label,
                                                     color = sem.textMuted
                                                 )
                                                 Text(
-                                                    text = if (g.isOver) "超支 ${formatMoneyYuan(-g.remainingCents)}" else "剩 ${formatMoneyYuan(g.remainingCents, whole = true)}",
+                                                    text = if (g.isOver) "超支 ${displayMoneyYuan(-g.remainingCents)}" else "剩 ${displayMoneyYuan(g.remainingCents, whole = true)}",
                                                     style = PulseType.label,
                                                     fontWeight = if (g.isOver || isWarn) FontWeight.SemiBold else FontWeight.Medium,
                                                     color = if (g.isOver) sem.dangerText else if (isWarn) sem.warnText else sem.textMuted
@@ -1128,7 +1147,7 @@ fun CompactTransactionRow(
     val statusHint: Pair<String, Color>? = when {
         tx.isLocalUnsynced -> (if (tx.localSyncState == SyncState.AWAITING_CONFIRM) "待确认" else "待同步") to sem.warnText
         tx.reimburseStatus == "pending" -> "待报销" to sem.warnText
-        tx.reimburseStatus == "settled" -> (if (tx.reimburseAmountCents > 0L) "净 ${formatMoneyYuan(tx.effectiveExpenseCents())}" else "已核销") to sem.successText
+        tx.reimburseStatus == "settled" -> (if (tx.reimburseAmountCents > 0L) "净 ${displayMoneyYuan(tx.effectiveExpenseCents())}" else "已核销") to sem.successText
         else -> null
     }
 

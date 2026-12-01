@@ -140,6 +140,7 @@ fun SubscriptionsTab(
     commitmentSummary: MonthlyCommitmentSummary?,
     isLoadingCommitment: Boolean,
     onRefresh: () -> Unit = {},
+    onToggleHideAmounts: () -> Unit = {},
     subscriptions: List<SubscriptionItem>,
     phonePlans: List<PhonePlanItem>,
     creditBills: List<CreditBillItem>,
@@ -486,7 +487,7 @@ fun SubscriptionsTab(
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Text(
                                             text = "${commitmentMonthNum}月应付总计",
@@ -494,6 +495,11 @@ fun SubscriptionsTab(
                                             color = sem.textMuted,
                                             maxLines = 1,
                                             softWrap = false
+                                        )
+                                        PrivacyEyeToggle(
+                                            hidden = LocalPrivacyHideAmounts.current,
+                                            onToggle = onToggleHideAmounts,
+                                            tint = sem.textMuted
                                         )
                                         PulseStatusPill(text = commitmentRelHint, tone = PulsePillTone.Neutral)
                                     }
@@ -649,7 +655,7 @@ fun SubscriptionsTab(
                                                         softWrap = false
                                                     )
                                                     Text(
-                                                        text = formatMoneyYuan(b.amountCents),
+                                                        text = displayMoneyYuan(b.amountCents),
                                                         style = PulseType.label,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = sem.textPrimary,
@@ -696,7 +702,7 @@ fun SubscriptionsTab(
                                         if (totalFriendLoanOutstanding > 0L) {
                                             Spacer(Modifier.height(2.dp))
                                             Text(
-                                                text = "含借账 ${formatMoneyYuan(totalFriendLoanOutstanding, whole = true)}",
+                                                text = "含借账 ${displayMoneyYuan(totalFriendLoanOutstanding, whole = true)}",
                                                 style = PulseType.caption,
                                                 color = sem.textMuted,
                                                 maxLines = 1
@@ -919,7 +925,7 @@ fun SubscriptionsTab(
                                                 Spacer(Modifier.width(12.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(c.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text("下期应还 ${formatMoneyYuan(c.nextBillAmountCents)} · ${c.nextRepayDate.takeLast(5)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
+                                                    Text("下期应还 ${displayMoneyYuan(c.nextBillAmountCents)} · ${c.nextRepayDate.takeLast(5)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
                                                 }
                                                 Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
                                             }
@@ -951,7 +957,7 @@ fun SubscriptionsTab(
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                     Text(
-                                                        text = "朋友借账 ${formatMoneyYuan(loan.amountCents)} · ${loan.dueDate.takeLast(5).ifBlank { loan.dueYm }}",
+                                                        text = "朋友借账 ${displayMoneyYuan(loan.amountCents)} · ${loan.dueDate.takeLast(5).ifBlank { loan.dueYm }}",
                                                         style = PulseType.meta,
                                                         color = sem.textMuted,
                                                         maxLines = 1
@@ -980,7 +986,7 @@ fun SubscriptionsTab(
                                                 Spacer(Modifier.width(12.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(p.name, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text("余额 ${formatMoneyYuan(p.balanceCents)} · 预计充 ${formatMoneyYuan(p.rechargeAmountCents, whole = true)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
+                                                    Text("余额 ${displayMoneyYuan(p.balanceCents)} · 预计充 ${displayMoneyYuan(p.rechargeAmountCents, whole = true)}", style = PulseType.meta, color = sem.textMuted, maxLines = 1)
                                                 }
                                                 Text(rightTxt, style = PulseType.tab, color = if (lvl == LedgerSeverity.Critical) sem.dangerText else sem.warnText)
                                             }

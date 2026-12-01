@@ -171,6 +171,9 @@ val LocalLedgerColors = staticCompositionLocalOf {
     buildLedgerSemanticColors(isDark = false, accentKey = "blue")
 }
 
+/** 全局一键隐私隐藏金额状态：开启时全应用金额脱敏为 ¥**** */
+val LocalPrivacyHideAmounts = staticCompositionLocalOf { false }
+
 fun buildLedgerSemanticColors(isDark: Boolean, accentKey: String): LedgerSemanticColors {
     val preset = ACCENT_PRESETS.firstOrNull { it.key == accentKey } ?: ACCENT_PRESETS.first()
 
@@ -303,6 +306,7 @@ fun categoryDotColor(category: String, isDark: Boolean = false): Color = when {
 fun AutoLedgerTheme(
     themeMode: String,
     accentTheme: String,
+    hideAmounts: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -382,7 +386,10 @@ fun AutoLedgerTheme(
         }
     }
 
-    CompositionLocalProvider(LocalLedgerColors provides sem) {
+    CompositionLocalProvider(
+        LocalLedgerColors provides sem,
+        LocalPrivacyHideAmounts provides hideAmounts
+    ) {
         MaterialTheme(colorScheme = colorScheme, content = content)
     }
 }

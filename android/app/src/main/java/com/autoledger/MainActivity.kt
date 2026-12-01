@@ -119,7 +119,9 @@ import com.autoledger.ui.SubscriptionsTab
 import com.autoledger.ui.fmtCents
 import com.autoledger.ui.formatYmLabel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
@@ -138,12 +140,18 @@ class MainActivity : ComponentActivity() {
             val prefs = remember { Prefs(applicationContext) }
             var themeMode by remember { mutableStateOf(prefs.themeMode) }
             var accentTheme by remember { mutableStateOf(prefs.accentTheme) }
+            var hideAmounts by remember { mutableStateOf(prefs.hideAmounts) }
 
-            AutoLedgerTheme(themeMode = themeMode, accentTheme = accentTheme) {
+            AutoLedgerTheme(
+                themeMode = themeMode,
+                accentTheme = accentTheme,
+                hideAmounts = hideAmounts
+            ) {
                 AutoLedgerMainScreen(
                     prefs = prefs,
                     themeMode = themeMode,
                     accentTheme = accentTheme,
+                    hideAmounts = hideAmounts,
                     onChangeThemeMode = {
                         themeMode = it
                         prefs.themeMode = it
@@ -151,6 +159,10 @@ class MainActivity : ComponentActivity() {
                     onChangeAccentTheme = {
                         accentTheme = it
                         prefs.accentTheme = it
+                    },
+                    onChangeHideAmounts = {
+                        hideAmounts = it
+                        prefs.hideAmounts = it
                     },
                     incomingSharedImageUri = incomingSharedImageUri,
                     onConsumeSharedImage = { incomingSharedImageUri = null },
@@ -199,8 +211,10 @@ fun AutoLedgerMainScreen(
     prefs: Prefs,
     themeMode: String,
     accentTheme: String,
+    hideAmounts: Boolean,
     onChangeThemeMode: (String) -> Unit,
     onChangeAccentTheme: (String) -> Unit,
+    onChangeHideAmounts: (Boolean) -> Unit,
     incomingSharedImageUri: Uri?,
     onConsumeSharedImage: () -> Unit,
     requestedTabIndex: Int?,
@@ -212,6 +226,7 @@ fun AutoLedgerMainScreen(
     val sem = LocalLedgerColors.current
     val db = remember { LedgerDbHelper.getInstance(context) }
     val cache = remember { OverviewCache(context) }
+    val backendClient = remember(prefs) { BackendClient(prefs) }
     val scope = rememberCoroutineScope()
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
@@ -332,80 +347,97 @@ fun AutoLedgerMainScreen(
 
         isLoadingOverview = true
         withContext(Dispatchers.IO) {
-            val client = BackendClient(prefs)
-            var activeUid = cachedUid
-            val (me, _) = client.fetchAuthMe()
-            if (me != null) {
-                activeUid = me.user.id
-                prefs.updateCurrentUserMeta(me.user.id, me.user.username, me.user.displayName, me.user.isAdmin)
-                withContext(Dispatchers.Main) {
-                    authMe = me
-                    currentUserId = me.user.id
-                    currentUsername = me.user.username
-                    currentDisplayName = me.user.displayName
-                    isAdminUser = me.user.isAdmin
+            supervisorScope {
+                val authDeferred = async {
+                    val (me, _) = backendClient.fetchAuthMe()
+                    if (me != null) {
+                        prefs.updateCurrentUserMeta(me.user.id, me.user.username, me.user.displayName, me.user.isAdmin)
+                        withContext(Dispatchers.Main) {
+                            authMe = me
+                            currentUserId = me.user.id
+                            currentUsername = me.user.username
+                            currentDisplayName = me.user.displayName
+                            isAdminUser = me.user.isAdmin
+                        }
+                        me.user.id
+                    } else {
+                        cachedUid
+                    }
                 }
-            }
 
-            val (fresh, rawJson, err) = client.fetchMonthlyOverview(selectedYm, selectedOwner)
-            val unsynced = db.listUnsyncedForMonth(startMs, endMs, selectedOwner)
-            if (fresh != null && rawJson != null) {
-                cache.save(selectedYm, selectedOwner, rawJson, userId = activeUid)
-                val merged = OverviewParser.overlayLocalUnsynced(fresh, selectedYm, selectedOwner, unsynced)
-                withContext(Dispatchers.Main) {
-                    overview = merged
-                    overviewError = null
+                // 并发直拉本月总览：1×RTT 即刻渲染首屏，再结合最新账号 ID 落盘离线缓存
+                launch {
+                    val (fresh, rawJson, err) = backendClient.fetchMonthlyOverview(selectedYm, selectedOwner)
+                    val unsynced = db.listUnsyncedForMonth(startMs, endMs, selectedOwner)
+                    if (fresh != null && rawJson != null) {
+                        val merged = OverviewParser.overlayLocalUnsynced(fresh, selectedYm, selectedOwner, unsynced)
+                        withContext(Dispatchers.Main) {
+                            overview = merged
+                            overviewError = null
+                        }
+                        val activeUid = authDeferred.await()
+                        cache.save(selectedYm, selectedOwner, rawJson, userId = activeUid)
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            overviewError = err
+                        }
+                    }
                 }
-            } else {
-                withContext(Dispatchers.Main) {
-                    overviewError = err
+
+                launch {
+                    val (rules, _) = backendClient.fetchRecurringRules()
+                    if (rules != null) {
+                        withContext(Dispatchers.Main) { recurringRules = rules }
+                    }
                 }
-            }
 
-            val (rules, _) = client.fetchRecurringRules()
-            if (rules != null) {
-                withContext(Dispatchers.Main) { recurringRules = rules }
-            }
+                launch {
+                    val (subs, _) = backendClient.fetchSubscriptions()
+                    if (subs != null) {
+                        withContext(Dispatchers.Main) { subscriptions = subs }
+                    }
+                }
 
-            val (subs, _) = client.fetchSubscriptions()
-            if (subs != null) {
-                withContext(Dispatchers.Main) { subscriptions = subs }
-            }
+                launch {
+                    val (phones, _) = backendClient.fetchPhonePlans()
+                    if (phones != null) {
+                        withContext(Dispatchers.Main) { phonePlans = phones }
+                    }
+                }
 
-            val (phones, _) = client.fetchPhonePlans()
-            if (phones != null) {
-                withContext(Dispatchers.Main) { phonePlans = phones }
-            }
+                launch {
+                    val (credits, _) = backendClient.fetchCreditBills()
+                    if (credits != null) {
+                        withContext(Dispatchers.Main) { creditBills = credits }
+                    }
+                }
 
-            val (credits, _) = client.fetchCreditBills()
-            if (credits != null) {
-                withContext(Dispatchers.Main) { creditBills = credits }
-            }
+                launch {
+                    val (loans, _) = backendClient.fetchFriendLoans()
+                    if (loans != null) {
+                        withContext(Dispatchers.Main) { friendLoans = loans }
+                    }
+                }
 
-            val (loans, _) = client.fetchFriendLoans()
-            if (loans != null) {
-                withContext(Dispatchers.Main) { friendLoans = loans }
-            }
+                launch {
+                    // 先补传本机离线捕获/修改的取件码，再拉取云端最新取件码并刷新本地离线缓存
+                    PickupCodePipeline.syncPendingPickupCodes(context)
+                    val (remotePickups, _) = backendClient.fetchPickupCodes(includePicked = true, limit = 80)
+                    if (remotePickups != null) {
+                        val mergedPickups = db.replaceSyncedPickupCacheAndMerge(remotePickups)
+                        withContext(Dispatchers.Main) { pickupCodes = mergedPickups }
+                    } else {
+                        val localPickups = db.listLocalPickupCodes()
+                        withContext(Dispatchers.Main) { pickupCodes = localPickups }
+                    }
+                }
 
-            // 先补传本机离线捕获/修改的取件码，再拉取云端最新取件码并刷新本地离线缓存
-            PickupCodePipeline.syncPendingPickupCodes(context)
-            val (remotePickups, _) = client.fetchPickupCodes(includePicked = true, limit = 80)
-            if (remotePickups != null) {
-                val mergedPickups = db.replaceSyncedPickupCacheAndMerge(remotePickups)
-                withContext(Dispatchers.Main) { pickupCodes = mergedPickups }
-            } else {
-                val localPickups = db.listLocalPickupCodes()
-                withContext(Dispatchers.Main) { pickupCodes = localPickups }
-            }
-
-            val planned = client.fetchPlannedExpenses(owner = selectedOwner, includeSettled = false)
-            if (planned != null) {
-                withContext(Dispatchers.Main) { plannedExpenses = planned }
-            }
-
-            val bPlan = client.fetchBudgetPlan(ym = budgetPlanYm, owner = selectedOwner)
-            if (bPlan != null) {
-                withContext(Dispatchers.Main) { budgetPlan = bPlan }
+                launch {
+                    val planned = backendClient.fetchPlannedExpenses(owner = selectedOwner, includeSettled = false)
+                    if (planned != null) {
+                        withContext(Dispatchers.Main) { plannedExpenses = planned }
+                    }
+                }
             }
         }
         isLoadingOverview = false
@@ -414,7 +446,7 @@ fun AutoLedgerMainScreen(
     LaunchedEffect(commitmentYm, selectedOwner, refreshTrigger) {
         isLoadingCommitment = true
         withContext(Dispatchers.IO) {
-            val summary = BackendClient(prefs).fetchMonthlyCommitmentSummary(commitmentYm, selectedOwner)
+            val summary = backendClient.fetchMonthlyCommitmentSummary(commitmentYm, selectedOwner)
             if (summary != null) {
                 withContext(Dispatchers.Main) { commitmentSummary = summary }
             }
@@ -424,7 +456,7 @@ fun AutoLedgerMainScreen(
 
     LaunchedEffect(budgetPlanYm, selectedOwner, refreshTrigger) {
         withContext(Dispatchers.IO) {
-            val bPlan = BackendClient(prefs).fetchBudgetPlan(ym = budgetPlanYm, owner = selectedOwner)
+            val bPlan = backendClient.fetchBudgetPlan(ym = budgetPlanYm, owner = selectedOwner)
             if (bPlan != null) {
                 withContext(Dispatchers.Main) { budgetPlan = bPlan }
             }
@@ -924,6 +956,7 @@ fun AutoLedgerMainScreen(
                         isLoading = isLoadingOverview,
                         errorHint = overviewError,
                         onRefresh = triggerManualRefresh,
+                        onToggleHideAmounts = { onChangeHideAmounts(!hideAmounts) },
                         onShiftMonth = { delta -> selectedYm = OverviewParser.shiftYm(selectedYm, delta) },
                         onSwitchOwner = { selectedOwner = it },
                         onOpenBudgetDialog = { showBudgetDialog = true },
@@ -1165,6 +1198,7 @@ fun AutoLedgerMainScreen(
                         commitmentSummary = commitmentSummary,
                         isLoadingCommitment = isLoadingCommitment,
                         onRefresh = triggerManualRefresh,
+                        onToggleHideAmounts = { onChangeHideAmounts(!hideAmounts) },
                         subscriptions = subscriptions,
                         phonePlans = phonePlans,
                         creditBills = creditBills,
@@ -1624,6 +1658,8 @@ fun AutoLedgerMainScreen(
                         },
                         onChangeThemeMode = onChangeThemeMode,
                         onChangeAccentTheme = onChangeAccentTheme,
+                        hideAmounts = hideAmounts,
+                        onChangeHideAmounts = onChangeHideAmounts,
                         notifyAppUpdate = notifyAppUpdate,
                         onChangeNotifyAppUpdate = { enabled ->
                             notifyAppUpdate = enabled

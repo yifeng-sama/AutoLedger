@@ -375,7 +375,7 @@ fun MonthlyCommitmentSummaryCard(
                                 softWrap = false
                             )
                             Text(
-                                text = formatMoneyYuan(b.amountCents),
+                                text = displayMoneyYuan(b.amountCents),
                                 style = PulseType.label,
                                 fontWeight = FontWeight.SemiBold,
                                 color = sem.textPrimary,
@@ -467,12 +467,13 @@ internal fun MonthlyCommitmentItemRow(
                 )
                 PulseStatusPill(text = item.typeLabel, tone = PulsePillTone.Neutral)
             }
+            val safeSubtitle = maskMoneyInText(item.subtitle)
             Text(
                 text = buildString {
                     if (item.dueLabel.isNotBlank()) append(item.dueLabel)
-                    if (item.subtitle.isNotBlank()) {
+                    if (safeSubtitle.isNotBlank()) {
                         if (isNotEmpty()) append(" · ")
-                        append(item.subtitle)
+                        append(safeSubtitle)
                     }
                 },
                 style = PulseType.meta,

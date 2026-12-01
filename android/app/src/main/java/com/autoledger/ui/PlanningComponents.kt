@@ -181,18 +181,20 @@ fun BudgetPlanSection(
                             isWarn || (!hasTarget && usedCents > 0L) -> sem.warnText
                             else -> sem.accent
                         }
+                        val dueDisplay = displayMoneyYuan(dueCents, whole = true)
+                        val spentDisplay = displayMoneyYuan(spentCents, whole = true)
                         val leftCaption = if (isNext) {
-                            if (dueCents > 0L) "已锁定待扣 ${formatMoneyYuan(dueCents, whole = true)}" else "下月暂未占用"
+                            if (dueCents > 0L) "已锁定待扣 $dueDisplay" else "下月暂未占用"
                         } else {
                             buildString {
-                                append("已花 ${formatMoneyYuan(spentCents, whole = true)}")
-                                if (dueCents > 0L) append(" · 待扣 ${formatMoneyYuan(dueCents, whole = true)}")
+                                append("已花 $spentDisplay")
+                                if (dueCents > 0L) append(" · 待扣 $dueDisplay")
                             }
                         }
                         val rightCaption = when {
                             !hasTarget -> if (usedCents > 0L) "未设预算" else "暂未设定"
-                            isOver -> "超支 ${formatMoneyYuan(usedCents - targetCents, whole = true)} (${pct}%)"
-                            hasPlan -> "剩 ${formatMoneyYuan(targetCents - usedCents, whole = true)} · ${pct}%"
+                            isOver -> "超支 ${displayMoneyYuan(usedCents - targetCents, whole = true)} (${pct}%)"
+                            hasPlan -> "剩 ${displayMoneyYuan(targetCents - usedCents, whole = true)} · ${pct}%"
                             else -> "占建议 ${pct}%"
                         }
 
@@ -229,7 +231,7 @@ fun BudgetPlanSection(
                                     )
                                 }
                                 Text(
-                                    text = formatMoneyYuan(g.prevSpentCents, whole = true),
+                                    text = displayMoneyYuan(g.prevSpentCents, whole = true),
                                     style = PulseType.body,
                                     color = sem.textMuted,
                                     textAlign = androidx.compose.ui.text.style.TextAlign.End,
@@ -238,7 +240,7 @@ fun BudgetPlanSection(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Text(
-                                    text = formatMoneyYuan(g.suggestedBudgetCents, whole = true),
+                                    text = displayMoneyYuan(g.suggestedBudgetCents, whole = true),
                                     style = PulseType.body,
                                     color = sem.textSecondary,
                                     textAlign = androidx.compose.ui.text.style.TextAlign.End,
@@ -247,7 +249,7 @@ fun BudgetPlanSection(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Text(
-                                    text = if (g.plannedBudgetCents > 0L) formatMoneyYuan(g.plannedBudgetCents, whole = true) else "未设",
+                                    text = if (g.plannedBudgetCents > 0L) displayMoneyYuan(g.plannedBudgetCents, whole = true) else "未设",
                                     style = PulseType.body,
                                     fontWeight = FontWeight.SemiBold,
                                     color = sem.accent,
@@ -318,10 +320,10 @@ fun BudgetPlanSection(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("合计", style = PulseType.tab, color = sem.textPrimary, modifier = Modifier.weight(1.3f))
-                            Text(formatMoneyYuan(totalPrev, whole = true), style = PulseType.tab, color = sem.textMuted, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
-                            Text(formatMoneyYuan(totalSug, whole = true), style = PulseType.tab, color = sem.textSecondary, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
+                            Text(displayMoneyYuan(totalPrev, whole = true), style = PulseType.tab, color = sem.textMuted, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
+                            Text(displayMoneyYuan(totalSug, whole = true), style = PulseType.tab, color = sem.textSecondary, textAlign = androidx.compose.ui.text.style.TextAlign.End, modifier = Modifier.weight(1f))
                             Text(
-                                text = if (totalPlanned > 0L) formatMoneyYuan(totalPlanned, whole = true) else "未设",
+                                text = if (totalPlanned > 0L) displayMoneyYuan(totalPlanned, whole = true) else "未设",
                                 style = PulseType.tab,
                                 color = sem.accent,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
@@ -334,6 +336,8 @@ fun BudgetPlanSection(
                             pace = paceFrac,
                             tone = totalTone
                         )
+                        val totalSpentDisp = displayMoneyYuan(totalSpent, whole = true)
+                        val totalPreDisp = displayMoneyYuan(totalPre, whole = true)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -341,11 +345,11 @@ fun BudgetPlanSection(
                         ) {
                             Text(
                                 text = if (isNext) {
-                                    if (totalPre > 0L) "下月已锁定待扣 ${formatMoneyYuan(totalPre, whole = true)}" else "下月总预算暂未占用"
+                                    if (totalPre > 0L) "下月已锁定待扣 $totalPreDisp" else "下月总预算暂未占用"
                                 } else {
                                     buildString {
-                                        append("总已花 ${formatMoneyYuan(totalSpent, whole = true)}")
-                                        if (totalPre > 0L) append(" · 待扣 ${formatMoneyYuan(totalPre, whole = true)}")
+                                        append("总已花 $totalSpentDisp")
+                                        if (totalPre > 0L) append(" · 待扣 $totalPreDisp")
                                     }
                                 },
                                 style = PulseType.caption,
@@ -356,8 +360,8 @@ fun BudgetPlanSection(
                             Text(
                                 text = when {
                                     !totalHasTarget -> "未设总预算"
-                                    totalOver -> "总超支 ${formatMoneyYuan(totalProjected - totalTarget, whole = true)} (${totalPct}%)"
-                                    totalHasPlan -> "总剩 ${formatMoneyYuan(totalTarget - totalProjected, whole = true)} · ${totalPct}%"
+                                    totalOver -> "总超支 ${displayMoneyYuan(totalProjected - totalTarget, whole = true)} (${totalPct}%)"
+                                    totalHasPlan -> "总剩 ${displayMoneyYuan(totalTarget - totalProjected, whole = true)} · ${totalPct}%"
                                     else -> "占建议 ${totalPct}%"
                                 },
                                 style = PulseType.caption,

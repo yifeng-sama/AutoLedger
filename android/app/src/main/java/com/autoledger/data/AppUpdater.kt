@@ -50,11 +50,13 @@ data class AppUpdateInfo(
  */
 object AppUpdater {
 
-    private val downloadClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val downloadClient: OkHttpClient by lazy {
+        BackendClient.sharedOkHttpClient().newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private fun metaClient(prefs: Prefs): OkHttpClient =
         downloadClient.newBuilder()

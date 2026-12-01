@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,6 +52,17 @@ import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
 
+const val MASKED_MONEY_YUAN = "¥****"
+
+private val MONEY_TOKEN_REGEX = Regex("""[+\u2212-]?¥\s*\d[\d,]*(?:\.\d+)?""")
+
+/** 将服务端拼接副标题等任意文本中嵌入的金额片段脱敏为 ¥**** */
+@Composable
+fun maskMoneyInText(text: String): String {
+    if (!LocalPrivacyHideAmounts.current || text.isEmpty()) return text
+    return MONEY_TOKEN_REGEX.replace(text, MASKED_MONEY_YUAN)
+}
+
 /**
  * 统一货币格式化：使用等宽真减号 U+2212 (`−`) 确保正负数金额在纵列中严格对齐。
  */
@@ -68,8 +80,16 @@ fun formatMoneyYuan(cents: Long, signed: Boolean = false, whole: Boolean = false
     }
 }
 
+/** 感知全局隐私模式的货币格式化：开启一键隐藏时统一输出 ¥**** */
+@Composable
+fun displayMoneyYuan(cents: Long, signed: Boolean = false, whole: Boolean = false): String {
+    if (LocalPrivacyHideAmounts.current) return MASKED_MONEY_YUAN
+    return formatMoneyYuan(cents, signed = signed, whole = whole)
+}
+
 /**
- * 统一金额文本组件：Hero 支持 `quietCents = true`（角分以 2/3 字号静音显示，先读整数元）。
+ * 统一金额文本组件：Hero 支持 `quietCents = true`（角分以 2/3 字号静音显示，先读整数元）；
+ * 全局开启「一键隐私隐藏」时自动脱敏为 `¥****` 且保持原行高与字号零跳动。
  */
 @Composable
 fun PulseAmountText(
@@ -82,6 +102,18 @@ fun PulseAmountText(
     whole: Boolean = false,
     prefix: String = ""
 ) {
+    val hidden = LocalPrivacyHideAmounts.current
+    if (hidden) {
+        Text(
+            text = prefix + MASKED_MONEY_YUAN,
+            modifier = modifier,
+            color = color,
+            style = style,
+            maxLines = 1,
+            softWrap = false
+        )
+        return
+    }
     val muted = LocalLedgerColors.current.textMuted
     val raw = prefix + formatMoneyYuan(cents, signed = signed, whole = whole)
     val annotated = buildAnnotatedString {
@@ -103,6 +135,30 @@ fun PulseAmountText(
         maxLines = 1,
         softWrap = false
     )
+}
+
+/** 轻量一键隐藏金额眼睛按钮：不干扰主排版，点击瞬间切换全应用脱敏态 */
+@Composable
+fun PrivacyEyeToggle(
+    hidden: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalLedgerColors.current.textMuted
+) {
+    Box(
+        modifier = modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onToggle),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (hidden) LedgerIcons.VisibilityOff else LedgerIcons.Visibility,
+            contentDescription = if (hidden) "显示金额" else "隐藏金额",
+            tint = tint,
+            modifier = Modifier.size(16.dp)
+        )
+    }
 }
 
 /** 法则一：形状编码类型（■ 欠款 / ○ 预付余额 / ◜ 周期订阅 / ▢ 计划预付 / ○○ 亲属卡代管） */

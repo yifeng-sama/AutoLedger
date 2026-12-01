@@ -166,7 +166,7 @@ fun CalendarAndToolsTab(
                                             }
                                         }
                                         Text(
-                                            text = "月净支 ${formatMoneyYuan(overview?.summary?.netExpenseCents ?: 0L)}",
+                                            text = "月净支 ${displayMoneyYuan(overview?.summary?.netExpenseCents ?: 0L)}",
                                             style = PulseType.label,
                                             color = sem.textSecondary,
                                             maxLines = 1,
@@ -208,13 +208,15 @@ fun CalendarAndToolsTab(
                                         0L
                                     }
                                     val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
+                                    val expText = displayMoneyYuan(expCents)
+                                    val incText = displayMoneyYuan(incCents)
                                     val summaryText = buildString {
-                                        append("支 ${formatMoneyYuan(expCents)}")
+                                        append("支 $expText")
                                         if (dailyBudgetCents > 0L && expCents > 0L) {
                                             val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
                                             append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
                                         }
-                                        if (incCents > 0L) append(" · 收 ${formatMoneyYuan(incCents)}")
+                                        if (incCents > 0L) append(" · 收 $incText")
                                         append(" · ${dayTxs.size} 笔")
                                     }
                                     Text(
@@ -317,8 +319,9 @@ fun CalendarAndToolsTab(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                val origAmtText = if (LocalPrivacyHideAmounts.current) MASKED_MONEY_YUAN else "¥${tx.formattedAmount()}"
                                                 Text(
-                                                    text = "原付 ¥${tx.formattedAmount()} · ${fmtShortDate(tx.occurredAt)}",
+                                                    text = "原付 $origAmtText · ${fmtShortDate(tx.occurredAt)}",
                                                     style = PulseType.meta,
                                                     color = sem.textMuted,
                                                     maxLines = 1,

@@ -245,6 +245,11 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_ACCENT_THEME, "blue") ?: "blue"
         set(value) = sp.edit().putString(KEY_ACCENT_THEME, value).apply()
 
+    /** 一键隐私模式：开启后全应用所有金额统一脱敏为 ¥**** */
+    var hideAmounts: Boolean
+        get() = sp.getBoolean(KEY_HIDE_AMOUNTS, false)
+        set(value) = sp.edit().putBoolean(KEY_HIDE_AMOUNTS, value).apply()
+
     /** 服务器热更新规则 JSON 缓存（免发 APK 即可实时微调拦截词与锚点） */
     var hotRulesJson: String
         get() = sp.getString(KEY_HOT_RULES_JSON, "") ?: ""
@@ -298,6 +303,7 @@ class Prefs(context: Context) {
         private const val KEY_LLM_VISION_MODEL = "llm_vision_model"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_ACCENT_THEME = "accent_theme"
+        private const val KEY_HIDE_AMOUNTS = "hide_amounts"
         private const val KEY_HOT_RULES_JSON = "hot_rules_json"
         private const val KEY_HOT_RULES_VERSION = "hot_rules_version"
     }

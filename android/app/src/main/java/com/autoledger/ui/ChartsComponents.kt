@@ -144,6 +144,7 @@ fun CategoryDonutChart(
                 }
             }
 
+            val hideAmounts = LocalPrivacyHideAmounts.current
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = selectedItem?.category ?: "净支出",
@@ -153,7 +154,7 @@ fun CategoryDonutChart(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "¥${compactYuan(selectedItem?.amountCents ?: totalExpenseCents)}",
+                    text = if (hideAmounts) MASKED_MONEY_YUAN else "¥${compactYuan(selectedItem?.amountCents ?: totalExpenseCents)}",
                     style = PulseType.titleSmall,
                     color = sem.textPrimary,
                     maxLines = 1,
@@ -170,6 +171,7 @@ fun CategoryDonutChart(
             }
         }
 
+        val hideAmountsLegend = LocalPrivacyHideAmounts.current
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -203,7 +205,7 @@ fun CategoryDonutChart(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "¥${String.format(Locale.US, "%.0f", item.amountCents / 100.0)}",
+                        text = if (hideAmountsLegend) MASKED_MONEY_YUAN else "¥${String.format(Locale.US, "%.0f", item.amountCents / 100.0)}",
                         style = PulseType.label,
                         fontWeight = FontWeight.SemiBold,
                         color = sem.textPrimary,
@@ -260,12 +262,12 @@ fun DailyBarChart(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "消费日均 ${formatMoneyYuan(avgExpense, whole = true)}",
+                text = "消费日均 ${displayMoneyYuan(avgExpense, whole = true)}",
                 style = PulseType.caption,
                 color = sem.textMuted
             )
             Text(
-                text = "单日最高 ${formatMoneyYuan(maxExpense, whole = true)}",
+                text = "单日最高 ${displayMoneyYuan(maxExpense, whole = true)}",
                 style = PulseType.caption,
                 color = sem.textSecondary
             )
@@ -505,6 +507,7 @@ fun MonthlyCalendarGrid(
                                     maxLines = 1,
                                     softWrap = false
                                 )
+                                val hideDayAmounts = LocalPrivacyHideAmounts.current
                                 when {
                                     isToday && exp <= 0L -> {
                                         Box(
@@ -517,7 +520,7 @@ fun MonthlyCalendarGrid(
                                     }
                                     exp > 0L -> {
                                         Text(
-                                            text = compactWholeYuan(exp),
+                                            text = if (hideDayAmounts) "••" else compactWholeYuan(exp),
                                             style = dayAmtStyle,
                                             fontWeight = if (isOverBudget) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (isOverBudget) sem.textPrimary else sem.textSecondary,
@@ -528,7 +531,7 @@ fun MonthlyCalendarGrid(
                                     }
                                     inc > 0L -> {
                                         Text(
-                                            text = "+${compactWholeYuan(inc)}",
+                                            text = if (hideDayAmounts) "+••" else "+${compactWholeYuan(inc)}",
                                             style = dayAmtStyle,
                                             color = sem.successText,
                                             maxLines = 1,
@@ -597,8 +600,9 @@ fun MonthlyCalendarGrid(
                                 }
                                 .border(0.5.dp, sem.border, RoundedCornerShape(3.dp))
                         )
+                        val dailyBudgetText = if (LocalPrivacyHideAmounts.current) MASKED_MONEY_YUAN else compactDailyBudgetYuan(dailyBudgetCents)
                         Text(
-                            text = "日均 ${compactDailyBudgetYuan(dailyBudgetCents)} 内按占比",
+                            text = "日均 $dailyBudgetText 内按占比",
                             style = PulseType.caption,
                             color = sem.textMuted,
                             maxLines = 1,

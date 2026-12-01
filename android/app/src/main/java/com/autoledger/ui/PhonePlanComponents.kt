@@ -97,6 +97,7 @@ fun PhonePlanCard(
         (plan.balanceCents.toFloat() / plan.monthlyFeeCents.toFloat()).coerceAtLeast(0f)
     } else 6f
     val shortAfterBill = plan.balanceAfterNextBillCents < 0L || plan.isOverdue
+    val hideAmounts = LocalPrivacyHideAmounts.current
     val runwayTone = when {
         plan.isOverdue || (!isDaily && shortAfterBill) -> sem.dangerText
         (isDaily && plan.isDueSoon) || (!isDaily && (cycles < 1.5f || plan.isDueSoon)) -> sem.warnText
@@ -185,7 +186,11 @@ fun PhonePlanCard(
                 val subMeta = buildList {
                     if (plan.carrier.isNotBlank()) add(plan.carrier)
                     if (isDaily) {
-                        val dailyStr = if (plan.dailyFeeCents > 0L) "约¥${fmtYuan(plan.dailyFeeCents)}/天" else "按天均摊"
+                        val dailyStr = when {
+                            hideAmounts -> "约$MASKED_MONEY_YUAN/天"
+                            plan.dailyFeeCents > 0L -> "约¥${fmtYuan(plan.dailyFeeCents)}/天"
+                            else -> "按天均摊"
+                        }
                         add("按天均摊扣（$dailyStr）")
                     } else {
                         add("每月 ${plan.billingDay} 日扣租")
@@ -252,12 +257,12 @@ fun PhonePlanCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "月租 ¥${fmtCompactYuan(plan.monthlyFeeCents)}",
+                    text = if (hideAmounts) "月租 $MASKED_MONEY_YUAN" else "月租 ¥${fmtCompactYuan(plan.monthlyFeeCents)}",
                     style = PulseType.label,
                     color = sem.textSecondary
                 )
                 Text(
-                    text = "固定充 ¥${fmtCompactYuan(plan.rechargeAmountCents)}",
+                    text = if (hideAmounts) "固定充 $MASKED_MONEY_YUAN" else "固定充 ¥${fmtCompactYuan(plan.rechargeAmountCents)}",
                     style = PulseType.label,
                     color = sem.textSecondary
                 )
@@ -283,7 +288,7 @@ fun PhonePlanCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "充值 ¥${fmtCompactYuan(plan.rechargeAmountCents)}",
+                        text = if (hideAmounts) "充值 $MASKED_MONEY_YUAN" else "充值 ¥${fmtCompactYuan(plan.rechargeAmountCents)}",
                         style = PulseType.button,
                         color = sem.onAccentContainer,
                         maxLines = 1,

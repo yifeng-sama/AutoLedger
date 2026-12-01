@@ -14,8 +14,8 @@ android {
         applicationId = "cn.personal.autoledger"
         minSdk = 29
         targetSdk = 36
-        versionCode = 42
-        versionName = "2.2.8"
+        versionCode = 43
+        versionName = "2.2.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -43,7 +43,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val relCfg = signingConfigs.findByName("release")
             signingConfig = if (relCfg?.storeFile?.exists() == true) relCfg else signingConfigs.getByName("debug")
         }

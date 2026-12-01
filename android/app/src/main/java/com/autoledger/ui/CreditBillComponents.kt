@@ -222,12 +222,12 @@ fun CreditBillCard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "可用额度 ${formatMoneyYuan(bill.availableLimitCents)}",
+                            text = "可用额度 ${displayMoneyYuan(bill.availableLimitCents)}",
                             style = PulseType.label,
                             color = sem.textMuted
                         )
                         Text(
-                            text = "总额 ${formatMoneyYuan(bill.creditLimitCents, whole = true)}",
+                            text = "总额 ${displayMoneyYuan(bill.creditLimitCents, whole = true)}",
                             style = PulseType.label,
                             color = sem.textMuted
                         )
@@ -317,7 +317,7 @@ fun CreditBillCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "标记 ${mNum} 月已还 (${formatMoneyYuan(bill.nextBillAmountCents)})",
+                        text = "标记 ${mNum} 月已还 (${displayMoneyYuan(bill.nextBillAmountCents)})",
                         style = PulseType.button,
                         color = sem.onAccentContainer,
                         maxLines = 1,

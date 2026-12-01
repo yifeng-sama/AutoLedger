@@ -112,6 +112,8 @@ fun SettingsAndSystemTab(
     onSwitchAccountSuccess: (AuthLoginResult) -> Unit,
     onChangeThemeMode: (String) -> Unit,
     onChangeAccentTheme: (String) -> Unit,
+    hideAmounts: Boolean = false,
+    onChangeHideAmounts: (Boolean) -> Unit = {},
     notifyAppUpdate: Boolean,
     onChangeNotifyAppUpdate: (Boolean) -> Unit,
     otpStatus: OtpStatusData,
@@ -152,6 +154,8 @@ fun SettingsAndSystemTab(
                     onSwitchAccountSuccess = onSwitchAccountSuccess,
                     onChangeThemeMode = onChangeThemeMode,
                     onChangeAccentTheme = onChangeAccentTheme,
+                    hideAmounts = hideAmounts,
+                    onChangeHideAmounts = onChangeHideAmounts,
                     notifyAppUpdate = notifyAppUpdate,
                     onChangeNotifyAppUpdate = onChangeNotifyAppUpdate,
                     otpStatus = otpStatus,
@@ -187,6 +191,8 @@ private fun AppearanceAndConnectionSection(
     onSwitchAccountSuccess: (AuthLoginResult) -> Unit,
     onChangeThemeMode: (String) -> Unit,
     onChangeAccentTheme: (String) -> Unit,
+    hideAmounts: Boolean = false,
+    onChangeHideAmounts: (Boolean) -> Unit = {},
     notifyAppUpdate: Boolean,
     onChangeNotifyAppUpdate: (Boolean) -> Unit,
     otpStatus: OtpStatusData,
@@ -404,7 +410,7 @@ private fun AppearanceAndConnectionSection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    val bLabel = if (monthlyBudgetCents > 0L) formatMoneyYuan(monthlyBudgetCents, whole = true) else "未设定"
+                    val bLabel = if (monthlyBudgetCents > 0L) displayMoneyYuan(monthlyBudgetCents, whole = true) else "未设定"
                     Text(
                         text = "$bLabel · ${custodyName.take(6)}",
                         style = PulseType.meta,
@@ -513,6 +519,34 @@ private fun AppearanceAndConnectionSection(
                         }
                     }
                 }
+            }
+
+            PulseInsetDivider(start = 16.dp)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable { onChangeHideAmounts(!hideAmounts) }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("隐私模式（一键隐藏金额）", style = PulseType.rowTitle, color = sem.textPrimary)
+                    Text(
+                        text = "全应用金额脱敏为 ¥****，也可在首页与会员页点眼睛图标秒切",
+                        style = PulseType.meta,
+                        color = sem.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = hideAmounts,
+                    onCheckedChange = onChangeHideAmounts
+                )
             }
         }
     }

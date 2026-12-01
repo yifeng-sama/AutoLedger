@@ -1,6 +1,8 @@
 package com.autoledger.data
 
 import kotlinx.coroutines.runBlocking
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,22 +30,24 @@ data class IngestApiResult(
 
 class BackendClient(private val prefs: Prefs) {
 
-    private val client = OkHttpClient.Builder()
-        .addInterceptor(TransportCryptoInterceptor(prefs))
+    private val cryptoInterceptor = TransportCryptoInterceptor(prefs)
+
+    private val client = sharedBaseClient.newBuilder()
+        .addInterceptor(cryptoInterceptor)
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private val visionClient = OkHttpClient.Builder()
-        .addInterceptor(TransportCryptoInterceptor(prefs))
+    private val visionClient = sharedBaseClient.newBuilder()
+        .addInterceptor(cryptoInterceptor)
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(28, TimeUnit.SECONDS)
         .writeTimeout(18, TimeUnit.SECONDS)
         .build()
 
-    private val otpLongPollClient = OkHttpClient.Builder()
-        .addInterceptor(TransportCryptoInterceptor(prefs))
+    private val otpLongPollClient = sharedBaseClient.newBuilder()
+        .addInterceptor(cryptoInterceptor)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
@@ -75,7 +79,8 @@ class BackendClient(private val prefs: Prefs) {
         }
         if (!prefs.autoDiscoverLan && !forceScan) return null
         val now = System.currentTimeMillis()
-        if (!forceScan && now - lastDiscoveryTime.get() < 20_000L) {
+        val prev = lastDiscoveryTime.get()
+        if (!forceScan && (now - prev < 20_000L || !lastDiscoveryTime.compareAndSet(prev, now))) {
             val fb = prefs.fallbackServerUrl.trim().trimEnd('/')
             if (fb.isNotBlank() && fb != current && LanDiscovery.probeHealth(fb)) {
                 prefs.serverUrl = fb
@@ -84,7 +89,7 @@ class BackendClient(private val prefs: Prefs) {
             }
             return null
         }
-        lastDiscoveryTime.set(now)
+        if (forceScan) lastDiscoveryTime.set(now)
         val candidates = listOfNotNull(prefs.fallbackServerUrl.takeIf { it.isNotBlank() })
             .filter { it.trimEnd('/') != current }
         val found = runBlocking {
@@ -2532,6 +2537,25 @@ class BackendClient(private val prefs: Prefs) {
 
     companion object {
         private val lastDiscoveryTime = AtomicLong(0L)
+
+        /**
+         * 全应用共享的单一 OkHttp 基类实例：
+         * - 所有 BackendClient / AppUpdater 通过 .newBuilder() 派生，共享同一个 TCP/TLS Keep-Alive 连接池与线程池；
+         * - 提高同主机最大并发数至 12，配合首页并发刷新彻底消除线程池泄漏与连接反复握手延迟。
+         */
+        private val sharedBaseClient: OkHttpClient by lazy {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 12
+            }
+            OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        internal fun sharedOkHttpClient(): OkHttpClient = sharedBaseClient
 
         /** 判断服务器地址是否为私有局域网/本地 mDNS 地址（若是公网域名或云端 HTTPS 则返回 false） */
         fun isPrivateLanUrl(url: String): Boolean {
