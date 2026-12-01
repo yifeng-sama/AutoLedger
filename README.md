@@ -36,12 +36,12 @@
 | 模块 | 核心能力 |
 | --- | --- |
 | **多端自动捕获与去重** | 无障碍服务 + 银行动账短信 + 通知栏兜底 + Android 11+ 本地 ML Kit 离线中文 OCR（内存即识即销，不落盘不传图）；服务端 `±180s` 跨设备同金额自动融合去重 |
-| **短信快递取件码置顶** | 自动捕获菜鸟驿站、丰巢、驿小哥、多多驿站、京东服务站等取件码短信（支持多码提取与 24h 防重），**首页最上方直出 + 常驻澎湃超级岛与状态栏左上角实时胶囊**，支持一键复制与 **`未取` / `已取`** 双向切换、离线缓存及多机同步 |
-| **多截图历史账本导入** | 支持一次多选多张微信/支付宝/银行/记账 App 截图，离线中文 OCR 按行提取 + 自动跨图去重合并；与软件现有账单冲突时并排展示双版本，由用户逐条决定「保留软件版 / 新导入覆盖 / 两者都保留」 |
-| **端到端加密与安全** | 公网 `POST /api/e2e/rpc` AES-256-GCM 全链路加密网关（时间戳 + Nonce 防重放，拒绝明文）；ChaCha20-Poly1305 零知识加密短信验证码中继（阅后即焚） |
-| **月账单与预算规划** | 地面 Hero 净支出 + 45° 斜线待扣进度条 + 独立 6 大类环形图；4 级量化日历热力图、6 大类预算规划表、近期预付款（支持跨月顺延）、报销/AA 核销与亲属卡代管账本 |
-| **会员与账单全聚合** | 顶部「本月 / 下月应付总计」切月汇总卡 + 原地明细展开；统一管理 **白条/月付（多期）**、**朋友借账（单期，支持未还/已还双向切换）**、**话费套餐（6 格续航条）** 与 **会员订阅（40dp 剩余天数左列 + AI 截图估价）** |
-| **极简三层更新体系** | ① 0KB 热配置（`rules.json` / 预设选项即时下发）；② ALDP1 二进制增量差分补丁（仅 ~3.7 MB，较全量 37 MB 节省 90% 流量）；③ 同签名全量 APK 自动兜底 |
+| **短信快递取件码置顶** | 自动捕获菜鸟驿站、丰巢、驿小哥、多多驿站、京东服务站等取件码短信（支持多码提取与 24h 防重），**首页最上方直出 + 常驻 Android 16 实时胶囊与澎湃超级岛**（锁屏/解锁自适应显示），支持一键复制与 **`未取` / `已取`** 双向切换、离线缓存及多机同步 |
+| **多截图历史账本导入** | 支持一次多选最多 25 张微信/支付宝/银行/记账 App 截图，离线中文 OCR 按行提取 + 自动跨图去重合并；冲突记录并排展示双版本供逐条裁决，且支持**按导入批次一键 100% 无损撤回** |
+| **端到端加密与一键防窥** | 公网 `POST /api/e2e/rpc` AES-256-GCM 全链路加密网关（时间戳 + Nonce 防重放，拒绝明文）；ChaCha20-Poly1305 零知识加密短信验证码中继（阅后即焚）；**全应用一键隐私模式（`¥****` 秒切防窥屏）** |
+| **月账单、余额与预算规划** | 全屏大呼吸感地面 Hero（本月净支出 + **「我的余额」默认自动核算与手动校准**）+ **超支动态红条斜线预算进度条**；日历**日均预算水位填充**、6 大类预算规划双段进度条、近期预付款（跨月顺延）、报销/AA 核销与亲属卡代管账本 |
+| **会员与账单全聚合** | 首页对仗全屏「本月 / 下月应付总计」切月仪表盘 + 构成色带 + 原地明细展开；统一管理 **白条/月付（多期）**、**朋友借账（单期未还/已还）**、**话费套餐（按月/按天均摊扣租 + 优惠实付自动按整数面额入账 + 6 格续航条）** 与 **会员订阅（智能自动匹配 + 一键「我已续费」账单关联 + AI 截图估价）** |
+| **高性能与三层更新体系** | **R8 代码压缩 + 资源瘦身（单 DEX `5.6 MB`，APK 从 37.5 MB 减半至 `18.4 MB`）** + 全局共享 OkHttp 连接池 + 首页并发刷新；① 0KB 热配置；② ALDP1 二进制增量补丁（仅 **~2.4 MB**，省流 87%）；③ 同签名全量 APK 自动兜底 |
 
 ---
 
@@ -49,11 +49,11 @@
 
 ```mermaid
 flowchart LR
-    subgraph Devices["Android 多设备客户端 (Jetpack Compose)"]
-        A1["捕获管线\n无障碍 / 银行短信 / 通知 / 离线OCR"]
-        A2["本地 SQLite + WorkManager\n离线缓存与断点补传"]
-        A3["UI 4 大主页面\n月账单 / 日历规划 / 会员账单 / 设置"]
-        A4["增量 OTA 引擎\n热配置 + ALDP1 补丁合成"]
+    subgraph Devices["Android 多设备客户端 (Jetpack Compose · R8 单 DEX)"]
+        A1["捕获管线\n无障碍 / 银行短信 / 通知 / 离线OCR / 取件码"]
+        A2["本地 SQLite + WorkManager\n离线缓存 / 实时胶囊与超级岛 / 断点补传"]
+        A3["UI 4 大主页面 + 一键隐私隐藏\n并发刷新 / 共享 OkHttp 连接池"]
+        A4["增量 OTA 引擎\n0KB 热配置 + ALDP1 补丁合成"]
     end
 
     subgraph Security["端到端加密通道"]
@@ -62,9 +62,9 @@ flowchart LR
     end
 
     subgraph Cloud["私有云后端 (FastAPI + SQLite WAL)"]
-        S1["核心账本与跨端去重引擎\ndedup.py / classifier.py"]
-        S2["月度汇总与规划引擎\ncommitments.py / planning.py"]
-        S3["账单与追踪模块\nsubscriptions / phone_plans\ncredit_bills / friend_loans"]
+        S1["核心账本与去重引擎\ndedup.py / classifier.py / history_import.py"]
+        S2["余额核算与规划引擎\nplanning.py / commitments.py / pickup_codes"]
+        S3["账单与智能匹配模块\nsubscriptions / phone_plans(按天扣租)\ncredit_bills / friend_loans"]
         S4["OTA 发布与差分引擎\napk_delta.py + 短效票据"]
     end
 
@@ -139,7 +139,7 @@ docker compose -f docker-compose.cloud.yml up -d --build
 
 ### 2. 编译 Android 客户端
 
-要求：JDK 17、Android SDK 35（`minSdk 29` / Android 10+）。
+要求：JDK 17、Android SDK 36（`compileSdk 36` / `targetSdk 36` / `minSdk 29` Android 10+）。Release 构建默认启用 R8 代码压缩与资源瘦身（规则位于 `android/app/proguard-rules.pro`）。
 
 ```bash
 # 如需自定义 Release 正式签名，请先准备签名文件与密码配置（均已被 .gitignore 忽略）：
@@ -148,21 +148,21 @@ cp android/keystore.properties.example android/keystore.properties
 # （若不配置，Release 构建将自动回退至 Debug 签名）
 
 cd android
-./gradlew testDebugUnitTest assembleRelease
+./gradlew testReleaseUnitTest assembleRelease lintVitalRelease
 ```
 
-编译产物位于 `android/app/build/outputs/apk/release/app-release.apk`。
+编译产物位于 `android/app/build/outputs/apk/release/app-release.apk`（R8 瘦身后约 `18.4 MB`）。
 
 ### 3. 运行单元测试
 
 ```bash
-# 后端单元测试（19 项核心用例覆盖去重、加密网关、多账号隔离、增量补丁、朋友借账等）
+# 后端单元测试（25 项核心用例覆盖去重、加密网关、多账号隔离、会员/话费智能续费与按天扣租、个人余额、导入撤回、增量补丁等）
 cd server
 PYTHONPATH=. pytest -q
 
-# Android 本地单元测试（解析器、AES-GCM 跨端密文向量、ChaCha20 OTP、ALDP1 差分合成）
+# Android 本地单元测试（29 项用例覆盖解析器、快递取件码、AES-GCM 跨端密文向量、ChaCha20 OTP 等）
 cd android
-./gradlew testDebugUnitTest
+./gradlew testReleaseUnitTest
 ```
 
 ---

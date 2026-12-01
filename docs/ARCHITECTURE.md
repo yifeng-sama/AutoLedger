@@ -10,11 +10,11 @@ AutoLedger 采用 **「离线优先客户端 + 端到端密文网关 + 轻量单
 
 ```mermaid
 flowchart TB
-    subgraph Client["Android 客户端 (Kotlin + Jetpack Compose)"]
-        UI["UI 表现层 (ui/)\n月账单 / 日历规划 / 会员账单 / 设置"]
-        Cap["捕获服务层 (service/ & parser/)\n无障碍 / 银行短信 / 通知栏 / ML Kit OCR"]
-        Store["本地持久与同步层 (data/)\nSQLite 离线队列 + WorkManager + 概览缓存"]
-        Net["网络与安全层\nBackendClient + TransportCryptoInterceptor\nSmsOtpCrypto + ApkDeltaPatcher"]
+    subgraph Client["Android 客户端 (Kotlin + Jetpack Compose · R8 单 DEX)"]
+        UI["UI 表现层 (ui/)\n月账单 / 日历规划 / 会员账单 / 设置 / 一键隐私隐藏"]
+        Cap["捕获与胶囊层 (service/ & parser/ & notification/)\n无障碍 / 银行短信 / 通知 / 取件码实时胶囊 & 超级岛 / ML Kit OCR"]
+        Store["本地持久与同步层 (data/)\nSQLite 离线队列 + WorkManager + 概览/取件码缓存"]
+        Net["网络与安全层\nBackendClient(共享连接池) + TransportCryptoInterceptor\nSmsOtpCrypto + ApkDeltaPatcher"]
     end
 
     subgraph Gateway["统一安全网关 (server/app/main.py)"]
@@ -23,11 +23,11 @@ flowchart TB
     end
 
     subgraph Domain["后端领域模块 (server/app/)"]
-        Dedup["dedup.py\n跨端 ±180s 同金额融合去重"]
+        Dedup["dedup.py & history_import.py\n跨端 ±180s 去重 / 多截图批量导入与无损撤回"]
         Cls["classifier.py & sub_vision.py\n规则 + 商户记忆 + 可选 LLM/识图"]
-        Plan["planning.py\n6大类习惯预算 & 预付款跨月顺延"]
-        Track["subscriptions.py / phone_plans.py\ncredit_bills.py / friend_loans.py"]
-        Commit["commitments.py\n全量月度应付聚合引擎"]
+        Plan["planning.py\n6大类习惯预算 & 预付款跨月顺延 & 个人余额核算"]
+        Track["subscriptions.py / phone_plans.py(按天均摊)\ncredit_bills.py / friend_loans.py"]
+        Commit["commitments.py\n全量月度应付聚合引擎 & 快递取件码同步"]
         Relay["otp_relay.py\n内存态密文验证码信箱"]
         Ota["apk_delta.py\nALDP1 差分补丁与短效下载票据"]
     end
@@ -75,32 +75,41 @@ sequenceDiagram
 
 | 目录 / 文件 | 职责说明 |
 | --- | --- |
-| `MainActivity.kt` | 顶层容器：`HorizontalPager` 4 大 Tab、无边界融合 TopAppBar、自定义 `64dp` 底栏、OTA / OTP 顶部提示条与全局弹窗编排 |
-| **`data/`** | 数据模型、加密与持久化层 |
-| └ `BackendClient.kt` | 全部 REST API 封装、故障自动切换（云端 / 备用域名 / 局域网扫描） |
+| `MainActivity.kt` | 顶层容器：`HorizontalPager` 4 大 Tab、极简一体胶囊 TopAppBar、自定义 `64dp` 底栏、`supervisorScope` 并发刷新引擎、全局 `hideAmounts` 隐私状态注入与弹窗编排 |
+| **`data/`** | 数据模型、加密、网络与持久化层 |
+| └ `BackendClient.kt` | 全量 REST API 封装、**全局单例共享 `OkHttpClient` 连接池与分发器（同主机并发 12）**、原子冷却局域网自愈切换 |
 | └ `TransportCrypto.kt` | AES-256-GCM 信封加解密与 OkHttp `TransportCryptoInterceptor` 透明拦截器 |
 | └ `SmsOtpCrypto.kt` | ChaCha20-Poly1305 + PBKDF2-SHA512 零知识验证码加解密 |
 | └ `ApkDeltaPatcher.kt` | 客户端 ALDP1 二进制增量补丁合成器与 SHA-256 逐字节校验 |
-| └ `AppUpdater.kt` & `HotConfigStore.kt` | 0KB 热配置拉取、增量补丁优先下载与全量 APK 兜底安装 |
-| └ `LedgerDbHelper.kt` & `OverviewCache.kt` | 本地未同步队列 SQLite 与月度总览离线秒开缓存 |
-| └ `ServerOverviewModels.kt` & `Prefs.kt` | 全量领域数据模型（含 `FriendLoanItem`、`MonthlyCommitmentSummary` 等）与 `SharedPreferences` |
-| **`service/` & `parser/`** | 自动捕获、OCR、短信解析与离线补传 |
+| └ `AppUpdater.kt` & `HotConfigStore.kt` | 0KB 热配置拉取、共享连接池增量补丁优先下载与全量 APK 兜底安装 |
+| └ `LedgerDbHelper.kt` & `OverviewCache.kt` | 本地未同步交易/取件码 SQLite 队列（DB v3）与月度总览离线秒开缓存 |
+| └ `ServerOverviewModels.kt` & `Prefs.kt` | 全量领域数据模型（含个人余额、候选续费/充值账单、`FriendLoanItem`、`PickupCodeItem`、`MonthlyCommitmentSummary` 等）与 `SharedPreferences`（含隐私隐藏持久化） |
+| **`service/` & `parser/`** | 自动捕获、OCR、快递取件码、短信解析与离线补传 |
 | └ `PaymentAccessibilityService.kt` | 无障碍节点监听 + Android 11+ 静默截屏内存态 ML Kit 中文 OCR 兜底 |
-| └ `SmsReceiver.kt` / `SmsInboxObserver.kt` | 银行动账短信解析与加密验证码发件监听 |
-| └ `BankSmsParser.kt` / `PaymentScreenParser.kt` / `SubscriptionOcrParser.kt` | 多渠道支付文本、动账短信与会员截图解析规则 |
-| └ `CapturePipeline.kt` & `SyncWorker.kt` | 统一入库、通知触发与 WorkManager 后台断点补传 |
+| └ `BankSmsReceiver.kt` / `SmsInboxObserver.kt` | 银行动账短信、快递取件码短信与加密验证码发件监听 |
+| └ `BankSmsParser.kt` / `PaymentScreenParser.kt` / `PickupCodeParser.kt` / `SubscriptionOcrParser.kt` | 多渠道支付文本、动账短信、多驿站取件码与会员截图解析规则 |
+| └ `CapturePipeline.kt` / `PickupCodePipeline.kt` / `OtpRelayPipeline.kt` & `SyncWorker.kt` | 统一入库、离线取件码队列同步、通知触发与 WorkManager 后台断点补传 |
+| └ `PickupLiveService.kt` & `OtpArrivalWatcher.kt` | Android 16 实时胶囊 `specialUse` 前景服务（无未取件自动退出零耗电）与跨机后台长轮询 |
 | └ `RootKeepAliveHelper.kt` | 可选 Root 环境下拉活无障碍服务与电池白名单 |
-| **`notification/`** | 通知栏交互与厂商特性 |
-| └ `LedgerNotificationHelper.kt` & `NotificationReplyReceiver.kt` | 通知栏直接回复（`RemoteInput`）填花销目的、一键撤销 |
-| └ `HyperFocusHelper.kt` | 可选小米澎湃焦点通知 / 超级岛适配 |
-| **`ui/`** | Jetpack Compose 界面层（PulseLedger 重设计体系） |
-| └ `AppTheme.kt` & `PulsePrimitives.kt` | 主题令牌、5 套强调色、4 套语义防冲突色移表、独立 6 大类色盘、形状图腾（`KindGlyph`）、斜线进度条（`PulseBudgetMeter`）、6 格续航条（`RunwayMeter`） |
-| └ `LedgerIcons.kt` | 轻量自绘矢量图标集（替代 14MB `material-icons-extended`，大幅缩小 APK 与增量补丁） |
-| └ `MonthlyHomeTab.kt` & `ChartsComponents.kt` | Tab 0 月账单地面 Hero、环形图、每日柱状图、4 级量化日历热力图 |
-| └ `CalendarToolsTab.kt` & `PlanningComponents.kt` | Tab 1 日历、4 列真表格大类预算规划、近期预付款、报销核销、固定账单 |
-| └ `SubscriptionsTab.kt` & `MonthlyCommitmentCard.kt` | Tab 2 顶部月度应付总计切月卡、横向 5 类筛选胶囊与统一入口 |
-| └ `CreditBillComponents.kt` / `FriendLoanComponents.kt` / `PhonePlanComponents.kt` | 白条月付多期负债卡、朋友借账单期「未还/已还」卡、话费预付 6 格续航卡 |
-| └ `SettingsTab.kt` / `AccountComponents.kt` / `OtpVaultComponents.kt` | Tab 3 合并系统健康条、异常优先权限体检、多账号与加密验证码收件箱 |
+| **`notification/`** | 通知栏交互与双平台常驻胶囊 |
+| └ `LedgerNotificationHelper.kt` & `NotificationActionReceiver.kt` | 通知栏直接回复（`RemoteInput`）、一键撤销、Android 16 Live Updates（`setShortCriticalText` / 锁屏与解锁自适应胶囊）与诊断自检 |
+| └ `HyperFocusHelper.kt` | 可选小米澎湃 OS 焦点通知与超级岛 V3 长驻适配 |
+| **`ui/`** | Jetpack Compose 界面层（PulseLedger 视觉体系） |
+| └ `AppTheme.kt` & `PulsePrimitives.kt` | 主题令牌、5 套强调色、4 套语义防冲突色移表、独立 6 大类色盘、`LocalPrivacyHideAmounts` 全局一键脱敏引擎（`PulseAmountText` / `displayMoneyYuan` / `maskMoneyInText` / `PrivacyEyeToggle`）、形状图腾（`KindGlyph`）、超支动态红条（`PulseBudgetMeter`）、6 格续航条（`RunwayMeter`） |
+| └ `LedgerIcons.kt` | 轻量自绘矢量图标集（含隐私睁/闭眼图标，替代 14MB `material-icons-extended`） |
+| └ `MonthlyHomeTab.kt` & `ChartsComponents.kt` | Tab 0 大呼吸感全屏仪表盘（本月净支出 + 我的余额校准 + 待扣/亲属卡）、环形图、每日柱状图、日均预算水位填充月历 |
+| └ `CalendarToolsTab.kt` & `PlanningComponents.kt` | Tab 1 日历、带双段进度条的 6 大类预算规划表、近期预付款、报销核销、固定账单 |
+| └ `SubscriptionsTab.kt` & `MonthlyCommitmentCard.kt` | Tab 2 对仗全屏月度应付总计仪表盘、横向 5 类筛选胶囊、一键「我已续费」关联近期账单 |
+| └ `CreditBillComponents.kt` / `FriendLoanComponents.kt` / `PhonePlanComponents.kt` | 白条月付多期负债卡、朋友借账单期「未还/已还」卡、话费预付按月/按天均摊 6 格续航卡与优惠面额关联弹窗 |
+| └ `HistoryImportDialog.kt` & `PickupCodeComponents.kt` | 多截图历史账单导入（去重 + 冲突裁决 + 批次一键无损撤回）与首页待取快递置顶卡 |
+| └ `SettingsTab.kt` / `AccountComponents.kt` / `OtpVaultComponents.kt` | Tab 3 系统健康条、隐私模式开关、异常优先权限体检、多账号与加密验证码收件箱 |
+
+### 客户端性能优化与构建架构（v2.2.9+）
+
+1. **R8 极致瘦身与单 DEX 构建**：Release 构建开启 `isMinifyEnabled = true` 与 `isShrinkResources = true`（规则见 `android/app/proguard-rules.pro`，完整保护 Manifest 组件、`SyncWorker`、ML Kit OCR、OkHttp 与系统反射），将 DEX 由 3 个共 `25.3 MB` 压缩为单个 `classes.dex`（`5.6 MB`，缩减 **77.8%**），整包 APK 从 `37.5 MB` 瘦身至 **`18.4 MB`**（直降 **51%**），冷启动更快且 OTA 增量补丁更小。
+2. **全局共享 OkHttp 连接池与分发器**：`BackendClient` 与 `AppUpdater` 统一从单例 `sharedBaseClient` 通过 `.newBuilder()` 派生，全应用共享单一 TCP/TLS Keep-Alive 连接池（8 槽位 / 2 分钟）与线程池（同主机最大并发 12），杜绝反复建池导致的连接抖动与线程泄漏。
+3. **首页 `supervisorScope` 并发刷新与请求去重**：启动与下拉刷新由原先 10 个串行接口改为并发发射，首屏 `fetchMonthlyOverview` 以 `1×RTT` 优先落屏渲染，其余子清单异步回填且单个异常互不影响；消除重复的 `fetchBudgetPlan` 请求。
+4. **全局响应式一键隐私隐藏**：通过顶层 `CompositionLocalProvider(LocalPrivacyHideAmounts)` 驱动全应用所有金额展示组件秒切 `¥****`（日历格子缩为 `••`），零布局跳动、跨重启持久化，同时在主动点开编辑对话框时保留真实值便于录入。
 
 ### UI 视觉规范三大法则（v2.1.1+）
 
@@ -120,10 +129,11 @@ sequenceDiagram
 | `app/crypto_transport.py` | AES-256-GCM 端到端信封加解密（PBKDF2/SHA-256 密钥派生与 Android 端字节级一致） |
 | `app/auth.py` | 多账号密码哈希（PBKDF2-HMAC-SHA256）、`alu_` 会话令牌与管理员权限隔离 |
 | `app/dedup.py` | 跨设备 `±180s` 金额与渠道融合去重引擎 |
+| `app/history_import.py` | 多截图 OCR 账单去重合并、冲突比对与单事务批次快照无损撤回 |
 | `app/classifier.py` | 关键词规则 + 历史商户习惯记忆 + 可选 OpenAI 兼容大模型分类推断 |
 | `app/planning.py` | 6 大类习惯预算推演与近期预付款跨月自动顺延 |
-| `app/subscriptions.py` | 会员订阅生命周期、付款实付自动校准到期日与预扣费引擎 |
-| `app/phone_plans.py` | 话费月租自动推演扣减、续航月数计算与低余额预警 |
+| `app/subscriptions.py` | 会员订阅生命周期、品牌词根智能匹配自动续费、候选近期账单召回与手动一键续费 |
+| `app/phone_plans.py` | 话费按月一次扣 / 按天零误差均摊扣租、充值账单实时自动匹配与优惠实付整数面额推断 |
 | `app/credit_bills.py` | 白条/月付多期账单聚合、可用额度计算与月度预扣联动 |
 | `app/friend_loans.py` | 朋友借账单期管理、已还/未还双向切换与选填还款月汇总联动 |
 | `app/commitments.py` | 聚合 6 类账单（白条、朋友借账、话费、会员、固定账单、近期预付）生成任意月份应付总计 |
@@ -139,11 +149,13 @@ sequenceDiagram
 
 所有业务表均带有 `user_id` 实现严格的多账号账本隔离：
 
-- `users` / `user_sessions`：多账号体系、PBKDF2 密码哈希与独立会话令牌
+- `users` / `user_sessions`：多账号体系、PBKDF2 密码哈希、独立会话令牌，以及个人余额校准基线（`my_balance_base_cents` / `my_balance_base_at`）
 - `transactions`：消费/收入/亲属卡流水、跨端融合来源（`merged_sources`）与报销状态
+- `import_batches`：多截图历史账本导入批次记录与覆盖前快照，支撑 100% 无损撤回
+- `pickup_codes`：短信自动捕获的快递取件码记录（24h 防重、`is_picked` 状态与跨机同步）
 - `merchant_memory`：用户手动修改目的后的商户记忆映射，越用越准
-- `subscriptions`：会员订阅（自动/手动续费、`plan_renew`、价格预估与实付校准）
-- `phone_plans`：电话卡月租、余额、固定充值额与续航追踪
+- `subscriptions`：会员订阅（自动/手动续费、`plan_renew`、价格预估、品牌词根自动匹配与实付校准）
+- `phone_plans`：电话卡月租、扣费模式（`deduct_mode`: `monthly` / `daily`）、逐日扣费锚点、防重复入账标记（`last_recharged_tx_id`）、余额、固定充值额与续航追踪
 - `credit_bills`：白条/月付/信用卡多期账单（`monthly_bills_json`）与额度
 - `friend_loans`：朋友借账单期记录（金额、`due_ym`/`due_date`、`is_paid`、`paid_at`）
 - `recurring_rules`：周期性固定账单规则（按月自动入账防重复）

@@ -39,3 +39,4 @@ AutoLedger 面向个人公网 IP 直连或私有云部署场景设计，核心�
    - `ProtectSystem=strict`
    - `ProtectHome=true`
    - `ReadWritePaths=/opt/auto-ledger-cloud/data`（仅允许读写数据目录，`.env` 权限锁死 `600`）
+5. **客户端本地防窥屏隐私模式**：通过全局响应式 `LocalPrivacyHideAmounts`（持久化于本地 `SharedPreferences`），支持在首页、会员页与设置页一键将全应用金额瞬间脱敏为 `¥****`（日历格子缩为 `••`），在公共场合查看账本无需担心余额或支出泄露。
