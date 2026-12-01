@@ -80,6 +80,7 @@ class IngestResponse(BaseModel):
     merged: bool
     transaction: TransactionOut
     subscription_updated: Optional[Dict[str, Any]] = None
+    phone_plan_updated: Optional[Dict[str, Any]] = None
 
 
 class SettingsUpdate(BaseModel):
@@ -99,6 +100,8 @@ class SettingsUpdate(BaseModel):
     dedup_window_seconds: Optional[int] = Field(default=None, ge=30, le=900)
     monthly_budget_cents: Optional[int] = Field(default=None, ge=0)
     custody_name: Optional[str] = None
+    my_balance_cents: Optional[int] = Field(default=None, ge=-500000000, le=500000000)
+    my_balance_reset: Optional[bool] = None
     registration_invite_code: Optional[str] = None
 
 
@@ -161,6 +164,15 @@ class SubscriptionUpdate(BaseModel):
     owner: Optional[str] = Field(default=None, pattern="^(me|custody)$")
     note: Optional[str] = None
     enabled: Optional[bool] = None
+
+
+class SubscriptionRenewRequest(BaseModel):
+    amount_cents: Optional[int] = Field(default=None, ge=0, le=5000000)
+    new_expire_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    matched_tx_id: Optional[int] = Field(default=None, ge=1)
+    record_expense: bool = Field(default=False)
+    payment_method: str = Field(default="会员续费", max_length=64)
+    note: str = Field(default="", max_length=160)
 
 
 class ScreenshotParseRequest(BaseModel):
@@ -271,6 +283,7 @@ class PhonePlanCreate(BaseModel):
     recharge_amount_cents: int = Field(..., gt=0, le=500000)
     balance_cents: int = Field(default=0, ge=-500000, le=5000000)
     billing_day: int = Field(default=1, ge=1, le=28)
+    deduct_mode: str = Field(default="monthly", pattern="^(monthly|daily)$")
     low_balance_threshold_cents: int = Field(default=0, ge=0, le=500000)
     remind_days_before: int = Field(default=5, ge=1, le=60)
     category: str = Field(default="居家")
@@ -288,6 +301,7 @@ class PhonePlanUpdate(BaseModel):
     recharge_amount_cents: Optional[int] = Field(default=None, gt=0, le=500000)
     balance_cents: Optional[int] = Field(default=None, ge=-500000, le=5000000)
     billing_day: Optional[int] = Field(default=None, ge=1, le=28)
+    deduct_mode: Optional[str] = Field(default=None, pattern="^(monthly|daily)$")
     low_balance_threshold_cents: Optional[int] = Field(default=None, ge=0, le=500000)
     remind_days_before: Optional[int] = Field(default=None, ge=1, le=60)
     category: Optional[str] = None
@@ -298,6 +312,7 @@ class PhonePlanUpdate(BaseModel):
 
 class PhonePlanRechargeRequest(BaseModel):
     amount_cents: Optional[int] = Field(default=None, gt=0, le=500000)
+    matched_tx_id: Optional[int] = Field(default=None, ge=1)
     record_expense: bool = Field(default=False)
     payment_method: str = Field(default="话费充值")
     note: str = Field(default="", max_length=120)

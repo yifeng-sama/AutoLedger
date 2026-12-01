@@ -78,6 +78,8 @@ class Database:
                     is_active INTEGER NOT NULL DEFAULT 1,
                     monthly_budget_cents INTEGER NOT NULL DEFAULT 0,
                     custody_name TEXT NOT NULL DEFAULT '亲属卡/代管',
+                    my_balance_base_cents INTEGER NOT NULL DEFAULT 0,
+                    my_balance_base_at INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
@@ -223,6 +225,7 @@ class Database:
                     recharge_amount_cents INTEGER NOT NULL DEFAULT 5000,
                     balance_cents INTEGER NOT NULL DEFAULT 0,
                     billing_day INTEGER NOT NULL DEFAULT 1,
+                    deduct_mode TEXT NOT NULL DEFAULT 'monthly',
                     low_balance_threshold_cents INTEGER NOT NULL DEFAULT 0,
                     remind_days_before INTEGER NOT NULL DEFAULT 5,
                     category TEXT NOT NULL DEFAULT '居家',
@@ -230,7 +233,9 @@ class Database:
                     note TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     last_deducted_ym TEXT NOT NULL DEFAULT '',
+                    last_deducted_date TEXT NOT NULL DEFAULT '',
                     last_recharged_at INTEGER NOT NULL DEFAULT 0,
+                    last_recharged_tx_id INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
@@ -390,6 +395,30 @@ class Database:
                 cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "user_id" not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+
+            # 4.5 无损迁移 phone_plans：新增按天均摊日扣模式、已扣基准日与最近关联充值交易 ID
+            existing_pp_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(phone_plans)").fetchall()
+            }
+            pp_migrations = [
+                ("deduct_mode", "TEXT NOT NULL DEFAULT 'monthly'"),
+                ("last_deducted_date", "TEXT NOT NULL DEFAULT ''"),
+                ("last_recharged_tx_id", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in pp_migrations:
+                if col_name not in existing_pp_cols:
+                    conn.execute(f"ALTER TABLE phone_plans ADD COLUMN {col_name} {col_def}")
+
+            # 4.6 无损迁移 users：新增个人余额校准基线与基准时间戳
+            existing_user_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            for col_name, col_def in (
+                ("my_balance_base_cents", "INTEGER NOT NULL DEFAULT 0"),
+                ("my_balance_base_at", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_user_cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 
             # 5. 无损升级 category_budgets 唯一约束为 (user_id, ym, owner, group_key)
             cb_cols = {row["name"] for row in conn.execute("PRAGMA table_info(category_budgets)").fetchall()}
@@ -576,6 +605,9 @@ class Database:
         monthly_budget_cents: Optional[int] = None,
         custody_name: Optional[str] = None,
         display_name: Optional[str] = None,
+        my_balance_cents: Optional[int] = None,
+        my_balance_base_at: Optional[int] = None,
+        reset_my_balance: bool = False,
     ) -> Dict[str, Any]:
         updates: Dict[str, Any] = {}
         if monthly_budget_cents is not None:
@@ -584,6 +616,12 @@ class Database:
             updates["custody_name"] = custody_name.strip()[:24] or "亲属卡/代管"
         if display_name is not None and display_name.strip():
             updates["display_name"] = display_name.strip()[:24]
+        if reset_my_balance:
+            updates["my_balance_base_cents"] = 0
+            updates["my_balance_base_at"] = 0
+        elif my_balance_cents is not None:
+            updates["my_balance_base_cents"] = int(my_balance_cents)
+            updates["my_balance_base_at"] = int(my_balance_base_at or int(time.time() * 1000))
         if updates:
             updates["updated_at"] = int(time.time() * 1000)
             set_sql = ", ".join(f"{k} = ?" for k in updates.keys())

@@ -70,6 +70,7 @@ from .models import (
     ScreenshotParseRequest,
     SettingsUpdate,
     SubscriptionCreate,
+    SubscriptionRenewRequest,
     SubscriptionUpdate,
     TransactionIngest,
     TransactionOut,
@@ -88,7 +89,14 @@ from .history_import import (
     try_parse_screenshots_with_llm,
 )
 from .otp_relay import OtpRelayStore
-from .phone_plans import enrich_phone_plan, initial_deducted_ym, sync_phone_plan_deductions
+from .phone_plans import (
+    enrich_phone_plan,
+    find_recent_candidate_bills_for_phone_plan,
+    infer_phone_recharge_face_cents,
+    initial_deducted_ym,
+    match_and_auto_recharge_phone_plan_on_payment,
+    sync_phone_plan_deductions,
+)
 from .planning import (
     compute_budget_plan,
     default_category_for_group,
@@ -112,7 +120,10 @@ from .sub_vision import (
     validate_public_https_url,
 )
 from .subscriptions import (
+    advance_expire_date,
+    apply_subscription_renewal,
     enrich_subscription,
+    find_recent_candidate_bills_for_subscription,
     get_upcoming_precharges_for_month,
     match_and_auto_update_subscription_on_payment,
     subscription_reminder_scheduler,
@@ -791,8 +802,11 @@ def create_app(
         uid = int(user["id"])
         status, merged, tx = await ingest_transaction(db, payload, user_id=uid)
         sub_updated: Optional[Dict[str, Any]] = None
+        phone_updated: Optional[Dict[str, Any]] = None
         if status in ("created", "merged"):
             sub_updated = match_and_auto_update_subscription_on_payment(db, tx)
+            if sub_updated is None:
+                phone_updated = match_and_auto_recharge_phone_plan_on_payment(db, tx)
             if uid == 1:
                 asyncio.create_task(notify_transaction_if_enabled(db, tx, merged=merged))
                 if sub_updated:
@@ -808,11 +822,30 @@ def create_app(
                         except Exception:
                             pass
                     asyncio.create_task(_notify_sub_calibrated(sub_updated))
+                if phone_updated:
+                    async def _notify_phone_recharged(info: Dict[str, Any]) -> None:
+                        try:
+                            s = db.get_settings()
+                            if s.get("qq_bot_enabled"):
+                                promo_note = (
+                                    f"（实付 ¥{info['paid_yuan']:.2f}，按整数面额入账）"
+                                    if info["paid_cents"] != info["credited_cents"]
+                                    else ""
+                                )
+                                msg = (
+                                    f"📱 已检测到话费充值「{info['name']}」+¥{info['credited_yuan']:.2f}{promo_note}，"
+                                    f"当前余额 ¥{info['new_balance_yuan']:.2f}！"
+                                )
+                                await send_onebot_message(s, msg)
+                        except Exception:
+                            pass
+                    asyncio.create_task(_notify_phone_recharged(phone_updated))
         return IngestResponse(
             status=status,
             merged=merged,
             transaction=TransactionOut(**tx),
             subscription_updated=sub_updated,
+            phone_plan_updated=phone_updated,
         )
 
     @app.get("/api/transactions")
@@ -1148,6 +1181,26 @@ def create_app(
 
         # 独立代管/亲属卡账户总览（当前账号独立）
         custody_balance_cents = compute_custody_balance_cents(db, user_id=uid)
+        fresh_user = db.find_user_by_id(uid) or user
+        my_bal_base_at = int(fresh_user.get("my_balance_base_at") or 0)
+        my_bal_calibrated = my_bal_base_at > 0
+        # 默认从全量个人账单自动核算（收入 - 净支出）；若已手动校准，则以校准基线为起点自动叠加后续每笔个人收支
+        my_bal_cents = int(fresh_user.get("my_balance_base_cents") or 0) if my_bal_calibrated else 0
+        with db.connection() as conn:
+            post_rows = conn.execute(
+                """
+                SELECT amount_cents, direction, tx_kind, reimburse_status, reimburse_amount_cents
+                FROM transactions
+                WHERE is_deleted = 0 AND user_id = ? AND owner = 'me' AND tx_kind = 'normal' AND occurred_at > ?
+                """,
+                (uid, my_bal_base_at),
+            ).fetchall()
+        for r in post_rows:
+            rd = dict(r)
+            if rd["direction"] == "expense":
+                my_bal_cents -= _effective_expense_cents(rd)
+            elif rd["direction"] == "income":
+                my_bal_cents += int(rd["amount_cents"])
         custody_month_deposit_cents = sum(
             int(t["amount_cents"]) for t in custody_month_txs if t["tx_kind"] == "custody_deposit"
         )
@@ -1220,6 +1273,11 @@ def create_app(
                 "pending_reimburse_count": len(pending_reimb_txs),
                 "pending_reimburse_cents": pending_reimb_cents,
                 "pending_reimburse_yuan": round(pending_reimb_cents / 100.0, 2),
+                "my_balance_configured": my_bal_calibrated,
+                "my_balance_calibrated": my_bal_calibrated,
+                "my_balance_cents": my_bal_cents,
+                "my_balance_yuan": round(my_bal_cents / 100.0, 2),
+                "my_balance_base_at": my_bal_base_at,
             },
             "custody_summary": {
                 "name": user_custody_name,
@@ -1640,6 +1698,119 @@ def create_app(
         updated = db.find_subscription(sub_id, user_id=uid)
         return {"ok": True, "subscription": enrich_subscription(updated) if updated else None}
 
+    @app.get("/api/subscriptions/{sub_id}/candidate-bills")
+    async def list_subscription_candidate_bills(
+        sub_id: int,
+        days_back: int = Query(default=35, ge=1, le=90),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_subscription(sub_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="会员订阅不存在")
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        candidates = find_recent_candidate_bills_for_subscription(
+            db, existing, user_id=uid, days_back=days_back, limit=5
+        )
+        default_next_expire = advance_expire_date(
+            existing.get("expire_date", ""),
+            existing.get("billing_cycle") or "monthly",
+            today,
+        )
+        return {
+            "ok": True,
+            "subscription_id": sub_id,
+            "default_next_expire_date": default_next_expire,
+            "candidates": candidates,
+        }
+
+    @app.post("/api/subscriptions/{sub_id}/renew")
+    async def renew_subscription_manually(
+        sub_id: int,
+        payload: SubscriptionRenewRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_subscription(sub_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="会员订阅不存在")
+
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        now_ms = int(time.time() * 1000)
+        matched_tx: Optional[Dict[str, Any]] = None
+        if payload.matched_tx_id is not None:
+            with db.connection() as conn:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE id = ? AND user_id = ? AND is_deleted = 0",
+                    (payload.matched_tx_id, uid),
+                ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="关联的账单不存在或已删除")
+            matched_tx = dict(row)
+
+        if matched_tx is not None:
+            tx_ts = int(matched_tx.get("occurred_at") or now_ms)
+            tx_date = dt.datetime.fromtimestamp(tx_ts / 1000.0, tz=TZ_SHANGHAI).date()
+            actual_cents = (
+                int(payload.amount_cents)
+                if payload.amount_cents is not None and payload.amount_cents > 0
+                else int(matched_tx.get("amount_cents") or existing.get("amount_cents") or 0)
+            )
+            merchant_label = (matched_tx.get("merchant") or "").strip()[:24]
+            price_source = (
+                f"关联账单「{merchant_label}」({tx_date.strftime('%Y-%m-%d')})"
+                if merchant_label
+                else f"关联账单校准 ({tx_date.strftime('%Y-%m-%d')})"
+            )
+            renewed_at_ms = tx_ts
+        else:
+            tx_date = today
+            actual_cents = (
+                int(payload.amount_cents)
+                if payload.amount_cents is not None and payload.amount_cents > 0
+                else int(existing.get("amount_cents") or 0)
+            )
+            price_source = f"手动确认续费 ({today.strftime('%Y-%m-%d')})"
+            renewed_at_ms = now_ms
+
+        renewal_info = apply_subscription_renewal(
+            db,
+            existing,
+            actual_cents=actual_cents,
+            tx_date=tx_date,
+            renewed_at_ms=renewed_at_ms,
+            price_source=price_source,
+            new_expire_date=payload.new_expire_date,
+        )
+
+        # 若未关联已有账单且用户明确勾选“同时记一笔支出”，自动补记一笔（不再重复触发订阅顺延）
+        created_tx: Optional[Dict[str, Any]] = None
+        if matched_tx is None and payload.record_expense and actual_cents > 0:
+            tx_payload = TransactionIngest(
+                client_event_id=f"sub-renew-{sub_id}-{now_ms}-{secrets.token_hex(3)}",
+                occurred_at=now_ms,
+                amount_cents=actual_cents,
+                direction="expense",
+                channel="manual",
+                payment_method=payload.payment_method.strip() or "会员续费",
+                merchant=existing["name"],
+                category=existing.get("category") or "娱乐",
+                purpose=payload.note.strip() or f"会员续费 · {existing['name']}",
+                purpose_source="user",
+                device_name="subscription_renew",
+                owner=existing.get("owner") or "me",
+            )
+            _, _, created_tx = await ingest_transaction(db, tx_payload, user_id=uid)
+
+        updated = db.find_subscription(sub_id, user_id=uid)
+        return {
+            "ok": True,
+            "renewal": renewal_info,
+            "subscription": enrich_subscription(updated, today) if updated else None,
+            "matched_tx_id": matched_tx["id"] if matched_tx else None,
+            "created_transaction_id": created_tx["id"] if created_tx else None,
+        }
+
     @app.delete("/api/subscriptions/{sub_id}")
     async def delete_subscription(sub_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         uid = int(user["id"])
@@ -1668,17 +1839,19 @@ def create_app(
         today = dt.datetime.now(TZ_SHANGHAI).date()
         now = int(time.time() * 1000)
         cat = payload.category if payload.category in VALID_CATEGORIES else "居家"
+        deduct_mode = payload.deduct_mode if payload.deduct_mode in ("monthly", "daily") else "monthly"
         init_ym = initial_deducted_ym(payload.billing_day, today)
+        init_date = today.strftime("%Y-%m-%d") if deduct_mode == "daily" else ""
         with db.connection() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO phone_plans (
                     user_id, name, carrier, phone_tail, plan_description,
                     monthly_fee_cents, recharge_amount_cents, balance_cents,
-                    billing_day, low_balance_threshold_cents, remind_days_before,
-                    category, owner, note, enabled, last_deducted_ym,
-                    last_recharged_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    billing_day, deduct_mode, low_balance_threshold_cents, remind_days_before,
+                    category, owner, note, enabled, last_deducted_ym, last_deducted_date,
+                    last_recharged_at, last_recharged_tx_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                 """,
                 (
                     uid,
@@ -1690,6 +1863,7 @@ def create_app(
                     payload.recharge_amount_cents,
                     payload.balance_cents,
                     payload.billing_day,
+                    deduct_mode,
                     payload.low_balance_threshold_cents,
                     payload.remind_days_before,
                     cat,
@@ -1697,6 +1871,7 @@ def create_app(
                     payload.note.strip(),
                     1 if payload.enabled else 0,
                     init_ym,
+                    init_date,
                     now,
                     now,
                 ),
@@ -1728,10 +1903,13 @@ def create_app(
         if "enabled" in data:
             data["enabled"] = 1 if data["enabled"] else 0
 
-        # 手动校准余额或更改扣费日时，同步重置扣费基准月，避免误触发回溯补扣
-        if "balance_cents" in data or "billing_day" in data:
+        # 手动校准余额、更改扣费日或切换扣费模式时，同步重置扣费基准日/月，避免误触发回溯补扣
+        if "balance_cents" in data or "billing_day" in data or "deduct_mode" in data:
             new_bday = int(data.get("billing_day", existing["billing_day"]))
+            new_mode = str(data.get("deduct_mode", existing.get("deduct_mode") or "monthly"))
             data["last_deducted_ym"] = initial_deducted_ym(new_bday, today)
+            if new_mode == "daily":
+                data["last_deducted_date"] = today.strftime("%Y-%m-%d")
 
         data["updated_at"] = int(time.time() * 1000)
         set_sql = ", ".join(f"{k} = ?" for k in data.keys())
@@ -1742,6 +1920,21 @@ def create_app(
             )
         updated = db.find_phone_plan(plan_id, user_id=uid)
         return {"ok": True, "phone_plan": enrich_phone_plan(updated, today) if updated else None}
+
+    @app.get("/api/phone-plans/{plan_id}/candidate-bills")
+    async def list_phone_plan_candidate_bills(
+        plan_id: int,
+        days_back: int = Query(default=35, ge=1, le=90),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_phone_plan(plan_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="电话卡配置不存在")
+        candidates = find_recent_candidate_bills_for_phone_plan(
+            db, existing, user_id=uid, days_back=days_back, limit=5
+        )
+        return {"ok": True, "phone_plan_id": plan_id, "candidates": candidates}
 
     @app.post("/api/phone-plans/{plan_id}/recharge")
     async def recharge_phone_plan(
@@ -1756,20 +1949,47 @@ def create_app(
         if not existing:
             raise HTTPException(status_code=404, detail="电话卡配置不存在")
 
-        add_cents = int(payload.amount_cents or existing["recharge_amount_cents"])
+        matched_tx: Optional[Dict[str, Any]] = None
+        if payload.matched_tx_id is not None:
+            with db.connection() as conn:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE id = ? AND user_id = ? AND is_deleted = 0",
+                    (payload.matched_tx_id, uid),
+                ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="关联的话费账单不存在或已删除")
+            matched_tx = dict(row)
+
+        if matched_tx is not None:
+            inferred_face = infer_phone_recharge_face_cents(
+                int(matched_tx.get("amount_cents") or 0),
+                int(existing["recharge_amount_cents"]),
+            )
+            add_cents = int(payload.amount_cents or inferred_face or existing["recharge_amount_cents"])
+        else:
+            add_cents = int(payload.amount_cents or existing["recharge_amount_cents"])
         if add_cents <= 0:
             raise HTTPException(status_code=400, detail="充值金额必须大于 0")
 
         now_ms = int(time.time() * 1000)
         new_bal = int(existing["balance_cents"]) + add_cents
+        linked_tx_id = int(matched_tx["id"]) if matched_tx else int(existing.get("last_recharged_tx_id") or 0)
+        recharged_ts = int(matched_tx.get("occurred_at") or now_ms) if matched_tx else now_ms
         with db.connection() as conn:
             conn.execute(
-                "UPDATE phone_plans SET balance_cents = ?, last_recharged_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                (new_bal, now_ms, now_ms, plan_id, uid),
+                """
+                UPDATE phone_plans
+                SET balance_cents = ?,
+                    last_recharged_at = ?,
+                    last_recharged_tx_id = ?,
+                    updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (new_bal, recharged_ts, linked_tx_id, now_ms, plan_id, uid),
             )
 
         created_tx: Optional[Dict[str, Any]] = None
-        if payload.record_expense:
+        if matched_tx is None and payload.record_expense:
             tx_payload = TransactionIngest(
                 client_event_id=f"phone-recharge-{plan_id}-{now_ms}-{secrets.token_hex(3)}",
                 occurred_at=now_ms,
@@ -1790,6 +2010,7 @@ def create_app(
         return {
             "ok": True,
             "recharged_cents": add_cents,
+            "matched_tx_id": matched_tx["id"] if matched_tx else None,
             "phone_plan": enrich_phone_plan(updated, today) if updated else None,
             "transaction": created_tx,
             "created_transaction_id": created_tx["id"] if created_tx else None,
@@ -2645,14 +2866,24 @@ def create_app(
     ) -> Dict[str, Any]:
         uid = int(user["id"])
         data = payload.model_dump(exclude_none=True)
-        # 账号专属配置：任何登录用户均可修改自己的月预算与代管账户名称
+        # 账号专属配置：任何登录用户均可修改自己的月预算、代管账户名称与我的余额校准基线
         personal_budget = data.get("monthly_budget_cents")
         personal_custody = data.get("custody_name")
-        if personal_budget is not None or personal_custody is not None:
+        personal_balance = data.pop("my_balance_cents", None)
+        personal_balance_reset = bool(data.pop("my_balance_reset", False))
+        if (
+            personal_budget is not None
+            or personal_custody is not None
+            or personal_balance is not None
+            or personal_balance_reset
+        ):
             db.update_user_ledger_profile(
                 uid,
                 monthly_budget_cents=personal_budget,
                 custody_name=personal_custody,
+                my_balance_cents=personal_balance,
+                my_balance_base_at=int(time.time() * 1000) if personal_balance is not None else None,
+                reset_my_balance=personal_balance_reset,
             )
 
         global_keys = [k for k in data.keys() if k not in ("monthly_budget_cents", "custody_name")]

@@ -1264,6 +1264,7 @@ class AutoLedgerServerTests(unittest.TestCase):
         self.assertEqual(p1_after_deduct["balance_cents"], 8500 - 2 * 2800)  # 2900 分 = ¥29.00
 
         # 4. 手动按固定充值金额一键充值（默认不重复记支出账单；勾选记账时才入账单）
+        p2_before_recharge = db.find_phone_plan(p2["id"], user_id=1)["balance_cents"]
         tx_before = len(self.client.get(f"/api/monthly-overview?ym={cur_ym}&owner=me", headers=self.headers).json()["transactions"])
         rec_no_tx = self.client.post(
             f"/api/phone-plans/{p2['id']}/recharge",
@@ -1272,7 +1273,7 @@ class AutoLedgerServerTests(unittest.TestCase):
         )
         self.assertEqual(rec_no_tx.status_code, 200)
         p2_after = rec_no_tx.json()["phone_plan"]
-        self.assertEqual(p2_after["balance_cents"], 1200 + 5000)  # 6200 分 = ¥62.00
+        self.assertEqual(p2_after["balance_cents"], p2_before_recharge + 5000)
         self.assertFalse(p2_after["is_low_balance"])
         tx_after_no = len(self.client.get(f"/api/monthly-overview?ym={cur_ym}&owner=me", headers=self.headers).json()["transactions"])
         self.assertEqual(tx_after_no, tx_before)
@@ -2059,6 +2060,430 @@ class AutoLedgerServerTests(unittest.TestCase):
         rem = self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"]
         self.assertEqual(len(rem), 1)
         self.assertEqual(rem[0]["merchant"], "正常消费")
+
+    def test_v225_subscription_auto_match_and_manual_renew(self) -> None:
+        import datetime as dt
+
+        today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+        due_date = today + dt.timedelta(days=2)
+        due_str = due_date.strftime("%Y-%m-%d")
+        target_ym = due_date.strftime("%Y-%m")
+        now_ms = int(time.time() * 1000)
+
+        # 1. 创建「中兴网费」（手动续费 + 已加入预扣），验证品牌词根匹配（商户名为「中兴物联科技」而非完整「中兴网费」）
+        r_zte = self.client.post(
+            "/api/subscriptions",
+            headers=self.headers,
+            json={
+                "name": "中兴网费",
+                "amount_cents": 2990,
+                "billing_cycle": "monthly",
+                "expire_date": due_str,
+                "renew_mode": "manual",
+                "plan_renew": True,
+                "category": "居家",
+            },
+        )
+        self.assertEqual(r_zte.status_code, 200)
+        zte_id = r_zte.json()["subscription"]["id"]
+
+        # 无关商户同金额消费不应误触自动续费
+        r_unrelated = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "unrelated-shop-2990",
+                "occurred_at": now_ms - 3600_000,
+                "amount_cents": 2990,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "街角便利店",
+                "device_name": "PhoneA",
+            },
+        )
+        self.assertEqual(r_unrelated.status_code, 200)
+        self.assertIsNone(r_unrelated.json().get("subscription_updated"))
+
+        # 同品牌词根账单入账 -> 自动识别续费、校准金额、顺延 1 个月并移出当月待扣
+        r_zte_pay = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "zte-wifi-renew-001",
+                "occurred_at": now_ms,
+                "amount_cents": 2890,
+                "direction": "expense",
+                "channel": "alipay",
+                "merchant": "深圳市中兴物联科技有限公司",
+                "purpose": "随身WiFi流量充值",
+                "device_name": "PhoneA",
+            },
+        )
+        self.assertEqual(r_zte_pay.status_code, 200)
+        sub_upd = r_zte_pay.json().get("subscription_updated")
+        self.assertIsNotNone(sub_upd)
+        self.assertEqual(sub_upd["subscription_id"], zte_id)
+        self.assertEqual(sub_upd["new_amount_cents"], 2890)
+        self.assertNotEqual(sub_upd["new_expire_date"], due_str)
+
+        ov_after = self.client.get(f"/api/monthly-overview?ym={target_ym}&owner=me", headers=self.headers).json()
+        self.assertEqual(ov_after["summary"]["upcoming_precharge_cents"], 0)
+
+        # 2. 创建另一项订阅用于验证「候选账单推荐 + 手动我已续费关联已有账单（不重复记账）」
+        r_sub2 = self.client.post(
+            "/api/subscriptions",
+            headers=self.headers,
+            json={
+                "name": "云端笔记会员",
+                "amount_cents": 1800,
+                "billing_cycle": "monthly",
+                "expire_date": due_str,
+                "renew_mode": "manual",
+                "plan_renew": True,
+                "category": "数码",
+            },
+        )
+        self.assertEqual(r_sub2.status_code, 200)
+        sub2_id = r_sub2.json()["subscription"]["id"]
+
+        # 模拟一笔此前已存在、商户名不标准但金额完全吻合的支出账单
+        r_pre_tx = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "manual-cloud-note-1800",
+                "occurred_at": now_ms - 1800_000,
+                "amount_cents": 1800,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "第三方代充小店",
+                "device_name": "PhoneA",
+            },
+        )
+        self.assertEqual(r_pre_tx.status_code, 200)
+        pre_tx_id = r_pre_tx.json()["transaction"]["id"]
+        self.assertIsNone(r_pre_tx.json().get("subscription_updated"))
+
+        # 候选账单接口应能召回该笔同金额临期账单
+        r_cand = self.client.get(f"/api/subscriptions/{sub2_id}/candidate-bills", headers=self.headers)
+        self.assertEqual(r_cand.status_code, 200)
+        cands = r_cand.json()["candidates"]
+        self.assertTrue(any(c["id"] == pre_tx_id for c in cands))
+
+        tx_count_before = len(self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"])
+
+        # 用户点击「我已续费」并关联该笔账单 -> 顺延到期日、移出待扣、且不重复新增交易
+        r_renew_link = self.client.post(
+            f"/api/subscriptions/{sub2_id}/renew",
+            headers=self.headers,
+            json={"matched_tx_id": pre_tx_id, "record_expense": True},
+        )
+        self.assertEqual(r_renew_link.status_code, 200)
+        body_link = r_renew_link.json()
+        self.assertEqual(body_link["matched_tx_id"], pre_tx_id)
+        self.assertIsNone(body_link["created_transaction_id"])
+        self.assertFalse(body_link["subscription"]["plan_renew"])
+        self.assertNotEqual(body_link["subscription"]["expire_date"], due_str)
+
+        tx_count_after_link = len(self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"])
+        self.assertEqual(tx_count_after_link, tx_count_before)
+
+        # 3. 验证「手动我已续费 + 勾选同时记一笔支出」会补记 1 笔消费并再次顺延周期
+        r_renew_add = self.client.post(
+            f"/api/subscriptions/{sub2_id}/renew",
+            headers=self.headers,
+            json={"amount_cents": 1900, "record_expense": True, "note": "现金代付续费"},
+        )
+        self.assertEqual(r_renew_add.status_code, 200)
+        self.assertIsNotNone(r_renew_add.json()["created_transaction_id"])
+        self.assertEqual(r_renew_add.json()["subscription"]["amount_cents"], 1900)
+        tx_count_after_add = len(self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"])
+        self.assertEqual(tx_count_after_add, tx_count_before + 1)
+
+    def test_v226_phone_daily_deduction_and_promo_recharge_match(self) -> None:
+        import calendar
+        import datetime as dt
+        from app.phone_plans import (
+            _daily_fee_on_date,
+            infer_phone_recharge_face_cents,
+            sync_phone_plan_deductions,
+        )
+
+        # 1. 优惠实付 -> 整数到账面额推断验证
+        self.assertEqual(infer_phone_recharge_face_cents(4989, 5000), 5000)
+        self.assertEqual(infer_phone_recharge_face_cents(4950, 5000), 5000)
+        self.assertEqual(infer_phone_recharge_face_cents(9920, 10000), 10000)
+        self.assertEqual(infer_phone_recharge_face_cents(2970, 3000), 3000)
+        self.assertEqual(infer_phone_recharge_face_cents(1985, 2000), 2000)
+        self.assertEqual(infer_phone_recharge_face_cents(5000, 5000), 5000)
+
+        # 2. 按天均摊月租整月加总零误差校验（31 天 & 28 天）
+        for year, month in ((2026, 12), (2026, 2), (2026, 11)):
+            dim = calendar.monthrange(year, month)[1]
+            total_deducted = sum(_daily_fee_on_date(2900, dt.date(year, month, d)) for d in range(1, dim + 1))
+            self.assertEqual(total_deducted, 2900)
+
+        # 3. 创建两张卡：中国电信（按天均摊扣费）+ 中国移动（按月扣费）
+        r_ct = self.client.post(
+            "/api/phone-plans",
+            headers=self.headers,
+            json={
+                "name": "电信主卡",
+                "carrier": "中国电信",
+                "phone_tail": "6688",
+                "monthly_fee_cents": 2900,
+                "recharge_amount_cents": 5000,
+                "balance_cents": 2000,
+                "billing_day": 1,
+                "deduct_mode": "daily",
+                "low_balance_threshold_cents": 500,
+                "remind_days_before": 5,
+            },
+        )
+        self.assertEqual(r_ct.status_code, 200)
+        ct_plan = r_ct.json()["phone_plan"]
+        self.assertEqual(ct_plan["deduct_mode"], "daily")
+        self.assertGreater(ct_plan["daily_fee_cents"], 0)
+        self.assertGreater(ct_plan["days_covered"], 10)
+        self.assertFalse(ct_plan["is_low_balance"])
+
+        r_cm = self.client.post(
+            "/api/phone-plans",
+            headers=self.headers,
+            json={
+                "name": "移动保号卡",
+                "carrier": "中国移动",
+                "phone_tail": "1122",
+                "monthly_fee_cents": 800,
+                "recharge_amount_cents": 3000,
+                "balance_cents": 3000,
+                "billing_day": 1,
+                "deduct_mode": "monthly",
+            },
+        )
+        self.assertEqual(r_cm.status_code, 200)
+        cm_plan = r_cm.json()["phone_plan"]
+
+        # 4. 模拟按天扣费推进 10 天，核对幂等且余额减少恰好 10 天均摊额
+        db = self.app.state.db
+        base_dt = dt.date(2026, 12, 1)
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE phone_plans SET balance_cents = 2900, last_deducted_date = ? WHERE id = ?",
+                (base_dt.strftime("%Y-%m-%d"), ct_plan["id"]),
+            )
+        ten_days_later = dt.date(2026, 12, 11)
+        expected_10d = sum(_daily_fee_on_date(2900, dt.date(2026, 12, d)) for d in range(2, 12))
+        d1 = sync_phone_plan_deductions(db, user_id=1, today=ten_days_later)
+        self.assertEqual(d1, 10)
+        self.assertEqual(db.find_phone_plan(ct_plan["id"], user_id=1)["balance_cents"], 2900 - expected_10d)
+        self.assertEqual(sync_phone_plan_deductions(db, user_id=1, today=ten_days_later), 0)
+
+        # 5. 优惠实付 ¥49.89 电信话费账单入账 -> 自动匹配电信卡按整数面额 +¥50.00，不误伤移动卡，跨端合并也不重复入账
+        ct_bal_before = db.find_phone_plan(ct_plan["id"], user_id=1)["balance_cents"]
+        cm_bal_before = db.find_phone_plan(cm_plan["id"], user_id=1)["balance_cents"]
+        now_ms = int(time.time() * 1000)
+        r_pay = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "ct-topup-4989-alipay",
+                "occurred_at": now_ms,
+                "amount_cents": 4989,
+                "direction": "expense",
+                "channel": "alipay",
+                "merchant": "中国电信话费充值",
+                "purpose": "手机充值 6688",
+                "device_name": "PhoneA",
+            },
+        )
+        self.assertEqual(r_pay.status_code, 200)
+        pp_upd = r_pay.json().get("phone_plan_updated")
+        self.assertIsNotNone(pp_upd)
+        self.assertEqual(pp_upd["phone_plan_id"], ct_plan["id"])
+        self.assertEqual(pp_upd["paid_cents"], 4989)
+        self.assertEqual(pp_upd["credited_cents"], 5000)
+        self.assertEqual(db.find_phone_plan(ct_plan["id"], user_id=1)["balance_cents"], ct_bal_before + 5000)
+        self.assertEqual(db.find_phone_plan(cm_plan["id"], user_id=1)["balance_cents"], cm_bal_before)
+
+        # 跨端短信几秒后合并进同一笔交易 -> 严禁二次入账
+        r_merge = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "ct-topup-4989-sms",
+                "occurred_at": now_ms + 4000,
+                "amount_cents": 4989,
+                "direction": "expense",
+                "channel": "cmb_sms",
+                "merchant": "财付通-话费充值",
+                "device_name": "PhoneB",
+            },
+        )
+        self.assertEqual(r_merge.status_code, 200)
+        self.assertIsNone(r_merge.json().get("phone_plan_updated"))
+        self.assertEqual(db.find_phone_plan(ct_plan["id"], user_id=1)["balance_cents"], ct_bal_before + 5000)
+
+        # 6. 验证「候选话费账单 + 手动关联账单按整数面额充值（不重复记账）」
+        # 场景：多张电话卡共存时，收到一笔未标运营商且非固定档位的优惠话费账单（实付 ¥99.20 -> 推算面额 ¥100），
+        # 系统谨慎不盲猜自动入账，而是将其排在候选账单中供用户一键关联！
+        r_cm_bill = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "cm-topup-9920-manual-link",
+                "occurred_at": now_ms - 86400_000,
+                "amount_cents": 9920,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "手机话费充值",
+                "device_name": "PhoneA",
+            },
+        )
+        self.assertEqual(r_cm_bill.status_code, 200)
+        self.assertIsNone(r_cm_bill.json().get("phone_plan_updated"))
+        cm_tx_id = r_cm_bill.json()["transaction"]["id"]
+
+        r_cands = self.client.get(f"/api/phone-plans/{cm_plan['id']}/candidate-bills", headers=self.headers)
+        self.assertEqual(r_cands.status_code, 200)
+        matched_cands = [c for c in r_cands.json()["candidates"] if c["id"] == cm_tx_id]
+        self.assertEqual(len(matched_cands), 1)
+        self.assertEqual(matched_cands[0]["paid_amount_cents"], 9920)
+        self.assertEqual(matched_cands[0]["inferred_face_cents"], 10000)
+
+        # 手动关联该笔账单 -> 按整数面额 ¥100.00 (10000 分) 入账，且不新增重复消费交易
+        tx_cnt_before = len(self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"])
+        bal_before_link = db.find_phone_plan(cm_plan["id"], user_id=1)["balance_cents"]
+        r_link = self.client.post(
+            f"/api/phone-plans/{cm_plan['id']}/recharge",
+            headers=self.headers,
+            json={"matched_tx_id": cm_tx_id, "record_expense": True},
+        )
+        self.assertEqual(r_link.status_code, 200)
+        self.assertEqual(r_link.json()["recharged_cents"], 10000)
+        self.assertIsNone(r_link.json()["created_transaction_id"])
+        self.assertEqual(db.find_phone_plan(cm_plan["id"], user_id=1)["balance_cents"], bal_before_link + 10000)
+        tx_cnt_after = len(self.client.get("/api/transactions?limit=50", headers=self.headers).json()["items"])
+        self.assertEqual(tx_cnt_after, tx_cnt_before)
+
+    def test_v227_personal_balance_calibration_and_auto_tracking(self) -> None:
+        import datetime as dt
+
+        ym = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m")
+        now_ms = int(time.time() * 1000)
+
+        # 1. 未手动校准前，默认自动从所有个人收支核算余额（收入 - 净支出）
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-init-inc",
+                "occurred_at": now_ms - 60_000,
+                "amount_cents": 200000,
+                "direction": "income",
+                "channel": "manual",
+                "merchant": "生活费",
+                "device_name": "PhoneA",
+            },
+        )
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-init-exp",
+                "occurred_at": now_ms - 30_000,
+                "amount_cents": 4500,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "日常消费",
+                "device_name": "PhoneA",
+            },
+        )
+        ov0 = self.client.get(f"/api/monthly-overview?ym={ym}&owner=me", headers=self.headers).json()
+        self.assertFalse(ov0["summary"]["my_balance_calibrated"])
+        self.assertEqual(ov0["summary"]["my_balance_cents"], 200000 - 4500)
+
+        # 2. 手动校准当前我的余额为 ¥5,000.00
+        r_set = self.client.put(
+            "/api/settings",
+            headers=self.headers,
+            json={"my_balance_cents": 500000},
+        )
+        self.assertEqual(r_set.status_code, 200)
+        ov1 = self.client.get(f"/api/monthly-overview?ym={ym}&owner=me", headers=self.headers).json()
+        self.assertTrue(ov1["summary"]["my_balance_calibrated"])
+        self.assertEqual(ov1["summary"]["my_balance_cents"], 500000)
+        base_at = ov1["summary"]["my_balance_base_at"]
+        self.assertGreater(base_at, 0)
+
+        # 3. 校准之前发生的旧支出不影响校准后余额；校准之后的支出自动扣减、收入自动累加；代管账单不影响个人余额
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-old-exp",
+                "occurred_at": base_at - 10_000,
+                "amount_cents": 9900,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "校准前旧账单",
+                "device_name": "PhoneA",
+            },
+        )
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-new-exp",
+                "occurred_at": base_at + 5_000,
+                "amount_cents": 3550,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "午餐消费",
+                "device_name": "PhoneA",
+            },
+        )
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-new-inc",
+                "occurred_at": base_at + 10_000,
+                "amount_cents": 10000,
+                "direction": "income",
+                "channel": "manual",
+                "merchant": "生活费转入",
+                "device_name": "PhoneA",
+            },
+        )
+        self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "bal-custody-exp",
+                "occurred_at": base_at + 12_000,
+                "amount_cents": 8800,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "亲属卡消费",
+                "owner": "custody",
+                "device_name": "PhoneA",
+            },
+        )
+
+        ov2 = self.client.get(f"/api/monthly-overview?ym={ym}&owner=me", headers=self.headers).json()
+        self.assertEqual(ov2["summary"]["my_balance_cents"], 500000 - 3550 + 10000)
+
+        # 4. 恢复纯账单自动核算后，重新按全量个人收支汇总
+        r_reset = self.client.put(
+            "/api/settings",
+            headers=self.headers,
+            json={"my_balance_reset": True},
+        )
+        self.assertEqual(r_reset.status_code, 200)
+        ov3 = self.client.get(f"/api/monthly-overview?ym={ym}&owner=me", headers=self.headers).json()
+        self.assertFalse(ov3["summary"]["my_balance_calibrated"])
+        self.assertEqual(ov3["summary"]["my_balance_cents"], 200000 - 4500 - 9900 - 3550 + 10000)
 
 
 if __name__ == "__main__":

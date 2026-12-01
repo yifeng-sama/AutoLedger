@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import calendar
 import datetime as dt
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .credit_bills import get_upcoming_credit_bill_precharges_for_month
 from .db import Database
@@ -177,7 +178,7 @@ def get_upcoming_precharges_for_month(
     return items
 
 
-# 品牌续费自动校准关键词映射：(订阅名匹配词, (账单商户/备注必须命中的品牌词, 是否为泛电商平台需叠加会员词))
+# 品牌续费自动校准关键词映射：(订阅名匹配词, 账单商户/备注必须命中的品牌词, 是否为泛电商平台需叠加会员词)
 SUBSCRIPTION_MATCH_ALIASES: List[tuple[List[str], List[str], bool]] = [
     (["88vip", "淘宝88"], ["88vip", "淘宝88", "88会员"], False),
     (["88vip", "淘宝88"], ["淘宝", "天猫"], True),
@@ -187,12 +188,21 @@ SUBSCRIPTION_MATCH_ALIASES: List[tuple[List[str], List[str], bool]] = [
     (["b站", "哔哩哔哩", "bilibili", "大会员"], ["哔哩哔哩", "bilibili", "b站", "大会员"], False),
     (["apple music", "苹果音乐"], ["apple music", "apple services", "apple.com", "app store", "itunes", "苹果"], False),
     (["骑行卡", "单车"], ["骑行卡", "时长卡", "哈啰单车", "哈啰出行", "美团单车", "青桔单车", "美团骑行"], False),
+    (["中兴", "zte", "中兴网", "中兴随身", "中兴wifi", "中兴物联"], ["中兴", "zte", "中兴通讯", "中兴微", "中兴物联", "中兴视通", "中兴网"], False),
+    (["校园网", "宽带", "网费", "随身wifi", "流量卡", "物联卡"], ["校园网", "宽带", "网费", "随身wifi", "流量包", "物联卡", "上网费"], False),
+    (["移动宽带"], ["移动宽带"], False),
+    (["联通宽带"], ["联通宽带"], False),
+    (["电信宽带"], ["电信宽带"], False),
     (["爱奇艺"], ["爱奇艺", "iqiyi"], False),
     (["腾讯视频"], ["腾讯视频"], False),
     (["优酷"], ["优酷"], False),
     (["芒果"], ["芒果tv", "芒果"], False),
     (["qq音乐", "绿钻"], ["qq音乐", "绿钻"], False),
     (["网易云", "黑胶"], ["网易云", "黑胶"], False),
+    (["酷狗"], ["酷狗"], False),
+    (["酷我"], ["酷我"], False),
+    (["喜马拉雅"], ["喜马拉雅"], False),
+    (["迅雷"], ["迅雷"], False),
     (["夸克"], ["夸克"], False),
     (["阿里云盘"], ["阿里云盘"], False),
     (["icloud"], ["icloud", "apple"], False),
@@ -203,11 +213,237 @@ SUBSCRIPTION_MATCH_ALIASES: List[tuple[List[str], List[str], bool]] = [
     (["饿了么", "吃货卡"], ["吃货卡", "饿了么会员"], False),
     (["chatgpt", "openai"], ["openai", "chatgpt"], False),
     (["claude"], ["anthropic", "claude"], False),
+    (["gemini", "google one"], ["google one", "gemini", "google"], False),
+    (["github", "copilot"], ["github", "copilot"], False),
+    (["cursor"], ["cursor", "anysphere"], False),
+    (["notion"], ["notion"], False),
     (["youtube"], ["youtube", "google youtube"], False),
     (["spotify"], ["spotify"], False),
+    (["netflix"], ["netflix"], False),
+    (["keep"], ["keep"], False),
 ]
 
-RENEWAL_SIGNAL_WORDS = ("会员", "续费", "续期", "订阅", "年卡", "月卡", "季卡", "包年", "包月", "svip", "vip", "plus", "88vip", "时长卡", "骑行卡")
+RENEWAL_SIGNAL_WORDS = (
+    "会员", "续费", "续期", "订阅", "年卡", "月卡", "季卡", "包年", "包月",
+    "svip", "vip", "plus", "88vip", "时长卡", "骑行卡",
+    "网费", "宽带", "流量", "套餐", "月租", "随身wifi", "wifi", "上网",
+)
+
+_PHONE_TOPUP_EXCLUDE_WORDS = ("话费充值", "手机充值", "充话费", "交话费", "话费缴纳")
+
+_SUB_GENERIC_STRIP_RE = re.compile(
+    r"(自动续费|手动续费|连续包月|连续包年|连续包季|超级会员|尊享会员|普通会员|"
+    r"会员|订阅|续费|续期|套餐|月卡|年卡|季卡|周卡|包月|包年|包季|"
+    r"网费|宽带|话费|流量|随身wifi|随身|服务|账号|svip|vip|plus|pro|max)",
+    re.IGNORECASE,
+)
+
+_SUB_TOKEN_STOPWORDS = {
+    "自动", "手动", "连续", "超级", "尊享", "官方", "个人", "家庭", "学生", "我的",
+    "每月", "年度", "月度", "季度", "会员", "订阅", "服务", "套餐", "充值", "缴费",
+    "账单", "消费", "付款", "支付", "微信", "支付宝", "中国", "科技", "有限", "公司",
+    "网络", "通信", "系统", "平台", "应用", "软件", "账号", "费用", "网费", "宽带",
+    "流量", "月租", "包月", "包年", "月卡", "年卡", "季卡", "随身",
+}
+
+
+def _extract_subscription_tokens(name: str, note: str = "") -> List[str]:
+    """从订阅名及备注提取核心品牌词根（如 '中兴网费' -> ['中兴']，'中兴随身WiFi' -> ['中兴', 'wifi']）。"""
+    tokens: List[str] = []
+    seen = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip().lower()
+        if not t or t in seen or t in _SUB_TOKEN_STOPWORDS:
+            return
+        seen.add(t)
+        tokens.append(t)
+
+    for raw in (name, note):
+        text = (raw or "").strip()
+        if not text:
+            continue
+        cleaned = _SUB_GENERIC_STRIP_RE.sub(" ", text)
+        for chunk in re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9]{3,}", cleaned):
+            _add(chunk)
+            if re.fullmatch(r"[\u4e00-\u9fff]+", chunk) and len(chunk) >= 3:
+                _add(chunk[:2])
+                if len(chunk) >= 4:
+                    _add(chunk[:3])
+        # 同时保留原名首部 2 字品牌前缀（兼容如「中兴网费」「夸克网盘」等紧凑命名）
+        raw_cjk = re.findall(r"[\u4e00-\u9fff]{2,}", text)
+        if raw_cjk and len(raw_cjk[0]) >= 2:
+            _add(raw_cjk[0][:2])
+    return tokens
+
+
+def score_transaction_for_subscription(
+    sub: Dict[str, Any],
+    tx: Dict[str, Any],
+) -> Tuple[int, bool, List[str]]:
+    """
+    评估一笔支出交易与某项订阅的匹配度，返回 (score, auto_match_eligible, reasons)。
+    - auto_match_eligible=True 表示置信度足够高，可在交易入账时自动推进订阅到期日；
+    - score > 0 时可用于「我已续费」弹窗向用户智能推荐关联近期已入账账单。
+    """
+    if tx.get("is_deleted") or tx.get("direction") != "expense" or tx.get("tx_kind", "normal") != "normal":
+        return 0, False, []
+    tx_cents = int(tx.get("amount_cents") or 0)
+    if tx_cents < 100 or tx_cents > 200000:
+        return 0, False, []
+    if (sub.get("owner") or "me") != (tx.get("owner") or "me"):
+        return 0, False, []
+
+    tx_ts = int(tx.get("occurred_at") or int(time.time() * 1000))
+    tx_date = dt.datetime.fromtimestamp(tx_ts / 1000.0, tz=TZ_SHANGHAI).date()
+    haystack = f"{tx.get('merchant', '')} {tx.get('purpose', '')} {tx.get('raw_text', '')}".lower()
+    if not haystack.strip():
+        return 0, False, []
+
+    sub_name = (sub.get("name") or "").strip()
+    sub_lower = sub_name.lower()
+    # 明确属于手机话费充值的账单交由 phone_plans 自动匹配，不误伤普通会员/网费订阅
+    if any(w in haystack for w in _PHONE_TOPUP_EXCLUDE_WORDS) and "话费" not in sub_lower:
+        return 0, False, []
+    sub_note = (sub.get("note") or "").strip()
+    exp_date = _parse_date(sub.get("expire_date", ""))
+    near_expiry = exp_date is not None and (-30 <= (exp_date - tx_date).days <= 30)
+    has_renewal_signal = any(w in haystack for w in RENEWAL_SIGNAL_WORDS)
+
+    est = int(sub.get("amount_cents") or 0)
+    price_exact = est > 0 and tx_cents == est
+    price_close = est > 0 and abs(tx_cents - est) <= max(1500, int(est * 0.25))
+    price_loose = est > 0 and abs(tx_cents - est) <= max(2000, int(est * 0.50))
+
+    score = 0
+    reasons: List[str] = []
+    auto_ok = False
+    name_hit = False
+
+    # 1. 订阅全名命中
+    if len(sub_lower) >= 3 and sub_lower in haystack:
+        score += 65
+        reasons.append("名称完全匹配")
+        name_hit = True
+        auto_ok = True
+    elif len(sub_lower) == 2 and sub_lower not in _SUB_TOKEN_STOPWORDS and sub_lower in haystack:
+        score += 55
+        reasons.append("名称匹配")
+        name_hit = True
+        if near_expiry or price_close or has_renewal_signal:
+            auto_ok = True
+
+    # 2. 品牌别名映射匹配
+    if not name_hit:
+        for sub_kws, tx_kws, is_ecommerce in SUBSCRIPTION_MATCH_ALIASES:
+            if any(k in sub_lower for k in sub_kws):
+                if any(tk in haystack for tk in tx_kws):
+                    name_hit = True
+                    score += 55
+                    reasons.append("服务商匹配")
+                    if is_ecommerce:
+                        if has_renewal_signal or (near_expiry and price_close):
+                            auto_ok = True
+                    else:
+                        if near_expiry or has_renewal_signal or price_loose or est == 0:
+                            auto_ok = True
+                    break
+
+    # 3. 通用品牌词根提取匹配（覆盖任意自定义订阅名，如「中兴网费」↔「中兴物联科技」）
+    if not name_hit:
+        tokens = _extract_subscription_tokens(sub_name, sub_note)
+        matched_tok = next((t for t in tokens if t in haystack), None)
+        if matched_tok:
+            name_hit = True
+            score += 45
+            reasons.append(f"关键词「{matched_tok}」匹配")
+            if (near_expiry and (price_close or est == 0)) or (has_renewal_signal and (near_expiry or price_loose or est == 0)):
+                auto_ok = True
+
+    # 4. 金额与日期辅助加分
+    if price_exact:
+        score += 32
+        reasons.append("金额完全一致")
+    elif price_close:
+        score += 22
+        reasons.append("金额相近")
+    elif price_loose:
+        score += 10
+
+    if near_expiry:
+        score += 12
+        reasons.append("临近到期日")
+    if has_renewal_signal:
+        score += 8
+
+    # 若无任何名称/词根命中，但金额完全一致且临近到期，仅作为「候选推荐」展示（score=44），绝不自动推进！
+    if not name_hit and not (price_exact and near_expiry):
+        return 0, False, []
+
+    return score, auto_ok, reasons
+
+
+def apply_subscription_renewal(
+    db: Database,
+    sub: Dict[str, Any],
+    *,
+    actual_cents: int,
+    tx_date: dt.date,
+    renewed_at_ms: int,
+    price_source: str,
+    new_expire_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """统一执行订阅续费推进：校准实付金额、清除预估标记、顺延到期日、重置手动续费下期预扣开关。"""
+    old_cents = int(sub.get("amount_cents") or 0)
+    old_expire = sub.get("expire_date", "")
+    final_cents = actual_cents if actual_cents > 0 else old_cents
+    final_expire = (
+        new_expire_date.strip()
+        if new_expire_date and _parse_date(new_expire_date) is not None
+        else advance_expire_date(old_expire, sub.get("billing_cycle") or "monthly", tx_date)
+    )
+    renew_mode = sub.get("renew_mode") or ("auto" if sub.get("auto_renew") else "manual")
+    cycle = sub.get("billing_cycle") or "monthly"
+    next_plan_renew = 1 if (renew_mode == "auto" and cycle != "once") else 0
+    now_ms = int(time.time() * 1000)
+
+    with db.connection() as conn:
+        conn.execute(
+            """
+            UPDATE subscriptions
+            SET amount_cents = ?,
+                price_estimated = 0,
+                price_source = ?,
+                last_actual_amount_cents = ?,
+                last_renewed_at = ?,
+                expire_date = ?,
+                plan_renew = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                final_cents,
+                price_source[:120],
+                final_cents,
+                renewed_at_ms,
+                final_expire,
+                next_plan_renew,
+                now_ms,
+                sub["id"],
+            ),
+        )
+
+    return {
+        "subscription_id": sub["id"],
+        "name": (sub.get("name") or "").strip(),
+        "old_amount_cents": old_cents,
+        "new_amount_cents": final_cents,
+        "new_amount_yuan": round(final_cents / 100.0, 2),
+        "was_estimated": bool(sub.get("price_estimated", False)),
+        "old_expire_date": old_expire,
+        "new_expire_date": final_expire,
+        "renew_mode": renew_mode,
+    }
 
 
 def match_and_auto_update_subscription_on_payment(
@@ -227,12 +463,10 @@ def match_and_auto_update_subscription_on_payment(
 
     tx_ts = int(tx.get("occurred_at") or int(time.time() * 1000))
     tx_date = dt.datetime.fromtimestamp(tx_ts / 1000.0, tz=TZ_SHANGHAI).date()
-    haystack = f"{tx.get('merchant', '')} {tx.get('purpose', '')} {tx.get('raw_text', '')}".lower()
-    if not haystack.strip():
-        return None
-
-    has_renewal_signal = any(w in haystack for w in RENEWAL_SIGNAL_WORDS)
     tx_uid = int(tx.get("user_id") or 1)
+
+    best_sub: Optional[Dict[str, Any]] = None
+    best_score = 0
 
     for sub in db.list_subscriptions(user_id=tx_uid):
         if not sub["enabled"]:
@@ -245,86 +479,82 @@ def match_and_auto_update_subscription_on_payment(
         if last_renewed > 0 and abs(tx_ts - last_renewed) < 10 * 86400 * 1000:
             continue
 
-        sub_name = (sub.get("name") or "").strip()
-        sub_lower = sub_name.lower()
-        exp_date = _parse_date(sub.get("expire_date", ""))
-        near_expiry = exp_date is not None and (-15 <= (exp_date - tx_date).days <= 20)
+        score, auto_ok, _ = score_transaction_for_subscription(sub, tx)
+        if auto_ok and score > best_score:
+            best_score = score
+            best_sub = sub
 
-        matched = False
-        # 1. 精确订阅名子串匹配（至少3个字）
-        if len(sub_lower) >= 3 and sub_lower in haystack:
-            matched = True
-        else:
-            # 2. 品牌别名匹配
-            for sub_kws, tx_kws, is_ecommerce in SUBSCRIPTION_MATCH_ALIASES:
-                if any(k in sub_lower for k in sub_kws):
-                    if any(tk in haystack for tk in tx_kws):
-                        if is_ecommerce:
-                            # 淘宝/京东普通购物不能误伤 88VIP / PLUS：必须带有会员词，或金额与会员价吻合且临近到期
-                            est = int(sub.get("amount_cents") or 0)
-                            price_close = est > 0 and abs(tx_cents - est) <= max(1500, int(est * 0.25))
-                            if has_renewal_signal or (near_expiry and price_close):
-                                matched = True
-                                break
-                        else:
-                            # 垂直服务（Apple / B站 / 百度网盘 / 骑行卡等）：临近到期或有续费词或价格接近即命中
-                            est = int(sub.get("amount_cents") or 0)
-                            price_close = est > 0 and abs(tx_cents - est) <= max(2000, int(est * 0.5))
-                            if near_expiry or has_renewal_signal or price_close:
-                                matched = True
-                                break
+    if best_sub is None:
+        return None
 
-        if not matched:
+    return apply_subscription_renewal(
+        db,
+        best_sub,
+        actual_cents=tx_cents,
+        tx_date=tx_date,
+        renewed_at_ms=tx_ts,
+        price_source=f"实付自动校准 ({tx_date.strftime('%Y-%m-%d')})",
+    )
+
+
+def find_recent_candidate_bills_for_subscription(
+    db: Database,
+    sub: Dict[str, Any],
+    user_id: int,
+    days_back: int = 35,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """查找近 N 天内可能对应某项订阅续费的已入账支出账单，供「我已续费」弹窗一键关联校准。"""
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - days_back * 86400 * 1000
+    owner = sub.get("owner") or "me"
+    with db.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE user_id = ? AND is_deleted = 0 AND direction = 'expense'
+              AND tx_kind = 'normal' AND owner = ? AND occurred_at >= ?
+            ORDER BY occurred_at DESC
+            LIMIT 250
+            """,
+            (user_id, owner, start_ms),
+        ).fetchall()
+
+    scored: List[Tuple[int, int, Dict[str, Any]]] = []
+    for r in rows:
+        tx = dict(r)
+        score, auto_ok, reasons = score_transaction_for_subscription(sub, tx)
+        if score <= 0:
             continue
-
-        old_cents = int(sub.get("amount_cents") or 0)
-        old_expire = sub.get("expire_date", "")
-        new_expire = advance_expire_date(old_expire, sub.get("billing_cycle") or "monthly", tx_date)
-        renew_mode = sub.get("renew_mode") or ("auto" if sub.get("auto_renew") else "manual")
-        # 手动续费续完这一期后，下期重置为待确认；自动续费保持计划续费
-        next_plan_renew = 1 if renew_mode == "auto" else 0
-        now_ms = int(time.time() * 1000)
-        price_source = f"实付自动校准 ({tx_date.strftime('%Y-%m-%d')})"
-
-        with db.connection() as conn:
-            conn.execute(
-                """
-                UPDATE subscriptions
-                SET amount_cents = ?,
-                    price_estimated = 0,
-                    price_source = ?,
-                    last_actual_amount_cents = ?,
-                    last_renewed_at = ?,
-                    expire_date = ?,
-                    plan_renew = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    tx_cents,
-                    price_source,
-                    tx_cents,
-                    tx_ts,
-                    new_expire,
-                    next_plan_renew,
-                    now_ms,
-                    sub["id"],
-                ),
+        tx_ts = int(tx.get("occurred_at") or now_ms)
+        tx_date = dt.datetime.fromtimestamp(tx_ts / 1000.0, tz=TZ_SHANGHAI).date()
+        suggested_exp = advance_expire_date(
+            sub.get("expire_date", ""),
+            sub.get("billing_cycle") or "monthly",
+            tx_date,
+        )
+        scored.append(
+            (
+                score,
+                tx_ts,
+                {
+                    "id": int(tx["id"]),
+                    "merchant": tx.get("merchant") or "",
+                    "purpose": tx.get("purpose") or "",
+                    "category": tx.get("category") or "",
+                    "amount_cents": int(tx.get("amount_cents") or 0),
+                    "occurred_at": tx_ts,
+                    "date_str": tx_date.strftime("%Y-%m-%d"),
+                    "score": score,
+                    "strong_match": auto_ok,
+                    "match_reason": " · ".join(reasons[:2]) if reasons else "近期账单",
+                    "suggested_expire_date": suggested_exp,
+                },
             )
+        )
 
-        return {
-            "subscription_id": sub["id"],
-            "name": sub_name,
-            "old_amount_cents": old_cents,
-            "new_amount_cents": tx_cents,
-            "new_amount_yuan": round(tx_cents / 100.0, 2),
-            "was_estimated": bool(sub.get("price_estimated", False)),
-            "old_expire_date": old_expire,
-            "new_expire_date": new_expire,
-            "renew_mode": renew_mode,
-        }
-
-    return None
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]]
 
 
 async def subscription_reminder_scheduler(db: Database, stop_event: asyncio.Event) -> None:
