@@ -77,6 +77,7 @@ fun MonthlyHomeTab(
     onShiftMonth: (Int) -> Unit,
     onSwitchOwner: (String) -> Unit,
     onOpenBudgetDialog: () -> Unit,
+    onOpenMyBalanceDialog: () -> Unit = {},
     onOpenBudgetPlanner: () -> Unit,
     onOpenPlannedExpenses: () -> Unit,
     onQuickDepositCustody: () -> Unit,
@@ -249,18 +250,65 @@ fun MonthlyHomeTab(
                                     }
 
                                     Spacer(Modifier.height(14.dp))
-                                    PulseAmountText(
-                                        cents = netCents,
-                                        style = PulseType.amountHero,
-                                        color = sem.textPrimary,
-                                        quietCents = true
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    Text(
-                                        text = "${summary?.expenseCount ?: 0} 笔交易 · ${if (isCurrentMonth) "本月第 $curDayOfMonth / $daysInMonth 天" else "共 $daysInMonth 天"}",
-                                        style = PulseType.meta,
-                                        color = sem.textMuted
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            PulseAmountText(
+                                                cents = netCents,
+                                                style = PulseType.amountHero,
+                                                color = sem.textPrimary,
+                                                quietCents = true
+                                            )
+                                            Spacer(Modifier.height(10.dp))
+                                            Text(
+                                                text = "${summary?.expenseCount ?: 0} 笔交易 · ${if (isCurrentMonth) "本月第 $curDayOfMonth / $daysInMonth 天" else "共 $daysInMonth 天"}",
+                                                style = PulseType.meta,
+                                                color = sem.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        // 我的余额：紧贴「较上月」正下方，默认自动核算展示并带轻量「校准」入口，字号与对比度弱于左侧 36sp 支出主数额
+                                        val myBalCents = summary?.myBalanceCents ?: 0L
+                                        Column(
+                                            horizontalAlignment = Alignment.End,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable(onClick = onOpenMyBalanceDialog)
+                                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "我的余额",
+                                                    style = PulseType.caption,
+                                                    color = sem.textMuted,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                                Text(
+                                                    text = "校准",
+                                                    style = PulseType.caption,
+                                                    color = sem.accent,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                            Spacer(Modifier.height(3.dp))
+                                            PulseAmountText(
+                                                cents = myBalCents,
+                                                style = PulseType.metric,
+                                                color = if (myBalCents < 0L) sem.dangerText else sem.textSecondary,
+                                                quietCents = true
+                                            )
+                                        }
+                                    }
 
                                     Spacer(Modifier.height(34.dp))
                                     // 双段斜线预算进度条（实心=已花，45°斜线=待扣预付，2dp墨色竖线=月进度）

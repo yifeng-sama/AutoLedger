@@ -25,7 +25,10 @@ data class MonthSummaryData(
     val budgetRatio: Double = 0.0,
     val isOverBudget: Boolean = false,
     val pendingReimburseCount: Int = 0,
-    val pendingReimburseCents: Long = 0L
+    val pendingReimburseCents: Long = 0L,
+    val myBalanceConfigured: Boolean = false,
+    val myBalanceCents: Long = 0L,
+    val myBalanceBaseAt: Long = 0L
 )
 
 data class PlannedExpenseItem(
@@ -120,6 +123,34 @@ data class SubscriptionItem(
     val isExpired: Boolean
 )
 
+data class SubscriptionCandidateBill(
+    val id: Long,
+    val merchant: String,
+    val purpose: String,
+    val category: String,
+    val amountCents: Long,
+    val occurredAt: Long,
+    val dateStr: String,
+    val score: Int,
+    val strongMatch: Boolean,
+    val matchReason: String,
+    val suggestedExpireDate: String
+)
+
+data class SubscriptionCandidateBillsResult(
+    val defaultNextExpireDate: String,
+    val candidates: List<SubscriptionCandidateBill>
+)
+
+data class SubscriptionRenewResult(
+    val ok: Boolean,
+    val newExpireDate: String = "",
+    val newAmountCents: Long = 0L,
+    val matchedTxId: Long? = null,
+    val createdTxId: Long? = null,
+    val error: String = ""
+)
+
 data class PhonePlanItem(
     val id: Long,
     val name: String,
@@ -130,6 +161,9 @@ data class PhonePlanItem(
     val rechargeAmountCents: Long,
     val balanceCents: Long,
     val billingDay: Int,
+    val deductMode: String = "monthly", // monthly | daily
+    val dailyFeeCents: Long = 0L,
+    val daysCovered: Int = 0,
     val lowBalanceThresholdCents: Long,
     val remindDaysBefore: Int,
     val category: String,
@@ -146,6 +180,19 @@ data class PhonePlanItem(
     val isOverdue: Boolean,
     val isLowBalance: Boolean,
     val isDueSoon: Boolean
+)
+
+data class PhonePlanCandidateBill(
+    val id: Long,
+    val merchant: String,
+    val purpose: String,
+    val paidAmountCents: Long,
+    val inferredFaceCents: Long,
+    val occurredAt: Long,
+    val dateStr: String,
+    val score: Int,
+    val strongMatch: Boolean,
+    val matchReason: String
 )
 
 data class CreditBillMonthItem(
@@ -338,7 +385,10 @@ object OverviewParser {
             budgetRatio = s.optDouble("budget_ratio", 0.0),
             isOverBudget = s.optBoolean("is_over_budget", false),
             pendingReimburseCount = s.optInt("pending_reimburse_count", 0),
-            pendingReimburseCents = s.optLong("pending_reimburse_cents", 0L)
+            pendingReimburseCents = s.optLong("pending_reimburse_cents", 0L),
+            myBalanceConfigured = s.optBoolean("my_balance_configured", false),
+            myBalanceCents = s.optLong("my_balance_cents", 0L),
+            myBalanceBaseAt = s.optLong("my_balance_base_at", 0L)
         )
 
         val c = root.optJSONObject("custody_summary") ?: JSONObject()

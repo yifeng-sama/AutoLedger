@@ -143,7 +143,7 @@ fun buildFallbackCommitmentSummary(
                         itemType = "phone_plan",
                         typeLabel = "电话费",
                         refId = p.id,
-                        name = "话费充值 · ${p.name}",
+                        name = if (p.name.contains("话费") || p.name.contains("充值")) p.name else "话费充值 · ${p.name}",
                         dueDate = p.nextRechargeDate,
                         dueLabel = p.nextRechargeDate.takeLast(5).ifBlank { "${tm}月内" },
                         daysLeft = p.daysUntilRecharge,

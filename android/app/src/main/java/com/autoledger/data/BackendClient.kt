@@ -371,6 +371,27 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    fun updateMyBalance(balanceCents: Long? = null, resetToAuto: Boolean = false): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = JSONObject().apply {
+            if (resetToAuto) {
+                put("my_balance_reset", true)
+            } else if (balanceCents != null) {
+                put("my_balance_cents", balanceCents)
+            }
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/settings")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun fetchRecurringRules(): Pair<List<RecurringRuleItem>?, String?> {
         val base = baseUrl()
         if (base.isBlank()) return null to "未配置服务器地址"
@@ -619,6 +640,98 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    fun fetchSubscriptionCandidateBills(subId: Long, daysBack: Int = 35): SubscriptionCandidateBillsResult? {
+        if (baseUrl().isBlank()) return null
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/subscriptions/$subId/candidate-bills?days_back=$daysBack").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null
+                    val obj = JSONObject(raw)
+                    val arr = obj.optJSONArray("candidates") ?: JSONArray()
+                    val list = buildList {
+                        for (i in 0 until arr.length()) {
+                            val it = arr.optJSONObject(i) ?: continue
+                            add(
+                                SubscriptionCandidateBill(
+                                    id = it.optLong("id", 0L),
+                                    merchant = it.optString("merchant", ""),
+                                    purpose = it.optString("purpose", ""),
+                                    category = it.optString("category", ""),
+                                    amountCents = it.optLong("amount_cents", 0L),
+                                    occurredAt = it.optLong("occurred_at", 0L),
+                                    dateStr = it.optString("date_str", ""),
+                                    score = it.optInt("score", 0),
+                                    strongMatch = it.optBoolean("strong_match", false),
+                                    matchReason = it.optString("match_reason", ""),
+                                    suggestedExpireDate = it.optString("suggested_expire_date", "")
+                                )
+                            )
+                        }
+                    }
+                    SubscriptionCandidateBillsResult(
+                        defaultNextExpireDate = obj.optString("default_next_expire_date", ""),
+                        candidates = list
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun renewSubscription(
+        subId: Long,
+        amountCents: Long? = null,
+        newExpireDate: String? = null,
+        matchedTxId: Long? = null,
+        recordExpense: Boolean = false,
+        note: String = ""
+    ): SubscriptionRenewResult {
+        if (baseUrl().isBlank()) return SubscriptionRenewResult(ok = false, error = "未配置服务器地址")
+        val body = JSONObject().apply {
+            if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
+            if (!newExpireDate.isNullOrBlank()) put("new_expire_date", newExpireDate.trim())
+            if (matchedTxId != null && matchedTxId > 0L) put("matched_tx_id", matchedTxId)
+            put("record_expense", recordExpense)
+            if (note.isNotBlank()) put("note", note.trim())
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/subscriptions/$subId/renew")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val detail = runCatching { JSONObject(raw).optString("detail") }.getOrDefault("")
+                        return@executeWithAutoFailover SubscriptionRenewResult(
+                            ok = false,
+                            error = detail.ifBlank { "HTTP ${resp.code}" }
+                        )
+                    }
+                    val obj = JSONObject(raw)
+                    val ren = obj.optJSONObject("renewal")
+                    val sub = obj.optJSONObject("subscription")
+                    SubscriptionRenewResult(
+                        ok = true,
+                        newExpireDate = ren?.optString("new_expire_date")
+                            ?.ifBlank { sub?.optString("expire_date").orEmpty() }
+                            .orEmpty(),
+                        newAmountCents = ren?.optLong("new_amount_cents", 0L)
+                            ?: sub?.optLong("amount_cents", 0L)
+                            ?: 0L,
+                        matchedTxId = if (obj.isNull("matched_tx_id")) null else obj.optLong("matched_tx_id"),
+                        createdTxId = if (obj.isNull("created_transaction_id")) null else obj.optLong("created_transaction_id")
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            SubscriptionRenewResult(ok = false, error = e.message ?: "网络异常")
+        }
+    }
+
     // --- 电话费与余额管理 API（展示在会员订阅页） ---
     fun fetchPhonePlans(): Pair<List<PhonePlanItem>?, String?> {
         if (baseUrl().isBlank()) return null to "未配置服务器地址"
@@ -651,6 +764,9 @@ class BackendClient(private val prefs: Prefs) {
         rechargeAmountCents = o.optLong("recharge_amount_cents", 5000L),
         balanceCents = o.optLong("balance_cents", 0L),
         billingDay = o.optInt("billing_day", 1),
+        deductMode = o.optString("deduct_mode", "monthly").ifBlank { "monthly" },
+        dailyFeeCents = o.optLong("daily_fee_cents", 0L),
+        daysCovered = o.optInt("days_covered", 0),
         lowBalanceThresholdCents = o.optLong("low_balance_threshold_cents", 0L),
         remindDaysBefore = o.optInt("remind_days_before", 5),
         category = o.optString("category", "居家"),
@@ -678,6 +794,7 @@ class BackendClient(private val prefs: Prefs) {
         rechargeAmountCents: Long,
         balanceCents: Long,
         billingDay: Int,
+        deductMode: String = "monthly",
         lowBalanceThresholdCents: Long,
         remindDaysBefore: Int,
         category: String,
@@ -694,6 +811,7 @@ class BackendClient(private val prefs: Prefs) {
             put("recharge_amount_cents", rechargeAmountCents)
             put("balance_cents", balanceCents)
             put("billing_day", billingDay.coerceIn(1, 28))
+            put("deduct_mode", if (deductMode == "daily") "daily" else "monthly")
             put("low_balance_threshold_cents", lowBalanceThresholdCents.coerceAtLeast(0L))
             put("remind_days_before", remindDaysBefore.coerceIn(1, 60))
             put("category", category)
@@ -723,6 +841,7 @@ class BackendClient(private val prefs: Prefs) {
         rechargeAmountCents: Long? = null,
         balanceCents: Long? = null,
         billingDay: Int? = null,
+        deductMode: String? = null,
         lowBalanceThresholdCents: Long? = null,
         remindDaysBefore: Int? = null,
         category: String? = null,
@@ -740,6 +859,7 @@ class BackendClient(private val prefs: Prefs) {
             if (rechargeAmountCents != null) put("recharge_amount_cents", rechargeAmountCents)
             if (balanceCents != null) put("balance_cents", balanceCents)
             if (billingDay != null) put("billing_day", billingDay.coerceIn(1, 28))
+            if (deductMode != null) put("deduct_mode", if (deductMode == "daily") "daily" else "monthly")
             if (lowBalanceThresholdCents != null) put("low_balance_threshold_cents", lowBalanceThresholdCents.coerceAtLeast(0L))
             if (remindDaysBefore != null) put("remind_days_before", remindDaysBefore.coerceIn(1, 60))
             if (category != null) put("category", category)
@@ -759,16 +879,53 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    fun fetchPhonePlanCandidateBills(planId: Long, daysBack: Int = 35): List<PhonePlanCandidateBill> {
+        if (baseUrl().isBlank()) return emptyList()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/phone-plans/$planId/candidate-bills?days_back=$daysBack").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover emptyList()
+                    val arr = JSONObject(raw).optJSONArray("candidates") ?: JSONArray()
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val it = arr.optJSONObject(i) ?: continue
+                            add(
+                                PhonePlanCandidateBill(
+                                    id = it.optLong("id", 0L),
+                                    merchant = it.optString("merchant", ""),
+                                    purpose = it.optString("purpose", ""),
+                                    paidAmountCents = it.optLong("paid_amount_cents", 0L),
+                                    inferredFaceCents = it.optLong("inferred_face_cents", 0L),
+                                    occurredAt = it.optLong("occurred_at", 0L),
+                                    dateStr = it.optString("date_str", ""),
+                                    score = it.optInt("score", 0),
+                                    strongMatch = it.optBoolean("strong_match", false),
+                                    matchReason = it.optString("match_reason", "")
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun rechargePhonePlan(
         planId: Long,
         amountCents: Long? = null,
+        matchedTxId: Long? = null,
         recordExpense: Boolean = false,
         note: String = ""
     ): Pair<PhonePlanItem?, String?> {
         if (baseUrl().isBlank()) return null to "未配置服务器地址"
         val body = JSONObject().apply {
             if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
-            put("record_expense", recordExpense)
+            if (matchedTxId != null && matchedTxId > 0L) put("matched_tx_id", matchedTxId)
+            put("record_expense", if (matchedTxId != null) false else recordExpense)
             if (note.isNotBlank()) put("note", note.trim())
         }.toString()
         return try {

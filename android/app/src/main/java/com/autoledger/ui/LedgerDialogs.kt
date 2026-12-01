@@ -474,3 +474,76 @@ fun BudgetAndCustodyDialog(
         }
     )
 }
+
+@Composable
+fun PersonalBalanceDialog(
+    calibrated: Boolean,
+    currentBalanceCents: Long,
+    onDismiss: () -> Unit,
+    onResetToAuto: () -> Unit,
+    onSave: (balanceCents: Long) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    var balanceText by remember {
+        mutableStateOf(String.format(Locale.US, "%.2f", currentBalanceCents / 100.0))
+    }
+    var errorTip by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "手动校准我的余额",
+                fontSize = 17.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (calibrated) {
+                        "当前已启用校准基线，并在每笔个人收支入账后自动扣减与累加。输入最新真实余额可立即重新校准，不影响账单统计。"
+                    } else {
+                        "当前按历史全部个人收支自动核算（总收入 − 净支出）。若与手头实际余额有差额，在此填入当前真实余额即可一键校准，后续仍会随收支自动变动。"
+                    },
+                    style = PulseType.meta,
+                    color = sem.textMuted
+                )
+                OutlinedTextField(
+                    value = balanceText,
+                    onValueChange = { balanceText = it; errorTip = "" },
+                    label = { Text("当前真实余额（元）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (calibrated) {
+                    TextButton(
+                        onClick = onResetToAuto,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("清除校准，恢复按全部账单自动核算", fontSize = 12.sp, color = sem.textSecondary)
+                    }
+                }
+                if (errorTip.isNotBlank()) {
+                    Text(errorTip, style = PulseType.caption, color = sem.dangerText)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val parsed = balanceText.trim().toDoubleOrNull()
+                if (parsed == null) {
+                    errorTip = "请输入有效金额"
+                    return@Button
+                }
+                onSave((parsed * 100.0).roundToLong())
+            }) { Text("保存校准", maxLines = 1, softWrap = false) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", maxLines = 1, softWrap = false) }
+        }
+    )
+}

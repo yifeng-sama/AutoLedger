@@ -46,6 +46,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -83,6 +84,7 @@ import com.autoledger.data.PhonePlanItem
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.Prefs
 import com.autoledger.data.RecurringRuleItem
+import com.autoledger.data.SubscriptionCandidateBill
 import com.autoledger.data.SubscriptionItem
 import com.autoledger.parser.SubscriptionOcrParser
 import com.google.mlkit.vision.common.InputImage
@@ -156,10 +158,11 @@ fun SubscriptionsTab(
     onUpdateSubscription: (Long, SubscriptionDraft) -> Unit,
     onSwitchRenewMode: (Long, String, Boolean) -> Unit,
     onTogglePlanRenew: (Long, Boolean) -> Unit,
+    onRenewSubscription: (Long, Long?, String?, Long?, Boolean, String) -> Unit,
     onDeleteSubscription: (Long) -> Unit,
     onCreatePhonePlan: (PhonePlanDraft) -> Unit,
     onUpdatePhonePlan: (Long, PhonePlanDraft) -> Unit,
-    onRechargePhonePlan: (Long, Long, Boolean) -> Unit,
+    onRechargePhonePlan: (Long, Long, Long?, Boolean) -> Unit,
     onDeletePhonePlan: (Long) -> Unit,
     onCreateCreditBill: (CreditBillDraft) -> Unit,
     onUpdateCreditBill: (Long, CreditBillDraft) -> Unit,
@@ -175,6 +178,7 @@ fun SubscriptionsTab(
     val sem = LocalLedgerColors.current
 
     var draftDialog by remember { mutableStateOf<SubscriptionDraft?>(null) }
+    var renewingSub by remember { mutableStateOf<SubscriptionItem?>(null) }
     var loadingMessage by remember { mutableStateOf<String?>(null) }
     var phoneDraftDialog by remember { mutableStateOf<PhonePlanDraft?>(null) }
     var rechargingPhonePlan by remember { mutableStateOf<PhonePlanItem?>(null) }
@@ -823,22 +827,7 @@ fun SubscriptionsTab(
                                                     "subscription" -> {
                                                         val target = subscriptions.firstOrNull { it.id == item.refId }
                                                         if (target != null) {
-                                                            draftDialog = SubscriptionDraft(
-                                                                editingId = target.id,
-                                                                name = target.name,
-                                                                amountCents = target.amountCents,
-                                                                priceEstimated = target.priceEstimated,
-                                                                priceSource = target.priceSource,
-                                                                billingCycle = target.billingCycle,
-                                                                expireDate = target.expireDate,
-                                                                renewMode = target.renewMode,
-                                                                renewModeNeedsChoice = false,
-                                                                planRenew = target.planRenew,
-                                                                remindDaysBefore = target.remindDaysBefore,
-                                                                category = target.category,
-                                                                owner = target.owner,
-                                                                note = target.note
-                                                            )
+                                                            renewingSub = target
                                                         } else {
                                                             jumpToFilter(4)
                                                         }
@@ -1005,8 +994,7 @@ fun SubscriptionsTab(
                                                     .fillMaxWidth()
                                                     .background(sem.subCardBg.copy(alpha = 0.45f))
                                                     .clickable {
-                                                        expandedSubId = item.id
-                                                        jumpToFilter(4)
+                                                        renewingSub = item
                                                     }
                                                     .padding(horizontal = 16.dp, vertical = 11.dp),
                                                 verticalAlignment = Alignment.CenterVertically
@@ -1296,6 +1284,7 @@ fun SubscriptionsTab(
                                         rechargeAmountCents = plan.rechargeAmountCents,
                                         balanceCents = plan.balanceCents,
                                         billingDay = plan.billingDay,
+                                        deductMode = plan.deductMode,
                                         lowBalanceThresholdCents = plan.lowBalanceThresholdCents,
                                         remindDaysBefore = plan.remindDaysBefore,
                                         category = plan.category,
@@ -1363,6 +1352,7 @@ fun SubscriptionsTab(
                                             note = sub.note
                                         )
                                     },
+                                    onClickRenew = { renewingSub = sub },
                                     onSwitchRenewMode = { newMode ->
                                         onSwitchRenewMode(sub.id, newMode, newMode == "auto")
                                     },
@@ -1376,6 +1366,38 @@ fun SubscriptionsTab(
         }
             }
         }
+    }
+
+    // 会员一键「我已续费」确认弹窗（支持智能关联近期已入账账单 / 仅手动顺延周期 / 可选补记支出）
+    renewingSub?.let { targetSub ->
+        SubscriptionRenewDialog(
+            prefs = prefs,
+            sub = targetSub,
+            onDismiss = { renewingSub = null },
+            onOpenEdit = {
+                renewingSub = null
+                draftDialog = SubscriptionDraft(
+                    editingId = targetSub.id,
+                    name = targetSub.name,
+                    amountCents = targetSub.amountCents,
+                    priceEstimated = targetSub.priceEstimated,
+                    priceSource = targetSub.priceSource,
+                    billingCycle = targetSub.billingCycle,
+                    expireDate = targetSub.expireDate,
+                    renewMode = targetSub.renewMode,
+                    renewModeNeedsChoice = false,
+                    planRenew = targetSub.planRenew,
+                    remindDaysBefore = targetSub.remindDaysBefore,
+                    category = targetSub.category,
+                    owner = targetSub.owner,
+                    note = targetSub.note
+                )
+            },
+            onConfirm = { amountCents, newExpireDate, matchedTxId, recordExpense, note ->
+                renewingSub = null
+                onRenewSubscription(targetSub.id, amountCents, newExpireDate, matchedTxId, recordExpense, note)
+            }
+        )
     }
 
     // 会员新增 / 编辑确认弹窗
@@ -1422,11 +1444,12 @@ fun SubscriptionsTab(
     // 电话卡充值确认弹窗
     rechargingPhonePlan?.let { targetPlan ->
         PhoneRechargeConfirmDialog(
+            prefs = prefs,
             plan = targetPlan,
             onDismiss = { rechargingPhonePlan = null },
-            onConfirm = { amountCents, recordExpense ->
+            onConfirm = { amountCents, matchedTxId, recordExpense ->
                 rechargingPhonePlan = null
-                onRechargePhonePlan(targetPlan.id, amountCents, recordExpense)
+                onRechargePhonePlan(targetPlan.id, amountCents, matchedTxId, recordExpense)
             }
         )
     }
@@ -1569,12 +1592,14 @@ fun SubscriptionsTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SubscriptionCompactRow(
     sub: SubscriptionItem,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onClickEdit: () -> Unit,
+    onClickRenew: () -> Unit,
     onSwitchRenewMode: (String) -> Unit,
     onTogglePlanRenew: (Boolean) -> Unit
 ) {
@@ -1636,57 +1661,87 @@ private fun SubscriptionCompactRow(
             }
         }
 
-        // 仅在「手动续费 + 3 天内临期（或 isDueSoon）」时展示单层 warnBg 决策条
-        if (!isAuto && sub.isDueSoon) {
-            Row(
+        // 临期或已过期时，直接提供一键「我已续费」快捷决策条（手动续费保留「计入预扣 / 不续」快捷操作）
+        if (sub.isDueSoon || sub.isExpired) {
+            val stripBg = if (sub.isExpired) sem.dangerBg else sem.warnBg
+            val stripFg = if (sub.isExpired) sem.dangerText else sem.warnText
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 68.dp, end = 16.dp, bottom = 12.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(sem.warnBg)
+                    .background(stripBg)
                     .padding(horizontal = 12.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "即将到期，本期续费吗？",
-                    style = PulseType.label,
-                    color = sem.warnText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when {
+                            sub.isExpired -> "已过期，已经手动续费了吗？"
+                            !isAuto -> "即将到期，本期已续费吗？"
+                            else -> "即将到期，若已手动续费可一键更新"
+                        },
+                        style = PulseType.label,
+                        color = stripFg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
                             .height(28.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(sem.selectedBg)
-                            .clickable { if (!sub.planRenew) onTogglePlanRenew(true) }
+                            .background(sem.accent)
+                            .clickable(onClick = onClickRenew)
                             .padding(horizontal = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (sub.planRenew) "已入预扣" else "计入预扣",
+                            text = "我已续费",
                             style = PulseType.caption,
-                            color = sem.onAccentContainer
+                            color = sem.onAccent,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .border(0.75.dp, sem.warnText.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .clickable { if (sub.planRenew) onTogglePlanRenew(false) }
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (!sub.planRenew) "已不续" else "本期不续",
-                            style = PulseType.caption,
-                            color = sem.warnText
-                        )
+                }
+                if (!isAuto) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(sem.selectedBg)
+                                .clickable { if (!sub.planRenew) onTogglePlanRenew(true) }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (sub.planRenew) "已入预扣" else "计入预扣",
+                                style = PulseType.caption,
+                                color = sem.onAccentContainer
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(0.75.dp, stripFg.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable { if (sub.planRenew) onTogglePlanRenew(false) }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (!sub.planRenew) "已不续" else "本期不续",
+                                style = PulseType.caption,
+                                color = stripFg
+                            )
+                        }
                     }
                 }
             }
@@ -1713,11 +1768,28 @@ private fun SubscriptionCompactRow(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(sem.accent)
+                            .clickable(onClick = onClickRenew)
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "我已续费",
+                            style = PulseType.caption,
+                            color = sem.onAccent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .height(32.dp)
@@ -1748,17 +1820,328 @@ private fun SubscriptionCompactRow(
                             color = sem.onAccentContainer
                         )
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "编辑详情",
-                        style = PulseType.tab,
-                        color = sem.accent,
-                        modifier = Modifier.clickable(onClick = onClickEdit)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onClickEdit)
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "编辑详情",
+                            style = PulseType.tab,
+                            color = sem.accent
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+private fun estimateNextExpireDateLocal(currentExpire: String, billingCycle: String): String {
+    val todayCal = Calendar.getInstance()
+    val parsed = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").find(currentExpire.trim())
+    val baseCal = Calendar.getInstance()
+    if (parsed != null) {
+        val y = parsed.groupValues[1].toIntOrNull()
+        val m = parsed.groupValues[2].toIntOrNull()
+        val d = parsed.groupValues[3].toIntOrNull()
+        if (y != null && m != null && d != null) {
+            baseCal.set(y, m - 1, d, 0, 0, 0)
+            val diffDays = ((baseCal.timeInMillis - todayCal.timeInMillis) / 86_400_000L)
+            if (diffDays < 0L || diffDays > 45L) {
+                baseCal.timeInMillis = todayCal.timeInMillis
+            }
+        }
+    }
+    when (billingCycle) {
+        "yearly" -> baseCal.add(Calendar.MONTH, 12)
+        "quarterly" -> baseCal.add(Calendar.MONTH, 3)
+        "monthly" -> baseCal.add(Calendar.MONTH, 1)
+        else -> baseCal.add(Calendar.DAY_OF_MONTH, 30)
+    }
+    return String.format(
+        Locale.US,
+        "%04d-%02d-%02d",
+        baseCal.get(Calendar.YEAR),
+        baseCal.get(Calendar.MONTH) + 1,
+        baseCal.get(Calendar.DAY_OF_MONTH)
+    )
+}
+
+@Composable
+private fun SubscriptionRenewDialog(
+    prefs: Prefs,
+    sub: SubscriptionItem,
+    onDismiss: () -> Unit,
+    onOpenEdit: () -> Unit,
+    onConfirm: (amountCents: Long?, newExpireDate: String?, matchedTxId: Long?, recordExpense: Boolean, note: String) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    var loadingCandidates by remember(sub.id) { mutableStateOf(true) }
+    var candidates by remember(sub.id) { mutableStateOf<List<SubscriptionCandidateBill>>(emptyList()) }
+    var selectedCandidateId by remember(sub.id) { mutableStateOf<Long?>(null) }
+    var amountText by remember(sub.id) {
+        mutableStateOf(
+            if (sub.amountCents > 0L) String.format(Locale.US, "%.2f", sub.amountCents / 100.0) else ""
+        )
+    }
+    var nextExpireText by remember(sub.id) {
+        mutableStateOf(estimateNextExpireDateLocal(sub.expireDate, sub.billingCycle))
+    }
+    var defaultServerExpire by remember(sub.id) {
+        mutableStateOf(estimateNextExpireDateLocal(sub.expireDate, sub.billingCycle))
+    }
+    var recordExpense by remember(sub.id) { mutableStateOf(false) }
+    var errorTip by remember(sub.id) { mutableStateOf("") }
+
+    LaunchedEffect(sub.id) {
+        loadingCandidates = true
+        val res = withContext(Dispatchers.IO) {
+            BackendClient(prefs).fetchSubscriptionCandidateBills(sub.id)
+        }
+        loadingCandidates = false
+        if (res != null) {
+            if (res.defaultNextExpireDate.isNotBlank()) {
+                defaultServerExpire = res.defaultNextExpireDate
+                nextExpireText = res.defaultNextExpireDate
+            }
+            candidates = res.candidates
+            val top = res.candidates.firstOrNull()
+            if (top != null && (top.strongMatch || top.score >= 45)) {
+                selectedCandidateId = top.id
+                if (top.amountCents > 0L) {
+                    amountText = String.format(Locale.US, "%.2f", top.amountCents / 100.0)
+                }
+                if (top.suggestedExpireDate.isNotBlank()) {
+                    nextExpireText = top.suggestedExpireDate
+                }
+                recordExpense = false
+            }
+        }
+    }
+
+    val selectedCandidate = candidates.firstOrNull { it.id == selectedCandidateId }
+    val cycleLabel = when (sub.billingCycle) {
+        "yearly" -> "年付 (+12个月)"
+        "quarterly" -> "季付 (+3个月)"
+        "once" -> "单次 (+30天)"
+        else -> "月付 (+1个月)"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "确认已续费 · ${sub.name}",
+                    style = PulseType.titleSmall,
+                    color = sem.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "编辑",
+                    style = PulseType.tab,
+                    color = sem.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onOpenEdit)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "当前到期 ${sub.expireDate}（$cycleLabel）。确认后将自动顺延到期日并解除本期「待扣款」状态。",
+                    style = PulseType.meta,
+                    color = sem.textMuted
+                )
+
+                // 智能检索近期疑似已入账账单
+                if (loadingCandidates) {
+                    Text("正在检索近期疑似已入账的续费账单...", style = PulseType.caption, color = sem.textMuted)
+                } else if (candidates.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "发现近期疑似已入账账单（点击关联）",
+                                style = PulseType.label,
+                                color = sem.accent
+                            )
+                            if (selectedCandidateId != null) {
+                                Text(
+                                    text = "取消关联",
+                                    style = PulseType.caption,
+                                    color = sem.textMuted,
+                                    modifier = Modifier.clickable {
+                                        selectedCandidateId = null
+                                        nextExpireText = defaultServerExpire
+                                        if (sub.amountCents > 0L) {
+                                            amountText = String.format(Locale.US, "%.2f", sub.amountCents / 100.0)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        candidates.take(3).forEach { bill ->
+                            val picked = selectedCandidateId == bill.id
+                            val shape = RoundedCornerShape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(if (picked) sem.selectedBg else sem.subCardBg)
+                                    .border(
+                                        width = if (picked) 1.2.dp else 0.75.dp,
+                                        color = if (picked) sem.accent else sem.border,
+                                        shape = shape
+                                    )
+                                    .clickable {
+                                        if (picked) {
+                                            selectedCandidateId = null
+                                            nextExpireText = defaultServerExpire
+                                        } else {
+                                            selectedCandidateId = bill.id
+                                            if (bill.amountCents > 0L) {
+                                                amountText = String.format(Locale.US, "%.2f", bill.amountCents / 100.0)
+                                            }
+                                            if (bill.suggestedExpireDate.isNotBlank()) {
+                                                nextExpireText = bill.suggestedExpireDate
+                                            }
+                                            recordExpense = false
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = bill.merchant.ifBlank { bill.purpose.ifBlank { "消费支出" } },
+                                        style = PulseType.label,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (picked) sem.onAccentContainer else sem.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${bill.dateStr} · ${bill.matchReason}",
+                                        style = PulseType.caption,
+                                        color = if (picked) sem.onAccentContainer.copy(alpha = 0.85f) else sem.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = formatMoneyYuan(bill.amountCents),
+                                    style = PulseType.tab,
+                                    color = if (picked) sem.accent else sem.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it; errorTip = "" },
+                    label = { Text("本次实付金额（元，用于校准下次预估）") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = nextExpireText,
+                    onValueChange = { nextExpireText = it; errorTip = "" },
+                    label = { Text("续费后新到期日（YYYY-MM-DD）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (selectedCandidate != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(sem.successBg)
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "已关联「${selectedCandidate.merchant.ifBlank { "近期账单" }}」(${selectedCandidate.dateStr})，仅校准价格并推进到期日，不会重复记账。",
+                            style = PulseType.caption,
+                            color = sem.successText
+                        )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { recordExpense = !recordExpense }
+                    ) {
+                        Checkbox(checked = recordExpense, onCheckedChange = { recordExpense = it })
+                        Text(
+                            text = "同时补记一笔消费账单（若微信/支付宝已自动记账请保持不勾选，避免重复）",
+                            style = PulseType.caption,
+                            color = sem.textSecondary
+                        )
+                    }
+                }
+
+                if (errorTip.isNotBlank()) {
+                    Text(errorTip, style = PulseType.caption, color = sem.dangerText)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmedDate = nextExpireText.trim()
+                    if (!Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmedDate)) {
+                        errorTip = "新到期日格式需为 YYYY-MM-DD"
+                        return@Button
+                    }
+                    val parsedCents = amountText.trim().toDoubleOrNull()?.let { (it * 100.0).roundToLong() }
+                    if (amountText.trim().isNotEmpty() && (parsedCents == null || parsedCents < 0L)) {
+                        errorTip = "请输入有效金额"
+                        return@Button
+                    }
+                    onConfirm(
+                        parsedCents,
+                        trimmedDate,
+                        selectedCandidateId,
+                        if (selectedCandidateId != null) false else recordExpense,
+                        ""
+                    )
+                }
+            ) {
+                Text("确认已续费")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable

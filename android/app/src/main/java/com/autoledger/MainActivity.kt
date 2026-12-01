@@ -110,6 +110,7 @@ import com.autoledger.ui.LocalLedgerColors
 import com.autoledger.ui.ManualAddDialog
 import com.autoledger.ui.MonthlyHomeTab
 import com.autoledger.ui.OtpVaultDialog
+import com.autoledger.ui.PersonalBalanceDialog
 import com.autoledger.ui.PickupCodeAddDialog
 import com.autoledger.ui.PickupCodeDetailDialog
 import com.autoledger.ui.PulseType
@@ -244,6 +245,7 @@ fun AutoLedgerMainScreen(
 
     var showManualAddMode by remember { mutableStateOf<String?>(null) }
     var showBudgetDialog by remember { mutableStateOf(false) }
+    var showMyBalanceDialog by remember { mutableStateOf(false) }
     var showHistoryImportDialog by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<ServerTransactionItem?>(null) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
@@ -925,6 +927,7 @@ fun AutoLedgerMainScreen(
                         onShiftMonth = { delta -> selectedYm = OverviewParser.shiftYm(selectedYm, delta) },
                         onSwitchOwner = { selectedOwner = it },
                         onOpenBudgetDialog = { showBudgetDialog = true },
+                        onOpenMyBalanceDialog = { showMyBalanceDialog = true },
                         onOpenBudgetPlanner = {
                             requestedCalendarSubTab = 1
                             scope.launch { pagerState.animateScrollToPage(1) }
@@ -1273,6 +1276,31 @@ fun AutoLedgerMainScreen(
                                 }
                             }
                         },
+                        onRenewSubscription = { id, amountCents, newExpireDate, matchedTxId, recordExpense, note ->
+                            scope.launch(Dispatchers.IO) {
+                                val res = BackendClient(prefs).renewSubscription(
+                                    subId = id,
+                                    amountCents = amountCents,
+                                    newExpireDate = newExpireDate,
+                                    matchedTxId = matchedTxId,
+                                    recordExpense = recordExpense,
+                                    note = note
+                                )
+                                withContext(Dispatchers.Main) {
+                                    if (res.ok) {
+                                        val msg = buildString {
+                                            append("已确认续费，到期日顺延至 ${res.newExpireDate}")
+                                            if (res.matchedTxId != null) append("（已关联账单）")
+                                            else if (res.createdTxId != null) append("（已补记支出）")
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        refreshTrigger++
+                                    } else {
+                                        Toast.makeText(context, "续费更新失败：${res.error}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
                         onDeleteSubscription = { id ->
                             scope.launch(Dispatchers.IO) {
                                 val ok = BackendClient(prefs).deleteSubscription(id)
@@ -1297,6 +1325,7 @@ fun AutoLedgerMainScreen(
                                     rechargeAmountCents = draft.rechargeAmountCents,
                                     balanceCents = draft.balanceCents,
                                     billingDay = draft.billingDay,
+                                    deductMode = draft.deductMode,
                                     lowBalanceThresholdCents = draft.lowBalanceThresholdCents,
                                     remindDaysBefore = draft.remindDaysBefore,
                                     category = draft.category,
@@ -1325,6 +1354,7 @@ fun AutoLedgerMainScreen(
                                     rechargeAmountCents = draft.rechargeAmountCents,
                                     balanceCents = draft.balanceCents,
                                     billingDay = draft.billingDay,
+                                    deductMode = draft.deductMode,
                                     lowBalanceThresholdCents = draft.lowBalanceThresholdCents,
                                     remindDaysBefore = draft.remindDaysBefore,
                                     category = draft.category,
@@ -1341,19 +1371,21 @@ fun AutoLedgerMainScreen(
                                 }
                             }
                         },
-                        onRechargePhonePlan = { id, amountCents, recordExpense ->
+                        onRechargePhonePlan = { id, amountCents, matchedTxId, recordExpense ->
                             scope.launch(Dispatchers.IO) {
                                 val (updated, err) = BackendClient(prefs).rechargePhonePlan(
                                     planId = id,
                                     amountCents = amountCents,
+                                    matchedTxId = matchedTxId,
                                     recordExpense = recordExpense
                                 )
                                 withContext(Dispatchers.Main) {
                                     if (updated != null) {
                                         val balYuan = String.format(Locale.US, "%.2f", updated.balanceCents / 100.0)
+                                        val linkHint = if (matchedTxId != null) "（已关联账单）" else ""
                                         Toast.makeText(
                                             context,
-                                            "充值成功！当前余额 ¥$balYuan，预计下次交费 ${updated.nextRechargeDate}",
+                                            "充值成功$linkHint！当前余额 ¥$balYuan，预计下次交费 ${updated.nextRechargeDate}",
                                             Toast.LENGTH_LONG
                                         ).show()
                                         refreshTrigger++
@@ -1786,6 +1818,42 @@ fun AutoLedgerMainScreen(
                         Toast.makeText(
                             context,
                             if (ok) "已同步预算与亲属卡设置" else "保存失败（请检查服务器连接）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (ok) refreshTrigger++
+                    }
+                }
+            }
+        )
+    }
+
+    if (showMyBalanceDialog) {
+        PersonalBalanceDialog(
+            calibrated = overview?.summary?.myBalanceConfigured ?: false,
+            currentBalanceCents = overview?.summary?.myBalanceCents ?: 0L,
+            onDismiss = { showMyBalanceDialog = false },
+            onResetToAuto = {
+                showMyBalanceDialog = false
+                scope.launch(Dispatchers.IO) {
+                    val ok = BackendClient(prefs).updateMyBalance(resetToAuto = true)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            if (ok) "已恢复按账单自动核算余额" else "操作失败（请检查服务器连接）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (ok) refreshTrigger++
+                    }
+                }
+            },
+            onSave = { balanceCents ->
+                showMyBalanceDialog = false
+                scope.launch(Dispatchers.IO) {
+                    val ok = BackendClient(prefs).updateMyBalance(balanceCents = balanceCents)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            if (ok) "已校准我的余额" else "保存失败（请检查服务器连接）",
                             Toast.LENGTH_SHORT
                         ).show()
                         if (ok) refreshTrigger++

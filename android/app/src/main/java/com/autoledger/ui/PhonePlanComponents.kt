@@ -2,6 +2,7 @@ package com.autoledger.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,7 +49,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.autoledger.data.BackendClient
+import com.autoledger.data.PhonePlanCandidateBill
 import com.autoledger.data.PhonePlanItem
+import com.autoledger.data.Prefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -61,6 +68,7 @@ data class PhonePlanDraft(
     val rechargeAmountCents: Long = 5000L,
     val balanceCents: Long = 5000L,
     val billingDay: Int = 1,
+    val deductMode: String = "monthly",
     val lowBalanceThresholdCents: Long = 0L,
     val remindDaysBefore: Int = 5,
     val category: String = "居家",
@@ -84,13 +92,14 @@ fun PhonePlanCard(
 ) {
     val sem = LocalLedgerColors.current
     var menuExpanded by remember { mutableStateOf(false) }
+    val isDaily = plan.deductMode == "daily"
     val cycles = if (plan.monthlyFeeCents > 0L) {
         (plan.balanceCents.toFloat() / plan.monthlyFeeCents.toFloat()).coerceAtLeast(0f)
     } else 6f
     val shortAfterBill = plan.balanceAfterNextBillCents < 0L || plan.isOverdue
     val runwayTone = when {
-        shortAfterBill -> sem.dangerText
-        cycles < 1.5f || plan.isDueSoon -> sem.warnText
+        plan.isOverdue || (!isDaily && shortAfterBill) -> sem.dangerText
+        (isDaily && plan.isDueSoon) || (!isDaily && (cycles < 1.5f || plan.isDueSoon)) -> sem.warnText
         else -> sem.textSecondary
     }
 
@@ -138,6 +147,8 @@ fun PhonePlanCard(
                     ) {
                         val (badgeText, badgeTone) = when {
                             plan.isOverdue -> "已欠费" to PulsePillTone.Crit
+                            isDaily && plan.isDueSoon -> "${plan.daysUntilRecharge.coerceAtLeast(0)} 天内充" to PulsePillTone.Warn
+                            isDaily -> (if (plan.daysCovered >= 60) "约 ${plan.monthsCovered} 个月" else "可撑 ${plan.daysCovered} 天") to PulsePillTone.Ok
                             shortAfterBill -> "不足下期" to PulsePillTone.Crit
                             plan.isDueSoon -> "${plan.daysUntilRecharge.coerceAtLeast(0)} 天内充" to PulsePillTone.Warn
                             else -> "可撑 ${plan.monthsCovered} 期" to PulsePillTone.Ok
@@ -173,7 +184,12 @@ fun PhonePlanCard(
                 }
                 val subMeta = buildList {
                     if (plan.carrier.isNotBlank()) add(plan.carrier)
-                    add("每月 ${plan.billingDay} 日扣租")
+                    if (isDaily) {
+                        val dailyStr = if (plan.dailyFeeCents > 0L) "约¥${fmtYuan(plan.dailyFeeCents)}/天" else "按天均摊"
+                        add("按天均摊扣（$dailyStr）")
+                    } else {
+                        add("每月 ${plan.billingDay} 日扣租")
+                    }
                     if (plan.planDescription.isNotBlank()) add(plan.planDescription)
                 }.joinToString(" · ")
                 Text(
@@ -200,7 +216,7 @@ fun PhonePlanCard(
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    Text("下期扣租后", style = PulseType.label, color = sem.textMuted)
+                    Text(if (isDaily) "本月底扣完后" else "下期扣租后", style = PulseType.label, color = sem.textMuted)
                     PulseAmountText(
                         cents = plan.balanceAfterNextBillCents,
                         style = PulseType.metric,
@@ -218,9 +234,13 @@ fun PhonePlanCard(
             ) {
                 RunwayMeter(cycles = cycles, cells = 6, tone = runwayTone)
                 Text(
-                    text = if (plan.isOverdue) "已欠费" else String.format(Locale.US, "续航 %.1f 个月", cycles),
+                    text = when {
+                        plan.isOverdue -> "已欠费"
+                        isDaily -> "预计可撑 ${plan.daysCovered} 天"
+                        else -> String.format(Locale.US, "续航 %.1f 个月", cycles)
+                    },
                     style = PulseType.caption,
-                    color = if (shortAfterBill) sem.dangerText else sem.textMuted
+                    color = if (plan.isOverdue || (!isDaily && shortAfterBill)) sem.dangerText else sem.textMuted
                 )
             }
 
@@ -285,44 +305,173 @@ fun PhonePlanCard(
 
 @Composable
 fun PhoneRechargeConfirmDialog(
+    prefs: Prefs,
     plan: PhonePlanItem,
     onDismiss: () -> Unit,
-    onConfirm: (amountCents: Long, recordExpense: Boolean) -> Unit
+    onConfirm: (amountCents: Long, matchedTxId: Long?, recordExpense: Boolean) -> Unit
 ) {
     val sem = LocalLedgerColors.current
-    var amountText by remember { mutableStateOf(fmtYuan(plan.rechargeAmountCents)) }
-    var recordExpense by remember { mutableStateOf(false) }
+    var loadingCandidates by remember(plan.id) { mutableStateOf(true) }
+    var candidates by remember(plan.id) { mutableStateOf<List<PhonePlanCandidateBill>>(emptyList()) }
+    var selectedTxId by remember(plan.id) { mutableStateOf<Long?>(null) }
+    var amountText by remember(plan.id) { mutableStateOf(fmtYuan(plan.rechargeAmountCents)) }
+    var recordExpense by remember(plan.id) { mutableStateOf(false) }
+
+    LaunchedEffect(plan.id) {
+        loadingCandidates = true
+        val list = withContext(Dispatchers.IO) {
+            BackendClient(prefs).fetchPhonePlanCandidateBills(plan.id)
+        }
+        loadingCandidates = false
+        candidates = list
+        val top = list.firstOrNull()
+        if (top != null && (top.strongMatch || top.score >= 45)) {
+            selectedTxId = top.id
+            if (top.inferredFaceCents > 0L) {
+                amountText = fmtYuan(top.inferredFaceCents)
+            }
+            recordExpense = false
+        }
+    }
+
+    val selectedBill = candidates.firstOrNull { it.id == selectedTxId }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("话费充值 · ${plan.name}", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
-                    text = "当前余额 ¥${fmtYuan(plan.balanceCents)}，月租 ¥${fmtYuan(plan.monthlyFeeCents)}/月。默认按你设定的固定充值金额 ¥${fmtYuan(plan.rechargeAmountCents)} 累加余额。",
+                    text = "当前余额 ¥${fmtYuan(plan.balanceCents)}，月租 ¥${fmtYuan(plan.monthlyFeeCents)}/月。优惠实付（如 ¥49.89）会自动换算为整数到账面额（¥50.00）累加余额。",
                     fontSize = 12.sp,
                     color = sem.textMuted,
                     lineHeight = 17.sp
                 )
+
+                if (loadingCandidates) {
+                    Text("正在检索近期疑似话费账单...", style = PulseType.caption, color = sem.textMuted)
+                } else if (candidates.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("发现近期话费账单（点击关联，不重复记账）", style = PulseType.label, color = sem.accent)
+                            if (selectedTxId != null) {
+                                Text(
+                                    text = "取消关联",
+                                    style = PulseType.caption,
+                                    color = sem.textMuted,
+                                    modifier = Modifier.clickable {
+                                        selectedTxId = null
+                                        amountText = fmtYuan(plan.rechargeAmountCents)
+                                    }
+                                )
+                            }
+                        }
+                        candidates.take(3).forEach { bill ->
+                            val picked = selectedTxId == bill.id
+                            val shape = RoundedCornerShape(10.dp)
+                            val promoDiff = bill.inferredFaceCents != bill.paidAmountCents
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(if (picked) sem.selectedBg else sem.subCardBg)
+                                    .border(
+                                        width = if (picked) 1.2.dp else 0.75.dp,
+                                        color = if (picked) sem.accent else sem.border,
+                                        shape = shape
+                                    )
+                                    .clickable {
+                                        if (picked) {
+                                            selectedTxId = null
+                                            amountText = fmtYuan(plan.rechargeAmountCents)
+                                        } else {
+                                            selectedTxId = bill.id
+                                            if (bill.inferredFaceCents > 0L) {
+                                                amountText = fmtYuan(bill.inferredFaceCents)
+                                            }
+                                            recordExpense = false
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = bill.merchant.ifBlank { bill.purpose.ifBlank { "话费充值" } },
+                                        style = PulseType.label,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (picked) sem.onAccentContainer else sem.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${bill.dateStr} · 实付 ¥${fmtYuan(bill.paidAmountCents)}" +
+                                            if (promoDiff) " → 面额 ¥${fmtCompactYuan(bill.inferredFaceCents)}" else "",
+                                        style = PulseType.caption,
+                                        color = if (picked) sem.onAccentContainer.copy(alpha = 0.85f) else sem.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "+¥${fmtCompactYuan(bill.inferredFaceCents)}",
+                                    style = PulseType.tab,
+                                    color = if (picked) sem.accent else sem.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = amountText,
                     onValueChange = { amountText = it },
-                    label = { Text("本次充值金额（元）") },
+                    label = { Text("本次到账话费面额（元，整数入账）") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Checkbox(checked = recordExpense, onCheckedChange = { recordExpense = it })
-                    Text(
-                        text = "同时记入消费账单（若微信/支付宝已自动记账请保持不勾选，避免重复）",
-                        fontSize = 11.sp,
-                        color = sem.textSecondary,
-                        lineHeight = 15.sp
-                    )
+
+                if (selectedBill != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(sem.successBg)
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "已关联「${selectedBill.merchant.ifBlank { "话费账单" }}」(实付 ¥${fmtYuan(selectedBill.paidAmountCents)})，将按面额累加余额，不会重复记账。",
+                            style = PulseType.caption,
+                            color = sem.successText
+                        )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { recordExpense = !recordExpense }
+                    ) {
+                        Checkbox(checked = recordExpense, onCheckedChange = { recordExpense = it })
+                        Text(
+                            text = "同时记入消费账单（若微信/支付宝已自动记账请保持不勾选，避免重复）",
+                            fontSize = 11.sp,
+                            color = sem.textSecondary,
+                            lineHeight = 15.sp
+                        )
+                    }
                 }
             }
         },
@@ -330,7 +479,7 @@ fun PhoneRechargeConfirmDialog(
             Button(
                 onClick = {
                     val cents = ((amountText.toDoubleOrNull() ?: 0.0) * 100.0).roundToLong()
-                    if (cents > 0L) onConfirm(cents, recordExpense)
+                    if (cents > 0L) onConfirm(cents, selectedTxId, if (selectedTxId != null) false else recordExpense)
                 }
             ) { Text("确认充值") }
         },
@@ -357,6 +506,7 @@ fun PhonePlanEditorDialog(
     var rechargeStr by remember { mutableStateOf(fmtYuan(initial.rechargeAmountCents)) }
     var balanceStr by remember { mutableStateOf(fmtYuan(initial.balanceCents)) }
     var billingDayStr by remember { mutableStateOf(initial.billingDay.toString()) }
+    var deductMode by remember { mutableStateOf(initial.deductMode.ifBlank { "monthly" }) }
     var thresholdStr by remember { mutableStateOf(if (initial.lowBalanceThresholdCents > 0L) fmtYuan(initial.lowBalanceThresholdCents) else "0") }
     var remindDaysStr by remember { mutableStateOf(initial.remindDaysBefore.toString()) }
     var owner by remember { mutableStateOf(initial.owner) }
@@ -395,6 +545,9 @@ fun PhonePlanEditorDialog(
                             onClick = {
                                 carrier = c
                                 if (name.isBlank()) name = c
+                                if (initial.editingId == null && c.contains("电信")) {
+                                    deductMode = "daily"
+                                }
                             },
                             label = { Text(c, fontSize = 11.sp) }
                         )
@@ -419,23 +572,39 @@ fun PhonePlanEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                Text("月租扣费方式", fontSize = 11.sp, color = sem.textMuted)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = deductMode == "monthly",
+                        onClick = { deductMode = "monthly" },
+                        label = { Text("按月一次扣", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = deductMode == "daily",
+                        onClick = { deductMode = "daily" },
+                        label = { Text("按天均摊扣（电信等）", fontSize = 11.sp) }
+                    )
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = monthlyFeeStr,
                         onValueChange = { monthlyFeeStr = it },
-                        label = { Text("月租 (¥)") },
+                        label = { Text(if (deductMode == "daily") "固定月租总额 (¥)" else "月租 (¥)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
                     )
-                    OutlinedTextField(
-                        value = billingDayStr,
-                        onValueChange = { billingDayStr = it.filter { ch -> ch.isDigit() }.take(2) },
-                        label = { Text("扣费日(1-28)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (deductMode != "daily") {
+                        OutlinedTextField(
+                            value = billingDayStr,
+                            onValueChange = { billingDayStr = it.filter { ch -> ch.isDigit() }.take(2) },
+                            label = { Text("扣费日(1-28)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 OutlinedTextField(
@@ -501,7 +670,11 @@ fun PhonePlanEditorDialog(
 
                 HorizontalDivider(color = sem.border)
                 Text(
-                    "说明：每月到达扣费日系统自动从余额扣减月租；余额不足下期月租（或低于预警线）且落在本月时，自动按固定充值金额计入本月待扣。",
+                    if (deductMode == "daily") {
+                        "说明：按天均摊模式将每月固定月租按当月实际天数每日扣减（月底累计严格等于月租总额）；充值账单（含优惠实付如 49.89）自动按整数面额入账余额。"
+                    } else {
+                        "说明：每月到达扣费日系统自动从余额扣减月租；充值账单（含优惠实付如 49.89）自动按整数面额入账余额，余额不足时自动计入本月待扣。"
+                    },
                     fontSize = 10.sp,
                     color = sem.textMuted,
                     lineHeight = 14.sp
@@ -544,6 +717,7 @@ fun PhonePlanEditorDialog(
                             rechargeAmountCents = recCents,
                             balanceCents = balCents,
                             billingDay = bDay,
+                            deductMode = deductMode,
                             lowBalanceThresholdCents = thCents,
                             remindDaysBefore = remDays,
                             owner = owner
