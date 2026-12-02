@@ -59,19 +59,13 @@ import com.autoledger.data.HistoryImportCommitDecision
 import com.autoledger.data.HistoryImportPreviewItem
 import com.autoledger.data.HistoryImportPreviewResult
 import com.autoledger.data.Prefs
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.coroutines.resume
-import kotlin.math.abs
 
 private fun fmtImportTime(tsMs: Long, precision: String = "minute"): String {
     if (tsMs <= 0L) return "未知时间"
@@ -89,64 +83,15 @@ private fun diffFieldLabel(key: String): String = when (key) {
     else -> key
 }
 
-/**
- * 针对账单列表截图优化的本地 ML Kit 中文 OCR：
- * 将同一视觉横行（Y 中心点相差 <= 28px）的左侧商户与右侧金额合并成一行并按从上到下排序，
- * 大幅提高微信账单、支付宝账单、银行明细与第三方记账 App 截图的识别准确率。
- */
-private suspend fun recognizeBillScreenshotLines(context: Context, uri: Uri): List<String> =
-    suspendCancellableCoroutine { cont ->
-        try {
-            val image = InputImage.fromFilePath(context, uri)
-            val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-            recognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    data class BoxLine(val top: Int, val centerY: Int, val left: Int, val height: Int, val text: String)
-                    val allLines = visionText.textBlocks.flatMap { block ->
-                        block.lines.mapNotNull { line ->
-                            val txt = line.text.trim()
-                            val box = line.boundingBox
-                            if (txt.isBlank()) null
-                            else BoxLine(
-                                top = box?.top ?: 0,
-                                centerY = box?.centerY() ?: 0,
-                                left = box?.left ?: 0,
-                                height = (box?.height() ?: 28).coerceAtLeast(16),
-                                text = txt
-                            )
-                        }
-                    }.sortedWith(compareBy<BoxLine> { it.centerY }.thenBy { it.left })
-
-                    val groupedRows = mutableListOf<MutableList<BoxLine>>()
-                    for (ln in allLines) {
-                        val lastRow = groupedRows.lastOrNull()
-                        val ref = lastRow?.firstOrNull()
-                        val threshold = if (ref != null) (maxOf(ref.height, ln.height) * 0.65f).toInt().coerceIn(18, 42) else 24
-                        if (lastRow != null && ref != null && abs(ln.centerY - ref.centerY) <= threshold) {
-                            lastRow.add(ln)
-                        } else {
-                            groupedRows.add(mutableListOf(ln))
-                        }
-                    }
-
-                    val mergedLines = groupedRows.map { row ->
-                        row.sortedBy { it.left }.joinToString(" ") { it.text }
-                    }
-                    if (cont.isActive) cont.resume(mergedLines)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-        } catch (_: Exception) {
-            if (cont.isActive) cont.resume(emptyList())
-        }
-    }
-
 @Composable
 fun HistoryImportDialog(
     prefs: Prefs,
     defaultOwner: String = "me",
     custodyName: String = "亲属卡",
+    initialUris: List<Uri> = emptyList(),
+    autoStartRecognize: Boolean = false,
+    precomputedOcrLines: Map<Int, List<String>> = emptyMap(),
+    headerBanner: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
     onImportCompleted: () -> Unit
 ) {
@@ -155,11 +100,12 @@ fun HistoryImportDialog(
     val sem = LocalLedgerColors.current
 
     var dialogTab by remember { mutableIntStateOf(0) } // 0=导入新截图, 1=导入记录/撤回
-    var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var selectedUris by remember(initialUris) { mutableStateOf(initialUris.take(25)) }
     var targetOwner by remember { mutableStateOf(defaultOwner) }
-    var useLlm by remember { mutableStateOf(prefs.llmEnabled) }
+    var useLlm by remember { mutableStateOf(prefs.llmEnabled || prefs.llmApiKey.isNotBlank()) }
 
     var isBusy by remember { mutableStateOf(false) }
+    var isAiStage by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
@@ -227,24 +173,35 @@ fun HistoryImportDialog(
         }
     }
 
-    fun startRecognizeAndCompare() {
+    fun startRecognizeAndCompare(cachedLines: Map<Int, List<String>> = emptyMap()) {
         if (selectedUris.isEmpty()) return
         isBusy = true
+        isAiStage = false
         errorMsg = null
         progressText = "准备识别 ${selectedUris.size} 张截图..."
         scope.launch(Dispatchers.IO) {
             val payloads = mutableListOf<Pair<Int, List<String>>>()
             selectedUris.forEachIndexed { idx, uri ->
-                withContext(Dispatchers.Main) {
-                    progressText = "正在本机离线 OCR 识别第 ${idx + 1} / ${selectedUris.size} 张截图..."
+                val pre = cachedLines[idx]
+                if (!pre.isNullOrEmpty()) {
+                    payloads.add((idx + 1) to pre)
+                } else {
+                    withContext(Dispatchers.Main) {
+                        progressText = "① 正在本机离线 OCR 识别第 ${idx + 1} / ${selectedUris.size} 张截图..."
+                    }
+                    val lines = withTimeoutOrNull(12_000L) {
+                        recognizeScreenshotVisualLines(context, uri)
+                    } ?: emptyList()
+                    payloads.add((idx + 1) to lines)
                 }
-                val lines = withTimeoutOrNull(12_000L) {
-                    recognizeBillScreenshotLines(context, uri)
-                } ?: emptyList()
-                payloads.add((idx + 1) to lines)
             }
             withContext(Dispatchers.Main) {
-                progressText = "正在云端跨图自动去重，并与软件内现有账本比对冲突..."
+                isAiStage = useLlm
+                progressText = if (useLlm) {
+                    "② 正在使用 DeepSeek 深度解析账单，并与现有账本去重比对..."
+                } else {
+                    "② 正在云端跨图自动去重，并与软件内现有账本比对冲突..."
+                }
             }
             val (res, err) = BackendClient(prefs).previewHistoryImport(
                 screenshots = payloads,
@@ -253,6 +210,7 @@ fun HistoryImportDialog(
             )
             withContext(Dispatchers.Main) {
                 isBusy = false
+                isAiStage = false
                 progressText = ""
                 if (res != null) {
                     preview = res
@@ -266,6 +224,12 @@ fun HistoryImportDialog(
                     errorMsg = err ?: "解析失败，请确认服务器已连接且截图包含清晰账单文字"
                 }
             }
+        }
+    }
+
+    LaunchedEffect(initialUris, autoStartRecognize) {
+        if (autoStartRecognize && initialUris.isNotEmpty() && preview == null && !isBusy) {
+            startRecognizeAndCompare(cachedLines = precomputedOcrLines)
         }
     }
 
@@ -369,16 +333,18 @@ fun HistoryImportDialog(
                     HorizontalDivider(color = sem.divider, thickness = 0.75.dp)
                 }
 
-                if (isBusy) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(progressText, style = PulseType.meta, color = sem.accent)
+                if (headerBanner != null) {
+                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        headerBanner()
                     }
+                }
+
+                if (isBusy) {
+                    InlineDeepSeekLoadingBanner(
+                        progressText = progressText,
+                        isAiActive = isAiStage,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    )
                 }
 
                 if (!errorMsg.isNullOrBlank()) {
@@ -527,7 +493,7 @@ fun HistoryImportDialog(
                                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                         Text("AI 增强结构化识别（可选）", style = PulseType.rowTitle, color = sem.textPrimary)
                                         Text(
-                                            text = "若服务器配置了大模型密钥可提升复杂截图准确率；未配置时自动使用本地规则引擎",
+                                            text = "若服务器或本机配置了 DeepSeek 密钥可提升复杂账本/短信截图准确率；未配置时自动用本地规则引擎",
                                             style = PulseType.meta,
                                             color = sem.textMuted
                                         )
@@ -548,7 +514,7 @@ fun HistoryImportDialog(
                     ) {
                         Button(
                             enabled = !isBusy && selectedUris.isNotEmpty(),
-                            onClick = ::startRecognizeAndCompare,
+                            onClick = { startRecognizeAndCompare() },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("开始识别、跨图去重并比对冲突 (${selectedUris.size} 张)")

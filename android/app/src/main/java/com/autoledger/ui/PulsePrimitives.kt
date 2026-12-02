@@ -1,12 +1,27 @@
 package com.autoledger.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,6 +40,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +58,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -46,11 +69,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 const val MASKED_MONEY_YUAN = "¥****"
 
@@ -88,8 +114,8 @@ fun displayMoneyYuan(cents: Long, signed: Boolean = false, whole: Boolean = fals
 }
 
 /**
- * 统一金额文本组件：Hero 支持 `quietCents = true`（角分以 2/3 字号静音显示，先读整数元）；
- * 全局开启「一键隐私隐藏」时自动脱敏为 `¥****` 且保持原行高与字号零跳动。
+ * 统一金额文本组件：Hero 支持 `quietCents = true`（角分以 2/3 字号静音显示，先读整数元），
+ * 默认开启平滑弹簧滚轮过渡；全局开启「一键隐私隐藏」时以轻柔纵向翻滚脱敏为 `¥****` 且严格保持原行高零跳动。
  */
 @Composable
 fun PulseAmountText(
@@ -100,44 +126,67 @@ fun PulseAmountText(
     signed: Boolean = false,
     quietCents: Boolean = false,
     whole: Boolean = false,
-    prefix: String = ""
+    prefix: String = "",
+    animateValue: Boolean = quietCents
 ) {
     val hidden = LocalPrivacyHideAmounts.current
-    if (hidden) {
-        Text(
-            text = prefix + MASKED_MONEY_YUAN,
-            modifier = modifier,
-            color = color,
-            style = style,
-            maxLines = 1,
-            softWrap = false
-        )
-        return
-    }
     val muted = LocalLedgerColors.current.textMuted
-    val raw = prefix + formatMoneyYuan(cents, signed = signed, whole = whole)
-    val annotated = buildAnnotatedString {
-        val dot = raw.lastIndexOf('.')
-        if (quietCents && dot > 0) {
-            append(raw.substring(0, dot))
-            withStyle(SpanStyle(color = muted, fontSize = style.fontSize * (2f / 3f))) {
-                append(raw.substring(dot))
-            }
+    val displayCents = if (animateValue) {
+        val animated by animateFloatAsState(
+            targetValue = cents.toFloat(),
+            animationSpec = PulseMotion.smoothSpring(),
+            label = "pulse_amount_roll"
+        )
+        animated.roundToLong()
+    } else {
+        cents
+    }
+
+    AnimatedContent(
+        targetState = hidden,
+        modifier = modifier,
+        transitionSpec = {
+            val dir = if (targetState) 1 else -1
+            (slideInVertically(animationSpec = spring(dampingRatio = 0.80f, stiffness = 460f)) { (it * 0.24f * dir).roundToInt() } +
+                fadeIn(animationSpec = tween(durationMillis = 170))) togetherWith
+                (slideOutVertically(animationSpec = spring(dampingRatio = 0.85f, stiffness = 480f)) { (-it * 0.24f * dir).roundToInt() } +
+                    fadeOut(animationSpec = tween(durationMillis = 110)))
+        },
+        label = "pulse_amount_privacy"
+    ) { isHidden ->
+        if (isHidden) {
+            Text(
+                text = prefix + MASKED_MONEY_YUAN,
+                color = color,
+                style = style,
+                maxLines = 1,
+                softWrap = false
+            )
         } else {
-            append(raw)
+            val raw = prefix + formatMoneyYuan(displayCents, signed = signed, whole = whole)
+            val annotated = buildAnnotatedString {
+                val dot = raw.lastIndexOf('.')
+                if (quietCents && dot > 0) {
+                    append(raw.substring(0, dot))
+                    withStyle(SpanStyle(color = muted, fontSize = style.fontSize * (2f / 3f))) {
+                        append(raw.substring(dot))
+                    }
+                } else {
+                    append(raw)
+                }
+            }
+            Text(
+                text = annotated,
+                color = color,
+                style = style,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
-    Text(
-        text = annotated,
-        modifier = modifier,
-        color = color,
-        style = style,
-        maxLines = 1,
-        softWrap = false
-    )
 }
 
-/** 轻量一键隐藏金额眼睛按钮：不干扰主排版，点击瞬间切换全应用脱敏态 */
+/** 轻量一键隐藏金额眼睛按钮：苹果微弹反馈 + 图标平滑交叉切换 */
 @Composable
 fun PrivacyEyeToggle(
     hidden: Boolean,
@@ -145,6 +194,14 @@ fun PrivacyEyeToggle(
     modifier: Modifier = Modifier,
     tint: Color = LocalLedgerColors.current.textMuted
 ) {
+    val bounce = remember { Animatable(1f) }
+    LaunchedEffect(hidden) {
+        bounce.snapTo(0.76f)
+        bounce.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.60f, stiffness = 520f)
+        )
+    }
     Box(
         modifier = modifier
             .size(26.dp)
@@ -152,12 +209,26 @@ fun PrivacyEyeToggle(
             .clickable(onClick = onToggle),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = if (hidden) LedgerIcons.VisibilityOff else LedgerIcons.Visibility,
-            contentDescription = if (hidden) "显示金额" else "隐藏金额",
-            tint = tint,
-            modifier = Modifier.size(16.dp)
-        )
+        AnimatedContent(
+            targetState = hidden,
+            transitionSpec = {
+                (scaleIn(initialScale = 0.78f, animationSpec = PulseMotion.snappySpring()) + fadeIn(tween(150))) togetherWith
+                    (scaleOut(targetScale = 0.78f, animationSpec = tween(100)) + fadeOut(tween(100)))
+            },
+            label = "privacy_eye_icon"
+        ) { isHidden ->
+            Icon(
+                imageVector = if (isHidden) LedgerIcons.VisibilityOff else LedgerIcons.Visibility,
+                contentDescription = if (isHidden) "显示金额" else "隐藏金额",
+                tint = tint,
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer {
+                        scaleX = bounce.value
+                        scaleY = bounce.value
+                    }
+            )
+        }
     }
 }
 
@@ -270,11 +341,34 @@ fun PulseBudgetMeter(
     val sem = LocalLedgerColors.current
     val track = sem.subCardBg
     val tick = sem.textPrimary
-    val safeSpent = spent.coerceAtLeast(0f)
-    val safeDue = due.coerceAtLeast(0f)
+    val safeSpent by animateFloatAsState(
+        targetValue = spent.coerceAtLeast(0f),
+        animationSpec = PulseMotion.smoothSpring(),
+        label = "budget_meter_spent"
+    )
+    val safeDue by animateFloatAsState(
+        targetValue = due.coerceAtLeast(0f),
+        animationSpec = PulseMotion.smoothSpring(),
+        label = "budget_meter_due"
+    )
+    val animatedPace by animateFloatAsState(
+        targetValue = (pace ?: 0f).coerceIn(0f, 1f),
+        animationSpec = PulseMotion.smoothSpring(),
+        label = "budget_meter_pace"
+    )
     val total = safeSpent + safeDue
     val isOver = total > 1f
-    val withinColor = if (isOver && tone == sem.dangerText) sem.accent else tone
+    val targetWithinColor = if (isOver && tone == sem.dangerText) sem.accent else tone
+    val withinColor by animateColorAsState(
+        targetValue = targetWithinColor,
+        animationSpec = PulseMotion.smoothSpring(),
+        label = "budget_meter_within_color"
+    )
+    val animatedTone by animateColorAsState(
+        targetValue = tone,
+        animationSpec = PulseMotion.smoothSpring(),
+        label = "budget_meter_tone"
+    )
     val overColor = sem.dangerText
 
     Canvas(
@@ -308,11 +402,11 @@ fun PulseBudgetMeter(
             val dW = w * safeDue.coerceIn(0f, (1f - s).coerceAtLeast(0f))
             clipPath(trackPath) {
                 drawRect(track, Offset(0f, top), Size(w, h))
-                if (sW > 0f) drawRect(tone, Offset(0f, top), Size(sW, h))
-                drawHatched(sW, dW, tone)
+                if (sW > 0f) drawRect(animatedTone, Offset(0f, top), Size(sW, h))
+                drawHatched(sW, dW, animatedTone)
             }
-            pace?.let { p ->
-                val x = (w * p.coerceIn(0.01f, 0.99f))
+            if (pace != null) {
+                val x = (w * animatedPace.coerceIn(0.01f, 0.99f))
                 drawLine(tick, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx(), cap = StrokeCap.Round)
             }
         } else {
@@ -582,39 +676,82 @@ fun PulseSegmentedToggle(
     selectedColors: List<Color>? = null
 ) {
     val sem = LocalLedgerColors.current
-    Row(
+    val density = LocalDensity.current
+    val bounds = remember(options) { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    val targetBounds = bounds[selected]
+    val thumbX by animateFloatAsState(
+        targetValue = targetBounds?.first ?: 0f,
+        animationSpec = PulseMotion.snappySpring(),
+        label = "seg_thumb_x"
+    )
+    val thumbW by animateFloatAsState(
+        targetValue = targetBounds?.second ?: 0f,
+        animationSpec = PulseMotion.snappySpring(),
+        label = "seg_thumb_w"
+    )
+
+    Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(sem.subCardBg)
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(2.dp)
     ) {
-        options.forEachIndexed { i, label ->
-            val on = i == selected
-            val activeFg = selectedColors?.getOrNull(i) ?: sem.textPrimary
+        if (targetBounds != null && thumbW > 1f) {
             Box(
                 modifier = Modifier
+                    .offset { IntOffset(thumbX.roundToInt(), 0) }
+                    .width(with(density) { thumbW.toDp() })
                     .height(28.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(if (on) sem.cardBg else Color.Transparent)
-                    .clickable { onSelect(i) }
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    style = PulseType.tab,
-                    color = if (on) activeFg else sem.textMuted,
-                    maxLines = 1,
-                    softWrap = false
+                    .background(sem.cardBg)
+                    .border(0.5.dp, sem.border.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            options.forEachIndexed { i, label ->
+                val on = i == selected
+                val activeFg = selectedColors?.getOrNull(i) ?: sem.textPrimary
+                val labelColor by animateColorAsState(
+                    targetValue = if (on) activeFg else sem.textMuted,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "seg_label_color_$i"
                 )
+                Box(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .onGloballyPositioned { coords ->
+                            val x = coords.positionInParent().x
+                            val w = coords.size.width.toFloat()
+                            val prev = bounds[i]
+                            if (prev == null || abs(prev.first - x) > 0.5f || abs(prev.second - w) > 0.5f) {
+                                bounds[i] = x to w
+                            }
+                        }
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onSelect(i) }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        style = PulseType.tab,
+                        color = labelColor,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }
 }
 
-/** 44dp 等宽下划线子导航栏：2dp 强调色指示条内缩 12dp */
+/** 44dp 等宽下划线子导航栏：2dp 强调色弹簧滑动指示条内缩 12dp */
 @Composable
 fun PulseSubTabRow(
     tabs: List<Pair<String, Int?>>,
@@ -623,61 +760,81 @@ fun PulseSubTabRow(
     modifier: Modifier = Modifier
 ) {
     val sem = LocalLedgerColors.current
+    val safeCount = tabs.size.coerceAtLeast(1)
+    val animatedIndex by animateFloatAsState(
+        targetValue = selected.coerceIn(0, safeCount - 1).toFloat(),
+        animationSpec = PulseMotion.interactiveSpring(),
+        label = "subtab_indicator_idx"
+    )
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(sem.pageBg)
     ) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(44.dp)
                 .padding(horizontal = 8.dp)
         ) {
-            tabs.forEachIndexed { idx, (label, count) ->
-                val on = idx == selected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .clickable { onSelect(idx) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            val tabWidth = maxWidth / safeCount
+            val indicatorInset = 12.dp.coerceAtMost((tabWidth - 20.dp).coerceAtLeast(4.dp) / 2f)
+            val indicatorWidth = (tabWidth - indicatorInset * 2f).coerceAtLeast(16.dp)
+            val indicatorOffset = tabWidth * animatedIndex + indicatorInset
+
+            Row(modifier = Modifier.fillMaxWidth().height(44.dp)) {
+                tabs.forEachIndexed { idx, (label, count) ->
+                    val on = idx == selected
+                    val textColor by animateColorAsState(
+                        targetValue = if (on) sem.textPrimary else sem.textMuted,
+                        animationSpec = tween(durationMillis = 180),
+                        label = "subtab_color_$idx"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelect(idx) },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = label,
-                            style = PulseType.tab,
-                            color = if (on) sem.textPrimary else sem.textMuted,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (count != null && count > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Text(
-                                text = "$count",
-                                style = PulseType.caption,
-                                color = sem.textMuted,
+                                text = label,
+                                style = PulseType.tab,
+                                color = textColor,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            if (count != null && count > 0) {
+                                Text(
+                                    text = "$count",
+                                    style = PulseType.caption,
+                                    color = sem.textMuted,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
-                    }
-                    if (on) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 12.dp)
-                                .fillMaxWidth()
-                                .height(2.dp)
-                                .clip(CircleShape)
-                                .background(sem.accent)
-                        )
                     }
                 }
             }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = indicatorOffset)
+                    .width(indicatorWidth)
+                    .height(2.5.dp)
+                    .clip(CircleShape)
+                    .background(sem.accent)
+            )
         }
         HorizontalDivider(thickness = 0.75.dp, color = sem.border)
     }

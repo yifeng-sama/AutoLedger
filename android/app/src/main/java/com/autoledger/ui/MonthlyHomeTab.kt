@@ -1,5 +1,13 @@
 package com.autoledger.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -230,8 +238,22 @@ fun MonthlyHomeTab(
 
                             Spacer(Modifier.height(topToHeroGap))
 
-                            // 1. HeroSpend（大呼吸感留白，直接落在地面 n.bg）
-                            if (isMe) {
+                            // 1. HeroSpend（个人账本 <-> 亲属卡代管 苹果弹簧高度形变 + 纵向柔滑过渡）
+                            AnimatedContent(
+                                targetState = isMe,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .animateContentSize(animationSpec = PulseMotion.smoothSpring()),
+                                transitionSpec = {
+                                    val dir = if (targetState) -1 else 1
+                                    (slideInVertically(animationSpec = PulseMotion.interactiveSpring()) { (it * 0.08f * dir).toInt() } +
+                                        fadeIn(tween(210))) togetherWith
+                                        (slideOutVertically(animationSpec = tween(140)) { (-it * 0.06f * dir).toInt() } +
+                                            fadeOut(tween(130)))
+                                },
+                                label = "home_owner_hero"
+                            ) { meMode ->
+                            if (meMode) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     val hideAmounts = LocalPrivacyHideAmounts.current
                                     Row(
@@ -522,9 +544,10 @@ fun MonthlyHomeTab(
                                     }
                                 }
                             }
+                            }
 
                             // 2. 待扣预付与亲属卡共用同一张 GroupedSurface（更舒展的行内留白）
-                            if (isMe) {
+                            PulseExpandableContent(visible = isMe) {
                                 Spacer(Modifier.height(heroToCardGap))
                                 PulseGroupedSurface {
                                     Row(
@@ -560,11 +583,10 @@ fun MonthlyHomeTab(
                                         ) {
                                             if (totalPreCount > 0) {
                                                 PulseAmountText(cents = preCents, style = PulseType.rowAmount, color = sem.textPrimary)
-                                                Icon(
-                                                    imageVector = if (prechargeExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                                    contentDescription = null,
+                                                PulseRotatingChevron(
+                                                    expanded = prechargeExpanded,
                                                     tint = sem.textMuted,
-                                                    modifier = Modifier.size(18.dp)
+                                                    size = 18.dp
                                                 )
                                             } else {
                                                 Text("+ 记一笔", style = PulseType.tab, color = sem.accent)
@@ -572,7 +594,7 @@ fun MonthlyHomeTab(
                                         }
                                     }
 
-                                    if (prechargeExpanded && totalPreCount > 0) {
+                                    PulseExpandableContent(visible = prechargeExpanded && totalPreCount > 0) {
                                         precharges.forEach { item ->
                                             PulseInsetDivider(start = 40.dp)
                                             PrechargeCompactRow(item = item, onClick = onGoToSubscriptions)
@@ -745,25 +767,35 @@ fun MonthlyHomeTab(
             }
         }
 
-        // 4. 按当前页内视图展示内容
+        // 4. 按当前页内视图展示内容（含视口托底防切 Tab 跳变 + 趋势/Top5 方向滑切）
         when (homeView) {
             0 -> {
                 if (groupedTxs.isEmpty()) {
                     item(key = "empty_txs") {
-                        PulseGroupedSurface {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(28.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("当前条件下暂无账单记录", style = PulseType.meta, color = sem.textMuted)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = (viewportHeight - 170.dp).coerceAtLeast(300.dp)),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            PulseGroupedSurface {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(28.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("当前条件下暂无账单记录", style = PulseType.meta, color = sem.textMuted)
+                                }
                             }
                         }
                     }
                 } else {
                     items(groupedTxs, key = { "day_${it.dayKey}" }) { group ->
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier.animateItem(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -793,228 +825,255 @@ fun MonthlyHomeTab(
                             )
                         }
                     }
-                }
-            }
-
-            1 -> {
-                item(key = "donut_card") {
-                    PulseGroupedSurface {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("分类占比", style = PulseType.titleSmall, color = sem.textPrimary)
-                                if (selectedCategory != null) {
-                                    Text(
-                                        text = "看「$selectedCategory」明细",
-                                        style = PulseType.tab,
-                                        color = sem.accent,
-                                        modifier = Modifier.clickable { homeView = 0 }
-                                    )
-                                }
-                            }
-                            CategoryDonutChart(
-                                categories = overview?.byCategory.orEmpty(),
-                                totalExpenseCents = netCents,
-                                selectedCategory = selectedCategory,
-                                onSelectCategory = { selectedCategory = it }
-                            )
-                        }
-                    }
-                }
-
-                item(key = "trend_top5_card") {
-                    PulseGroupedSurface {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = if (chartSubTab == 0) "每日消费趋势" else "大额消费 Top 5",
-                                    style = PulseType.titleSmall,
-                                    color = sem.textPrimary
-                                )
-                                PulseSegmentedToggle(
-                                    options = listOf("每日", "Top 5"),
-                                    selected = chartSubTab,
-                                    onSelect = { chartSubTab = it }
-                                )
-                            }
-
-                            if (chartSubTab == 0) {
-                                if (selectedChartDay != null) {
-                                    Text(
-                                        text = "点击查看 ${selectedChartDay} 日明细 >",
-                                        style = PulseType.tab,
-                                        color = sem.accent,
-                                        modifier = Modifier.clickable { homeView = 0 }
-                                    )
-                                }
-                                DailyBarChart(
-                                    days = overview?.byDay.orEmpty(),
-                                    selectedDay = selectedChartDay,
-                                    onSelectDay = { d -> selectedChartDay = if (selectedChartDay == d) null else d }
-                                )
-                            } else {
-                                val top5 = overview?.topExpenses.orEmpty()
-                                val leader = top5.firstOrNull()?.effectiveExpenseCents()?.coerceAtLeast(1L) ?: 1L
-                                if (top5.isEmpty()) {
-                                    Text("当月暂无消费排行", style = PulseType.meta, color = sem.textMuted)
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        top5.forEach { item ->
-                                            val eff = item.effectiveExpenseCents()
-                                            val frac = (eff.toFloat() / leader.toFloat()).coerceIn(0.05f, 1f)
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable { onClickTransaction(item) },
-                                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = "${item.purpose.ifBlank { item.merchant.ifBlank { item.category } }} · ${item.category}",
-                                                        style = PulseType.body,
-                                                        fontWeight = FontWeight.Medium,
-                                                        color = sem.textPrimary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    Spacer(Modifier.width(8.dp))
-                                                    PulseAmountText(cents = eff, style = PulseType.rowAmount)
-                                                }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .height(6.dp)
-                                                        .clip(CircleShape)
-                                                        .background(sem.subCardBg)
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth(frac)
-                                                            .height(6.dp)
-                                                            .clip(CircleShape)
-                                                            .background(categoryDotColor(item.category, sem.isDark))
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                    if (groupedTxs.size <= 3) {
+                        item(key = "home_tx_floor") {
+                            Spacer(Modifier.height((viewportHeight - 300.dp).coerceAtLeast(0.dp)))
                         }
                     }
                 }
             }
 
             else -> {
-                item(key = "budget_groups_card") {
-                    val activeGroups = budgetGroups.filter { it.plannedBudgetCents > 0L || it.projectedCents > 0L }
-                    if (activeGroups.isEmpty()) {
-                        PulseGroupedSurface(modifier = Modifier.clickable(onClick = onOpenBudgetPlanner)) {
+                item(key = "home_analytics_pane") {
+                    AnimatedContent(
+                        targetState = homeView,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = (viewportHeight - 170.dp).coerceAtLeast(320.dp)),
+                        transitionSpec = {
+                            PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.08f)
+                        },
+                        label = "home_analytics_switch"
+                    ) { viewIdx ->
+                        if (viewIdx == 1) {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(20.dp)
                             ) {
-                                Text("本月尚未配置大类预算", style = PulseType.rowTitle, color = sem.textPrimary)
-                                Text("前往「预算规划」，按上月习惯一键生成", style = PulseType.tab, color = sem.accent)
-                            }
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PulseSectionHeader(
-                                title = "6 大类预算执行",
-                                count = activeGroups.size,
-                                action = "规划微调",
-                                onAction = onOpenBudgetPlanner
-                            )
-                            PulseGroupedSurface {
-                                activeGroups.forEachIndexed { idx, g ->
-                                    if (idx > 0) HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
-                                    val hasPlan = g.plannedBudgetCents > 0L
-                                    val denom = g.plannedBudgetCents.coerceAtLeast(1L).toFloat()
-                                    val spentFrac = if (hasPlan) g.currentSpentCents.toFloat() / denom else 0f
-                                    val dueFrac = if (hasPlan) g.prechargeCents.toFloat() / denom else 0f
-                                    val isWarn = hasPlan && !g.isOver && (g.projectedCents * 10L >= g.plannedBudgetCents * 9L)
-                                    val tone = when {
-                                        g.isOver -> sem.dangerText
-                                        isWarn -> sem.warnText
-                                        else -> sem.accent
-                                    }
+                                PulseGroupedSurface {
                                     Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable(onClick = onOpenBudgetPlanner)
-                                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(8.dp)
-                                                        .clip(RoundedCornerShape(2.dp))
-                                                        .background(groupKeyColor(g.groupKey, sem.isDark))
+                                            Text("分类占比", style = PulseType.titleSmall, color = sem.textPrimary)
+                                            if (selectedCategory != null) {
+                                                Text(
+                                                    text = "看「$selectedCategory」明细",
+                                                    style = PulseType.tab,
+                                                    color = sem.accent,
+                                                    modifier = Modifier.clickable { homeView = 0 }
                                                 )
-                                                Text(g.label, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1)
                                             }
+                                        }
+                                        CategoryDonutChart(
+                                            categories = overview?.byCategory.orEmpty(),
+                                            totalExpenseCents = netCents,
+                                            selectedCategory = selectedCategory,
+                                            onSelectCategory = { selectedCategory = it }
+                                        )
+                                    }
+                                }
+
+                                PulseGroupedSurface {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Text(
-                                                text = if (hasPlan) "${displayMoneyYuan(g.projectedCents, whole = true)} / ${displayMoneyYuan(g.plannedBudgetCents, whole = true)}"
-                                                else displayMoneyYuan(g.projectedCents, whole = true),
-                                                style = PulseType.body,
-                                                fontWeight = FontWeight.SemiBold,
+                                                text = if (chartSubTab == 0) "每日消费趋势" else "大额消费 Top 5",
+                                                style = PulseType.titleSmall,
                                                 color = sem.textPrimary
                                             )
+                                            PulseSegmentedToggle(
+                                                options = listOf("每日", "Top 5"),
+                                                selected = chartSubTab,
+                                                onSelect = { chartSubTab = it }
+                                            )
                                         }
-                                        if (hasPlan) {
-                                            PulseBudgetMeter(spent = spentFrac, due = dueFrac, pace = null, tone = tone)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
+
+                                        AnimatedContent(
+                                            targetState = chartSubTab,
+                                            transitionSpec = {
+                                                PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.09f)
+                                            },
+                                            label = "home_trend_top5_switch"
+                                        ) { sub ->
+                                            if (sub == 0) {
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    if (selectedChartDay != null) {
+                                                        Text(
+                                                            text = "点击查看 ${selectedChartDay} 日明细 >",
+                                                            style = PulseType.tab,
+                                                            color = sem.accent,
+                                                            modifier = Modifier.clickable { homeView = 0 }
+                                                        )
+                                                    }
+                                                    DailyBarChart(
+                                                        days = overview?.byDay.orEmpty(),
+                                                        selectedDay = selectedChartDay,
+                                                        onSelectDay = { d -> selectedChartDay = if (selectedChartDay == d) null else d }
+                                                    )
+                                                }
+                                            } else {
+                                                val top5 = overview?.topExpenses.orEmpty()
+                                                val leader = top5.firstOrNull()?.effectiveExpenseCents()?.coerceAtLeast(1L) ?: 1L
+                                                if (top5.isEmpty()) {
+                                                    Text("当月暂无消费排行", style = PulseType.meta, color = sem.textMuted)
+                                                } else {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                        top5.forEach { item ->
+                                                            val eff = item.effectiveExpenseCents()
+                                                            val frac = (eff.toFloat() / leader.toFloat()).coerceIn(0.05f, 1f)
+                                                            Column(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .clickable { onClickTransaction(item) },
+                                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier.fillMaxWidth(),
+                                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Text(
+                                                                        text = "${item.purpose.ifBlank { item.merchant.ifBlank { item.category } }} · ${item.category}",
+                                                                        style = PulseType.body,
+                                                                        fontWeight = FontWeight.Medium,
+                                                                        color = sem.textPrimary,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                        modifier = Modifier.weight(1f)
+                                                                    )
+                                                                    Spacer(Modifier.width(8.dp))
+                                                                    PulseAmountText(cents = eff, style = PulseType.rowAmount)
+                                                                }
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .height(6.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(sem.subCardBg)
+                                                                ) {
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth(frac)
+                                                                            .height(6.dp)
+                                                                            .clip(CircleShape)
+                                                                            .background(categoryDotColor(item.category, sem.isDark))
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val activeGroups = budgetGroups.filter { it.plannedBudgetCents > 0L || it.projectedCents > 0L }
+                            if (activeGroups.isEmpty()) {
+                                PulseGroupedSurface(modifier = Modifier.clickable(onClick = onOpenBudgetPlanner)) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(24.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("本月尚未配置大类预算", style = PulseType.rowTitle, color = sem.textPrimary)
+                                        Text("前往「预算规划」，按上月习惯一键生成", style = PulseType.tab, color = sem.accent)
+                                    }
+                                }
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PulseSectionHeader(
+                                        title = "6 大类预算执行",
+                                        count = activeGroups.size,
+                                        action = "规划微调",
+                                        onAction = onOpenBudgetPlanner
+                                    )
+                                    PulseGroupedSurface {
+                                        activeGroups.forEachIndexed { idx, g ->
+                                            if (idx > 0) HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+                                            val hasPlan = g.plannedBudgetCents > 0L
+                                            val denom = g.plannedBudgetCents.coerceAtLeast(1L).toFloat()
+                                            val spentFrac = if (hasPlan) g.currentSpentCents.toFloat() / denom else 0f
+                                            val dueFrac = if (hasPlan) g.prechargeCents.toFloat() / denom else 0f
+                                            val isWarn = hasPlan && !g.isOver && (g.projectedCents * 10L >= g.plannedBudgetCents * 9L)
+                                            val tone = when {
+                                                g.isOver -> sem.dangerText
+                                                isWarn -> sem.warnText
+                                                else -> sem.accent
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(onClick = onOpenBudgetPlanner)
+                                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                val spentTxt = displayMoneyYuan(g.currentSpentCents, whole = true)
-                                                val preTxt = displayMoneyYuan(g.prechargeCents, whole = true)
-                                                Text(
-                                                    text = buildString {
-                                                        append("已花 $spentTxt")
-                                                        if (g.prechargeCents > 0L) append(" · 待扣 $preTxt")
-                                                    },
-                                                    style = PulseType.label,
-                                                    color = sem.textMuted
-                                                )
-                                                Text(
-                                                    text = if (g.isOver) "超支 ${displayMoneyYuan(-g.remainingCents)}" else "剩 ${displayMoneyYuan(g.remainingCents, whole = true)}",
-                                                    style = PulseType.label,
-                                                    fontWeight = if (g.isOver || isWarn) FontWeight.SemiBold else FontWeight.Medium,
-                                                    color = if (g.isOver) sem.dangerText else if (isWarn) sem.warnText else sem.textMuted
-                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(8.dp)
+                                                                .clip(RoundedCornerShape(2.dp))
+                                                                .background(groupKeyColor(g.groupKey, sem.isDark))
+                                                        )
+                                                        Text(g.label, style = PulseType.rowTitle, color = sem.textPrimary, maxLines = 1)
+                                                    }
+                                                    Text(
+                                                        text = if (hasPlan) "${displayMoneyYuan(g.projectedCents, whole = true)} / ${displayMoneyYuan(g.plannedBudgetCents, whole = true)}"
+                                                        else displayMoneyYuan(g.projectedCents, whole = true),
+                                                        style = PulseType.body,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sem.textPrimary
+                                                    )
+                                                }
+                                                if (hasPlan) {
+                                                    PulseBudgetMeter(spent = spentFrac, due = dueFrac, pace = null, tone = tone)
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween
+                                                    ) {
+                                                        val spentTxt = displayMoneyYuan(g.currentSpentCents, whole = true)
+                                                        val preTxt = displayMoneyYuan(g.prechargeCents, whole = true)
+                                                        Text(
+                                                            text = buildString {
+                                                                append("已花 $spentTxt")
+                                                                if (g.prechargeCents > 0L) append(" · 待扣 $preTxt")
+                                                            },
+                                                            style = PulseType.label,
+                                                            color = sem.textMuted
+                                                        )
+                                                        Text(
+                                                            text = if (g.isOver) "超支 ${displayMoneyYuan(-g.remainingCents)}" else "剩 ${displayMoneyYuan(g.remainingCents, whole = true)}",
+                                                            style = PulseType.label,
+                                                            fontWeight = if (g.isOver || isWarn) FontWeight.SemiBold else FontWeight.Medium,
+                                                            color = if (g.isOver) sem.dangerText else if (isWarn) sem.warnText else sem.textMuted
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }

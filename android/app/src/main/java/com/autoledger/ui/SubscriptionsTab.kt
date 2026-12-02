@@ -1,19 +1,21 @@
 package com.autoledger.ui
 
-import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,13 +72,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.autoledger.data.BackendClient
 import com.autoledger.data.CreditBillItem
 import com.autoledger.data.FriendLoanItem
@@ -87,18 +99,14 @@ import com.autoledger.data.RecurringRuleItem
 import com.autoledger.data.SubscriptionCandidateBill
 import com.autoledger.data.SubscriptionItem
 import com.autoledger.parser.SubscriptionOcrParser
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
 import java.util.Calendar
 import java.util.Locale
-import kotlin.coroutines.resume
 import kotlin.math.roundToLong
 
 data class SubscriptionDraft(
@@ -120,7 +128,7 @@ data class SubscriptionDraft(
     val ocrPreview: String = ""
 )
 
-private fun defaultExpireDate(): String {
+internal fun defaultSubscriptionExpireDate(): String {
     val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 30) }
     return String.format(
         Locale.US,
@@ -130,6 +138,8 @@ private fun defaultExpireDate(): String {
         cal.get(Calendar.DAY_OF_MONTH)
     )
 }
+
+private fun defaultExpireDate(): String = defaultSubscriptionExpireDate()
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -148,8 +158,10 @@ fun SubscriptionsTab(
     recurringRules: List<RecurringRuleItem>,
     plannedExpenses: List<PlannedExpenseItem>,
     custodyName: String,
-    incomingSharedImageUri: Uri?,
-    onConsumeSharedImage: () -> Unit,
+    incomingSubscriptionDraft: SubscriptionDraft? = null,
+    incomingDraftBanner: (@Composable () -> Unit)? = null,
+    onConsumeSubscriptionDraft: () -> Unit = {},
+    onScanSubscriptionImage: ((Uri) -> Unit)? = null,
     scanImageTrigger: Int = 0,
     addSubTrigger: Int = 0,
     onShiftCommitmentMonth: (Int) -> Unit,
@@ -179,8 +191,11 @@ fun SubscriptionsTab(
     val sem = LocalLedgerColors.current
 
     var draftDialog by remember { mutableStateOf<SubscriptionDraft?>(null) }
+    var draftDialogBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
     var renewingSub by remember { mutableStateOf<SubscriptionItem?>(null) }
     var loadingMessage by remember { mutableStateOf<String?>(null) }
+    var scanStepIndex by remember { mutableIntStateOf(0) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
     var phoneDraftDialog by remember { mutableStateOf<PhonePlanDraft?>(null) }
     var rechargingPhonePlan by remember { mutableStateOf<PhonePlanItem?>(null) }
     var deletingPhonePlan by remember { mutableStateOf<PhonePlanItem?>(null) }
@@ -194,11 +209,15 @@ fun SubscriptionsTab(
     var expandedSubId by remember { mutableStateOf<Long?>(null) }
 
     fun scanImageUri(uri: Uri) {
-        loadingMessage = "正在用 DeepSeek Flash 识图并核对预估价格..."
-        scope.launch {
+        scanJob?.cancel()
+        scanStepIndex = 0
+        loadingMessage = "正在本机离线 OCR 提取截图文字..."
+        scanJob = scope.launch {
             try {
-                val ocrLines = withTimeoutOrNull(4500L) { runLocalOcrSuspend(context, uri) }.orEmpty()
-                val base64Jpeg = withContext(Dispatchers.IO) { encodeUriToCompressedBase64(context, uri) }
+                val ocrLines = withTimeoutOrNull(5000L) { recognizeScreenshotVisualLines(context, uri) }.orEmpty()
+                scanStepIndex = 1
+                loadingMessage = "正在使用 DeepSeek Flash 视觉分析会员信息并核对预估价格..."
+                val base64Jpeg = withContext(Dispatchers.IO) { encodeImageUriToCompressedBase64(context, uri) }
 
                 val hybridRes = withContext(Dispatchers.IO) {
                     if (base64Jpeg.isNotBlank() || ocrLines.isNotEmpty()) {
@@ -212,7 +231,9 @@ fun SubscriptionsTab(
                     }
                 }
 
+                scanStepIndex = 2
                 loadingMessage = null
+                draftDialogBanner = null
                 if (hybridRes != null) {
                     val hintIsAuto = hybridRes.renewModeHint == "auto"
                     val needsChoice = hybridRes.renewModeHint == "unknown"
@@ -252,26 +273,35 @@ fun SubscriptionsTab(
                         ocrPreview = local.rawPreview
                     )
                 }
+            } catch (_: CancellationException) {
+                loadingMessage = null
             } catch (e: Exception) {
                 loadingMessage = null
                 Toast.makeText(context, "截图识别失败：${e.message}", Toast.LENGTH_SHORT).show()
+                draftDialogBanner = null
                 draftDialog = SubscriptionDraft()
             }
         }
     }
 
-    LaunchedEffect(incomingSharedImageUri) {
-        if (incomingSharedImageUri != null) {
-            val uri = incomingSharedImageUri
-            onConsumeSharedImage()
-            scanImageUri(uri)
+    LaunchedEffect(incomingSubscriptionDraft) {
+        if (incomingSubscriptionDraft != null) {
+            draftDialog = incomingSubscriptionDraft
+            draftDialogBanner = incomingDraftBanner
+            onConsumeSubscriptionDraft()
         }
     }
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) scanImageUri(uri)
+        if (uri != null) {
+            if (onScanSubscriptionImage != null) {
+                onScanSubscriptionImage(uri)
+            } else {
+                scanImageUri(uri)
+            }
+        }
     }
 
     LaunchedEffect(scanImageTrigger) {
@@ -526,17 +556,25 @@ fun SubscriptionsTab(
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
-                                        Text(
-                                            text = formatCompactMonthBadge(commitmentYm, currentYm),
-                                            style = PulseType.tab,
-                                            color = sem.textPrimary,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .clickable(enabled = commitmentYm != currentYm) { onResetCommitmentMonth() }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
+                                        AnimatedContent(
+                                            targetState = commitmentYm,
+                                            transitionSpec = {
+                                                PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.28f)
+                                            },
+                                            label = "sub_month_badge"
+                                        ) { ymVal ->
+                                            Text(
+                                                text = formatCompactMonthBadge(ymVal, currentYm),
+                                                style = PulseType.tab,
+                                                color = sem.textPrimary,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable(enabled = ymVal != currentYm) { onResetCommitmentMonth() }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                         IconButton(
                                             onClick = { onShiftCommitmentMonth(1) },
                                             modifier = Modifier.size(26.dp)
@@ -594,32 +632,63 @@ fun SubscriptionsTab(
                                         )
                                     }
 
-                                    // 8dp 多段构成色带条
-                                    val barTotal = activeCommitmentSummary.totalDueCents.coerceAtLeast(1L)
-                                    Row(
+                                    // 8dp 弹簧形变多段构成色带条
+                                    val barTotal = activeCommitmentSummary.totalDueCents.coerceAtLeast(1L).toFloat()
+                                    val creditFrac by animateFloatAsState(
+                                        targetValue = (nonZeroBreakdown.firstOrNull { it.type == "credit_bill" }?.amountCents ?: 0L) / barTotal,
+                                        animationSpec = PulseMotion.smoothSpring(),
+                                        label = "sub_seg_credit"
+                                    )
+                                    val loanFrac by animateFloatAsState(
+                                        targetValue = (nonZeroBreakdown.firstOrNull { it.type == "friend_loan" }?.amountCents ?: 0L) / barTotal,
+                                        animationSpec = PulseMotion.smoothSpring(),
+                                        label = "sub_seg_loan"
+                                    )
+                                    val phoneFrac by animateFloatAsState(
+                                        targetValue = (nonZeroBreakdown.firstOrNull { it.type == "phone_plan" }?.amountCents ?: 0L) / barTotal,
+                                        animationSpec = PulseMotion.smoothSpring(),
+                                        label = "sub_seg_phone"
+                                    )
+                                    val subFrac by animateFloatAsState(
+                                        targetValue = (nonZeroBreakdown.firstOrNull { it.type == "subscription" }?.amountCents ?: 0L) / barTotal,
+                                        animationSpec = PulseMotion.smoothSpring(),
+                                        label = "sub_seg_sub"
+                                    )
+                                    val otherFrac by animateFloatAsState(
+                                        targetValue = nonZeroBreakdown.filter {
+                                            it.type !in setOf("credit_bill", "friend_loan", "phone_plan", "subscription")
+                                        }.sumOf { it.amountCents } / barTotal,
+                                        animationSpec = PulseMotion.smoothSpring(),
+                                        label = "sub_seg_other"
+                                    )
+                                    Canvas(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(8.dp)
                                             .clip(CircleShape)
-                                            .background(sem.raisedBg),
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                            .background(sem.raisedBg)
                                     ) {
-                                        if (nonZeroBreakdown.isNotEmpty()) {
-                                            nonZeroBreakdown.forEach { b ->
-                                                val segColor = when (b.type) {
-                                                    "credit_bill" -> sem.dangerText
-                                                    "friend_loan" -> sem.warnText
-                                                    "phone_plan" -> sem.successText
-                                                    "subscription" -> sem.accent
-                                                    else -> sem.custodyText
+                                        val segs = listOf(
+                                            creditFrac to sem.dangerText,
+                                            loanFrac to sem.warnText,
+                                            phoneFrac to sem.successText,
+                                            subFrac to sem.accent,
+                                            otherFrac to sem.custodyText
+                                        ).filter { it.first > 0.005f }
+                                        if (segs.isNotEmpty()) {
+                                            val gapPx = 2.dp.toPx()
+                                            val totalGap = gapPx * (segs.size - 1)
+                                            val availW = (size.width - totalGap).coerceAtLeast(0f)
+                                            val sumF = segs.sumOf { it.first.toDouble() }.toFloat().coerceAtLeast(0.0001f)
+                                            var x = 0f
+                                            segs.forEachIndexed { idx, (f, col) ->
+                                                val segW = if (idx == segs.lastIndex) {
+                                                    (size.width - x).coerceAtLeast(0f)
+                                                } else {
+                                                    availW * (f / sumF)
                                                 }
-                                                val w = (b.amountCents.toFloat() / barTotal.toFloat()).coerceAtLeast(0.04f)
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(w)
-                                                        .fillMaxHeight()
-                                                        .background(segColor)
-                                                )
+                                                drawRect(col, Offset(x, 0f), Size(segW, size.height))
+                                                x += segW + gapPx
                                             }
                                         }
                                     }
@@ -787,11 +856,10 @@ fun SubscriptionsTab(
                                                 style = PulseType.rowAmount,
                                                 color = sem.textPrimary
                                             )
-                                            Icon(
-                                                imageVector = if (commitmentItemsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                                contentDescription = null,
+                                            PulseRotatingChevron(
+                                                expanded = commitmentItemsExpanded,
                                                 tint = sem.textMuted,
-                                                modifier = Modifier.size(18.dp)
+                                                size = 18.dp
                                             )
                                         } else {
                                             Text("看下月 >", style = PulseType.tab, color = sem.accent)
@@ -799,7 +867,9 @@ fun SubscriptionsTab(
                                     }
                                 }
 
-                                if (commitmentItemsExpanded && activeCommitmentSummary.items.isNotEmpty()) {
+                                PulseExpandableContent(
+                                    visible = commitmentItemsExpanded && activeCommitmentSummary.items.isNotEmpty()
+                                ) {
                                     activeCommitmentSummary.items.forEach { item ->
                                         PulseInsetDivider(start = 40.dp)
                                         MonthlyCommitmentItemRow(
@@ -896,15 +966,14 @@ fun SubscriptionsTab(
                                             }
                                         }
                                         Spacer(Modifier.width(8.dp))
-                                        Icon(
-                                            imageVector = if (dueSoonExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                            contentDescription = null,
+                                        PulseRotatingChevron(
+                                            expanded = dueSoonExpanded,
                                             tint = sem.textMuted,
-                                            modifier = Modifier.size(18.dp)
+                                            size = 18.dp
                                         )
                                     }
 
-                                    if (dueSoonExpanded) {
+                                    PulseExpandableContent(visible = dueSoonExpanded) {
                                         dueSoonCredits.forEach { c ->
                                             PulseInsetDivider(start = 40.dp)
                                             val lvl = if (c.isOverdue || c.daysUntilRepay <= 3) LedgerSeverity.Critical else LedgerSeverity.Watch
@@ -1090,8 +1159,21 @@ fun SubscriptionsTab(
                     }
                 }
 
-                // 1. 下滑区顶部：细分隔标题 + 筛选胶囊行（全圆角 32dp，支持横向轻滑）
+                // 1. 下滑区顶部：细分隔标题 + iOS 弹簧滑动筛选胶囊行（保持横向可滑，选中底块按弹簧平滑跟随）
                 item(key = "filter_pills") {
+                    val density = LocalDensity.current
+                    val pillBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+                    val activeBounds = pillBounds[filterMode]
+                    val thumbX by animateFloatAsState(
+                        targetValue = activeBounds?.first ?: 0f,
+                        animationSpec = PulseMotion.snappySpring(),
+                        label = "subs_filter_thumb_x"
+                    )
+                    val thumbW by animateFloatAsState(
+                        targetValue = activeBounds?.second ?: 0f,
+                        animationSpec = PulseMotion.snappySpring(),
+                        label = "subs_filter_thumb_w"
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1107,55 +1189,86 @@ fun SubscriptionsTab(
                             Text("分类与清单", style = PulseType.caption, color = sem.faint)
                             HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.75.dp, color = sem.divider)
                         }
-                        Row(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .horizontalScroll(rememberScrollState())
                         ) {
-                            val tabs = listOf(
-                                "全部" to null,
-                                "白条·月付" to creditBills.size,
-                                "朋友借账" to friendLoans.size,
-                                "话费" to phonePlans.size,
-                                "会员" to subscriptions.size
-                            )
-                            tabs.forEachIndexed { idx, (lbl, cnt) ->
-                                val active = filterMode == idx
-                                Box(
-                                    modifier = Modifier
-                                        .height(32.dp)
-                                        .clip(CircleShape)
-                                        .background(if (active) sem.inverseBg else sem.cardBg)
-                                        .border(
-                                            width = if (active) 0.dp else 0.75.dp,
-                                            color = if (active) Color.Transparent else sem.border,
-                                            shape = CircleShape
-                                        )
-                                        .clickable { filterMode = idx }
-                                        .padding(horizontal = 11.dp),
-                                    contentAlignment = Alignment.Center
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(sem.subCardBg)
+                                    .padding(3.dp)
+                            ) {
+                                if (activeBounds != null && thumbW > 1f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .offset { IntOffset(thumbX.roundToInt(), 0) }
+                                            .width(with(density) { thumbW.toDp() })
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(sem.cardBg)
+                                            .border(0.5.dp, sem.border.copy(alpha = 0.7f), RoundedCornerShape(9.dp))
+                                    )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = lbl,
-                                            style = PulseType.tab,
-                                            color = if (active) sem.onInverse else sem.textPrimary,
-                                            maxLines = 1,
-                                            softWrap = false
+                                    val tabs = listOf(
+                                        "全部" to null,
+                                        "白条·月付" to creditBills.size,
+                                        "朋友借账" to friendLoans.size,
+                                        "话费" to phonePlans.size,
+                                        "会员" to subscriptions.size
+                                    )
+                                    tabs.forEachIndexed { idx, (lbl, cnt) ->
+                                        val active = filterMode == idx
+                                        val labelColor by animateColorAsState(
+                                            targetValue = if (active) sem.textPrimary else sem.textMuted,
+                                            animationSpec = tween(durationMillis = 170),
+                                            label = "subs_filter_fg_$idx"
                                         )
-                                        if (cnt != null) {
-                                            Text(
-                                                text = "$cnt",
-                                                style = PulseType.caption,
-                                                color = if (active) sem.onInverse.copy(alpha = 0.75f) else sem.textMuted,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
+                                        Box(
+                                            modifier = Modifier
+                                                .height(30.dp)
+                                                .onGloballyPositioned { coords ->
+                                                    val x = coords.positionInParent().x
+                                                    val w = coords.size.width.toFloat()
+                                                    val prev = pillBounds[idx]
+                                                    if (prev == null || abs(prev.first - x) > 0.5f || abs(prev.second - w) > 0.5f) {
+                                                        pillBounds[idx] = x to w
+                                                    }
+                                                }
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null
+                                                ) { filterMode = idx }
+                                                .padding(horizontal = 11.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = lbl,
+                                                    style = PulseType.tab,
+                                                    color = labelColor,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                                if (cnt != null) {
+                                                    Text(
+                                                        text = "$cnt",
+                                                        style = PulseType.caption,
+                                                        color = if (active) sem.accent else sem.textMuted,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1164,212 +1277,223 @@ fun SubscriptionsTab(
                     }
                 }
 
-        // 4. 白条与信用账单区块
-        if (filterMode == 0 || filterMode == 1) {
-            item(key = "credit_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulseSectionHeader(
-                        title = "白条与信用账单",
-                        kind = LedgerKind.Owed,
-                        count = creditBills.size,
-                        action = "添加账单",
-                        onAction = { creditDraftDialog = CreditBillDraft(owner = selectedOwner) }
-                    )
-                    if (creditBills.isEmpty()) {
-                        PulseGroupedSurface(modifier = Modifier.clickable { creditDraftDialog = CreditBillDraft(owner = selectedOwner) }) {
-                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                                Text("暂未添加京东白条、抖音月付等信用账单，点击添加", style = PulseType.meta, color = sem.textMuted)
-                            }
-                        }
-                    } else {
-                        creditBills.forEach { bill ->
-                            CreditBillCard(
-                                bill = bill,
-                                onPayClick = { payingCreditBill = bill to null },
-                                onEditClick = {
-                                    creditDraftDialog = CreditBillDraft(
-                                        editingId = bill.id,
-                                        name = bill.name,
-                                        provider = bill.provider,
-                                        repayDay = bill.repayDay,
-                                        autoRepay = bill.autoRepay,
-                                        repayAccount = bill.repayAccount,
-                                        creditLimitCents = bill.creditLimitCents,
-                                        availableLimitCents = bill.availableLimitCents,
-                                        monthlyBills = bill.monthlyBills,
-                                        remindDaysBefore = bill.remindDaysBefore,
-                                        category = bill.category,
-                                        owner = bill.owner,
-                                        note = bill.note
+                // 2. 筛选结果区（固定单槽 + 最小视口托底高度，彻底杜绝下滑后切白条/借账/话费/会员时的列表跳变！）
+                item(key = "subs_filtered_content") {
+                    AnimatedContent(
+                        targetState = filterMode,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = (viewportHeight - 142.dp).coerceAtLeast(320.dp)),
+                        transitionSpec = {
+                            PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.08f)
+                        },
+                        label = "subs_filter_content"
+                    ) { activeFilter ->
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(20.dp)
+                        ) {
+                            // 白条与信用账单区块
+                            if (activeFilter == 0 || activeFilter == 1) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PulseSectionHeader(
+                                        title = "白条与信用账单",
+                                        kind = LedgerKind.Owed,
+                                        count = creditBills.size,
+                                        action = "添加账单",
+                                        onAction = { creditDraftDialog = CreditBillDraft(owner = selectedOwner) }
                                     )
-                                },
-                                onDeleteClick = { deletingCreditBill = bill }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4.5 朋友借账区块（单期待还，卡片内直接切换「未还 / 已还」）
-        if (filterMode == 0 || filterMode == 2) {
-            item(key = "friend_loan_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulseSectionHeader(
-                        title = if (unpaidFriendLoanCount > 0) "朋友借账（$unpaidFriendLoanCount 笔未还）" else "朋友借账",
-                        kind = LedgerKind.Owed,
-                        count = sortedFriendLoans.size,
-                        action = "记一笔",
-                        onAction = { friendLoanDraftDialog = FriendLoanDraft(owner = selectedOwner) }
-                    )
-                    if (sortedFriendLoans.isEmpty()) {
-                        PulseGroupedSurface(modifier = Modifier.clickable { friendLoanDraftDialog = FriendLoanDraft(owner = selectedOwner) }) {
-                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                                Text("暂无朋友借账记录，点击记一笔单期借账", style = PulseType.meta, color = sem.textMuted)
+                                    if (creditBills.isEmpty()) {
+                                        PulseGroupedSurface(modifier = Modifier.clickable { creditDraftDialog = CreditBillDraft(owner = selectedOwner) }) {
+                                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                                                Text("暂未添加京东白条、抖音月付等信用账单，点击添加", style = PulseType.meta, color = sem.textMuted)
+                                            }
+                                        }
+                                    } else {
+                                        creditBills.forEach { bill ->
+                                            CreditBillCard(
+                                                bill = bill,
+                                                onPayClick = { payingCreditBill = bill to null },
+                                                onEditClick = {
+                                                    creditDraftDialog = CreditBillDraft(
+                                                        editingId = bill.id,
+                                                        name = bill.name,
+                                                        provider = bill.provider,
+                                                        repayDay = bill.repayDay,
+                                                        autoRepay = bill.autoRepay,
+                                                        repayAccount = bill.repayAccount,
+                                                        creditLimitCents = bill.creditLimitCents,
+                                                        availableLimitCents = bill.availableLimitCents,
+                                                        monthlyBills = bill.monthlyBills,
+                                                        remindDaysBefore = bill.remindDaysBefore,
+                                                        category = bill.category,
+                                                        owner = bill.owner,
+                                                        note = bill.note
+                                                    )
+                                                },
+                                                onDeleteClick = { deletingCreditBill = bill }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    } else {
-                        sortedFriendLoans.forEach { loan ->
-                            FriendLoanCard(
-                                loan = loan,
-                                onRequestMarkPaid = { repayingFriendLoan = loan },
-                                onRevertUnpaid = { onSetFriendLoanStatus(loan.id, false, false) },
-                                onEditClick = {
-                                    friendLoanDraftDialog = FriendLoanDraft(
-                                        editingId = loan.id,
-                                        friendName = loan.friendName,
-                                        title = loan.title,
-                                        amountCents = loan.amountCents,
-                                        dueYm = loan.dueYm,
-                                        dueDate = loan.dueDate,
-                                        isPaid = loan.isPaid,
-                                        remindDaysBefore = loan.remindDaysBefore,
-                                        category = loan.category,
-                                        owner = loan.owner,
-                                        note = loan.note
+
+                            // 朋友借账区块（单期待还，卡片内直接切换「未还 / 已还」）
+                            if (activeFilter == 0 || activeFilter == 2) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PulseSectionHeader(
+                                        title = if (unpaidFriendLoanCount > 0) "朋友借账（$unpaidFriendLoanCount 笔未还）" else "朋友借账",
+                                        kind = LedgerKind.Owed,
+                                        count = sortedFriendLoans.size,
+                                        action = "记一笔",
+                                        onAction = { friendLoanDraftDialog = FriendLoanDraft(owner = selectedOwner) }
                                     )
-                                },
-                                onDeleteClick = { deletingFriendLoan = loan }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5. 电话费与套餐区块
-        if (filterMode == 0 || filterMode == 3) {
-            item(key = "phone_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulseSectionHeader(
-                        title = "电话费与套餐",
-                        kind = LedgerKind.Prepaid,
-                        count = phonePlans.size,
-                        action = "添加电话卡",
-                        onAction = { phoneDraftDialog = PhonePlanDraft(owner = selectedOwner) }
-                    )
-                    if (phonePlans.isEmpty()) {
-                        PulseGroupedSurface(modifier = Modifier.clickable { phoneDraftDialog = PhonePlanDraft(owner = selectedOwner) }) {
-                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                                Text("暂未添加电话卡，点击添加以追踪余额与续航期数", style = PulseType.meta, color = sem.textMuted)
+                                    if (sortedFriendLoans.isEmpty()) {
+                                        PulseGroupedSurface(modifier = Modifier.clickable { friendLoanDraftDialog = FriendLoanDraft(owner = selectedOwner) }) {
+                                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                                                Text("暂无朋友借账记录，点击记一笔单期借账", style = PulseType.meta, color = sem.textMuted)
+                                            }
+                                        }
+                                    } else {
+                                        sortedFriendLoans.forEach { loan ->
+                                            FriendLoanCard(
+                                                loan = loan,
+                                                onRequestMarkPaid = { repayingFriendLoan = loan },
+                                                onRevertUnpaid = { onSetFriendLoanStatus(loan.id, false, false) },
+                                                onEditClick = {
+                                                    friendLoanDraftDialog = FriendLoanDraft(
+                                                        editingId = loan.id,
+                                                        friendName = loan.friendName,
+                                                        title = loan.title,
+                                                        amountCents = loan.amountCents,
+                                                        dueYm = loan.dueYm,
+                                                        dueDate = loan.dueDate,
+                                                        isPaid = loan.isPaid,
+                                                        remindDaysBefore = loan.remindDaysBefore,
+                                                        category = loan.category,
+                                                        owner = loan.owner,
+                                                        note = loan.note
+                                                    )
+                                                },
+                                                onDeleteClick = { deletingFriendLoan = loan }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    } else {
-                        phonePlans.forEach { plan ->
-                            PhonePlanCard(
-                                plan = plan,
-                                onRechargeClick = { rechargingPhonePlan = plan },
-                                onEditClick = {
-                                    phoneDraftDialog = PhonePlanDraft(
-                                        editingId = plan.id,
-                                        name = plan.name,
-                                        carrier = plan.carrier,
-                                        phoneTail = plan.phoneTail,
-                                        planDescription = plan.planDescription,
-                                        monthlyFeeCents = plan.monthlyFeeCents,
-                                        rechargeAmountCents = plan.rechargeAmountCents,
-                                        balanceCents = plan.balanceCents,
-                                        billingDay = plan.billingDay,
-                                        deductMode = plan.deductMode,
-                                        lowBalanceThresholdCents = plan.lowBalanceThresholdCents,
-                                        remindDaysBefore = plan.remindDaysBefore,
-                                        category = plan.category,
-                                        owner = plan.owner,
-                                        note = plan.note
+
+                            // 电话费与套餐区块
+                            if (activeFilter == 0 || activeFilter == 3) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PulseSectionHeader(
+                                        title = "电话费与套餐",
+                                        kind = LedgerKind.Prepaid,
+                                        count = phonePlans.size,
+                                        action = "添加电话卡",
+                                        onAction = { phoneDraftDialog = PhonePlanDraft(owner = selectedOwner) }
                                     )
-                                },
-                                onDeleteClick = { deletingPhonePlan = plan }
-                            )
-                        }
-                    }
-                }
-            }
-        }
+                                    if (phonePlans.isEmpty()) {
+                                        PulseGroupedSurface(modifier = Modifier.clickable { phoneDraftDialog = PhonePlanDraft(owner = selectedOwner) }) {
+                                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                                                Text("暂未添加电话卡，点击添加以追踪余额与续航期数", style = PulseType.meta, color = sem.textMuted)
+                                            }
+                                        }
+                                    } else {
+                                        phonePlans.forEach { plan ->
+                                            PhonePlanCard(
+                                                plan = plan,
+                                                onRechargeClick = { rechargingPhonePlan = plan },
+                                                onEditClick = {
+                                                    phoneDraftDialog = PhonePlanDraft(
+                                                        editingId = plan.id,
+                                                        name = plan.name,
+                                                        carrier = plan.carrier,
+                                                        phoneTail = plan.phoneTail,
+                                                        planDescription = plan.planDescription,
+                                                        monthlyFeeCents = plan.monthlyFeeCents,
+                                                        rechargeAmountCents = plan.rechargeAmountCents,
+                                                        balanceCents = plan.balanceCents,
+                                                        billingDay = plan.billingDay,
+                                                        deductMode = plan.deductMode,
+                                                        lowBalanceThresholdCents = plan.lowBalanceThresholdCents,
+                                                        remindDaysBefore = plan.remindDaysBefore,
+                                                        category = plan.category,
+                                                        owner = plan.owner,
+                                                        note = plan.note
+                                                    )
+                                                },
+                                                onDeleteClick = { deletingPhonePlan = plan }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
-        // 6. 会员订阅（按剩余天数严格排序 + 40dp 剩余天数左列 + 68dp 内缩分割线）
-        if (filterMode == 0 || filterMode == 4) {
-            item(key = "subs_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulseSectionHeader(
-                        title = "会员订阅（按剩余天数排序）",
-                        kind = LedgerKind.Recurring,
-                        count = sortedSubs.size,
-                        action = "添加会员",
-                        onAction = { draftDialog = SubscriptionDraft(renewMode = "manual", planRenew = false) }
-                    )
-                    if (sortedSubs.isEmpty()) {
-                        PulseGroupedSurface {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text("暂未登记会员订阅", style = PulseType.rowTitle, color = sem.textSecondary)
-                                Text("点右上角「AI 识图」可直接识别会员截屏并估价", style = PulseType.meta, color = sem.textMuted)
-                            }
-                        }
-                    } else {
-                        PulseGroupedSurface {
-                            sortedSubs.forEachIndexed { idx, sub ->
-                                if (idx > 0) PulseInsetDivider(start = 68.dp)
-                                SubscriptionCompactRow(
-                                    sub = sub,
-                                    expanded = expandedSubId == sub.id,
-                                    onToggleExpand = {
-                                        expandedSubId = if (expandedSubId == sub.id) null else sub.id
-                                    },
-                                    onClickEdit = {
-                                        draftDialog = SubscriptionDraft(
-                                            editingId = sub.id,
-                                            name = sub.name,
-                                            amountCents = sub.amountCents,
-                                            priceEstimated = sub.priceEstimated,
-                                            priceSource = sub.priceSource,
-                                            billingCycle = sub.billingCycle,
-                                            expireDate = sub.expireDate,
-                                            renewMode = sub.renewMode,
-                                            renewModeNeedsChoice = false,
-                                            planRenew = sub.planRenew,
-                                            remindDaysBefore = sub.remindDaysBefore,
-                                            category = sub.category,
-                                            owner = sub.owner,
-                                            note = sub.note
-                                        )
-                                    },
-                                    onClickRenew = { renewingSub = sub },
-                                    onSwitchRenewMode = { newMode ->
-                                        onSwitchRenewMode(sub.id, newMode, newMode == "auto")
-                                    },
-                                    onTogglePlanRenew = { plan -> onTogglePlanRenew(sub.id, plan) }
-                                )
+                            // 会员订阅（按剩余天数严格排序 + 40dp 剩余天数左列 + 68dp 内缩分割线）
+                            if (activeFilter == 0 || activeFilter == 4) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PulseSectionHeader(
+                                        title = "会员订阅（按剩余天数排序）",
+                                        kind = LedgerKind.Recurring,
+                                        count = sortedSubs.size,
+                                        action = "添加会员",
+                                        onAction = { draftDialog = SubscriptionDraft(renewMode = "manual", planRenew = false) }
+                                    )
+                                    if (sortedSubs.isEmpty()) {
+                                        PulseGroupedSurface {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(24.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text("暂未登记会员订阅", style = PulseType.rowTitle, color = sem.textSecondary)
+                                                Text("点右上角「AI 识图」可直接识别会员截屏并估价", style = PulseType.meta, color = sem.textMuted)
+                                            }
+                                        }
+                                    } else {
+                                        PulseGroupedSurface {
+                                            sortedSubs.forEachIndexed { idx, sub ->
+                                                if (idx > 0) PulseInsetDivider(start = 68.dp)
+                                                SubscriptionCompactRow(
+                                                    sub = sub,
+                                                    expanded = expandedSubId == sub.id,
+                                                    onToggleExpand = {
+                                                        expandedSubId = if (expandedSubId == sub.id) null else sub.id
+                                                    },
+                                                    onClickEdit = {
+                                                        draftDialog = SubscriptionDraft(
+                                                            editingId = sub.id,
+                                                            name = sub.name,
+                                                            amountCents = sub.amountCents,
+                                                            priceEstimated = sub.priceEstimated,
+                                                            priceSource = sub.priceSource,
+                                                            billingCycle = sub.billingCycle,
+                                                            expireDate = sub.expireDate,
+                                                            renewMode = sub.renewMode,
+                                                            renewModeNeedsChoice = false,
+                                                            planRenew = sub.planRenew,
+                                                            remindDaysBefore = sub.remindDaysBefore,
+                                                            category = sub.category,
+                                                            owner = sub.owner,
+                                                            note = sub.note
+                                                        )
+                                                    },
+                                                    onClickRenew = { renewingSub = sub },
+                                                    onSwitchRenewMode = { newMode ->
+                                                        onSwitchRenewMode(sub.id, newMode, newMode == "auto")
+                                                    },
+                                                    onTogglePlanRenew = { plan -> onTogglePlanRenew(sub.id, plan) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
             }
         }
     }
@@ -1406,21 +1530,43 @@ fun SubscriptionsTab(
         )
     }
 
+    // DeepSeek 会员识图醒目动态加载弹窗
+    loadingMessage?.let { msg ->
+        DeepSeekLoadingDialog(
+            title = "DeepSeek 正在识别会员截图",
+            stageDetail = msg,
+            activeStepIndex = scanStepIndex,
+            steps = listOf("本机离线 OCR 扫字", "DeepSeek Flash 视觉分析与联网核价", "生成会员续费草稿"),
+            engineBadge = "DeepSeek Flash",
+            onCancel = {
+                scanJob?.cancel()
+                scanJob = null
+                loadingMessage = null
+            }
+        )
+    }
+
     // 会员新增 / 编辑确认弹窗
     draftDialog?.let { initial ->
         SubscriptionEditorDialog(
             prefs = prefs,
             initial = initial,
             custodyName = custodyName,
-            onDismiss = { draftDialog = null },
+            headerBanner = draftDialogBanner,
+            onDismiss = {
+                draftDialog = null
+                draftDialogBanner = null
+            },
             onDelete = initial.editingId?.let { id ->
                 {
                     draftDialog = null
+                    draftDialogBanner = null
                     onDeleteSubscription(id)
                 }
             },
             onSave = { finalDraft ->
                 draftDialog = null
+                draftDialogBanner = null
                 if (finalDraft.editingId != null) {
                     onUpdateSubscription(finalDraft.editingId, finalDraft)
                 } else {
@@ -1753,8 +1899,8 @@ private fun SubscriptionCompactRow(
             }
         }
 
-        // 点击展开的操作行（内缩 68dp 对齐正文）
-        if (expanded) {
+        // 点击展开的操作行（苹果临界弹簧展开，内缩 68dp 对齐正文）
+        PulseExpandableContent(visible = expanded) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2191,6 +2337,7 @@ private fun SubscriptionEditorDialog(
     prefs: Prefs,
     initial: SubscriptionDraft,
     custodyName: String,
+    headerBanner: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
     onDelete: (() -> Unit)?,
     onSave: (SubscriptionDraft) -> Unit
@@ -2199,24 +2346,24 @@ private fun SubscriptionEditorDialog(
     val scope = rememberCoroutineScope()
     val sem = LocalLedgerColors.current
 
-    var name by remember { mutableStateOf(initial.name) }
-    var amountText by remember {
+    var name by remember(initial) { mutableStateOf(initial.name) }
+    var amountText by remember(initial) {
         mutableStateOf(
             if (initial.amountCents > 0L) String.format(Locale.US, "%.2f", initial.amountCents / 100.0) else ""
         )
     }
-    var priceEstimated by remember { mutableStateOf(initial.priceEstimated) }
-    var priceSource by remember { mutableStateOf(initial.priceSource) }
+    var priceEstimated by remember(initial) { mutableStateOf(initial.priceEstimated) }
+    var priceSource by remember(initial) { mutableStateOf(initial.priceSource) }
     var isFetchingPrice by remember { mutableStateOf(false) }
 
-    var expireDate by remember { mutableStateOf(initial.expireDate) }
-    var billingCycle by remember { mutableStateOf(initial.billingCycle) }
-    var renewMode by remember { mutableStateOf(initial.renewMode) }
-    var planRenew by remember { mutableStateOf(initial.planRenew) }
-    var remindDaysText by remember { mutableStateOf(initial.remindDaysBefore.toString()) }
-    var category by remember { mutableStateOf(initial.category) }
-    var owner by remember { mutableStateOf(initial.owner) }
-    var note by remember { mutableStateOf(initial.note) }
+    var expireDate by remember(initial) { mutableStateOf(initial.expireDate) }
+    var billingCycle by remember(initial) { mutableStateOf(initial.billingCycle) }
+    var renewMode by remember(initial) { mutableStateOf(initial.renewMode) }
+    var planRenew by remember(initial) { mutableStateOf(initial.planRenew) }
+    var remindDaysText by remember(initial) { mutableStateOf(initial.remindDaysBefore.toString()) }
+    var category by remember(initial) { mutableStateOf(initial.category) }
+    var owner by remember(initial) { mutableStateOf(initial.owner) }
+    var note by remember(initial) { mutableStateOf(initial.note) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2234,7 +2381,8 @@ private fun SubscriptionEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (initial.recognizedBy.isNotBlank()) {
+                headerBanner?.invoke()
+                if (headerBanner == null && initial.recognizedBy.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2496,44 +2644,4 @@ private fun SubscriptionEditorDialog(
             }
         }
     )
-}
-
-private suspend fun runLocalOcrSuspend(context: Context, uri: Uri): List<String> =
-    suspendCancellableCoroutine { cont ->
-        try {
-            val image = InputImage.fromFilePath(context, uri)
-            val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-            recognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    val lines = visionText.textBlocks.flatMap { b -> b.lines.map { it.text } }
-                    if (cont.isActive) cont.resume(lines)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-        } catch (_: Exception) {
-            if (cont.isActive) cont.resume(emptyList())
-        }
-    }
-
-private fun encodeUriToCompressedBase64(context: Context, uri: Uri): String {
-    return try {
-        val resolver = context.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-        var sample = 1
-        while (maxSide / (sample * 2) >= 1280) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-            ?: return ""
-        val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-        bmp.recycle()
-        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-    } catch (_: Exception) {
-        ""
-    }
 }

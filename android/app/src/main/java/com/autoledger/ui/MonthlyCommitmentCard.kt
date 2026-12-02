@@ -414,16 +414,15 @@ fun MonthlyCommitmentSummaryCard(
                     style = PulseType.tab,
                     color = sem.accent
                 )
-                Icon(
-                    imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                    contentDescription = null,
+                PulseRotatingChevron(
+                    expanded = expanded,
                     tint = sem.accent,
-                    modifier = Modifier.size(18.dp)
+                    size = 18.dp
                 )
             }
         }
 
-        if (expanded && summary.items.isNotEmpty()) {
+        PulseExpandableContent(visible = expanded && summary.items.isNotEmpty()) {
             summary.items.forEach { item ->
                 PulseInsetDivider(start = 40.dp)
                 MonthlyCommitmentItemRow(item = item, onClick = { onClickItem(item) })

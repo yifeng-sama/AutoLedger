@@ -178,8 +178,8 @@ fun HomePickupCodesCard(
                 )
             }
 
-            // 展开后的「已取」记录（支持随时切回「未取」防误点，也可一键清空）
-            if (showPickedList && picked.isNotEmpty()) {
+            // 展开后的「已取」记录（苹果临界弹簧展开，支持随时切回「未取」防误点，也可一键清空）
+            PulseExpandableContent(visible = showPickedList && picked.isNotEmpty()) {
                 PulseInsetDivider(start = 14.dp)
                 Row(
                     modifier = Modifier
@@ -410,25 +410,31 @@ fun PickupCodeDetailDialog(
 
 @Composable
 fun PickupCodeAddDialog(
+    initialCode: String = "",
+    initialStation: String = "",
+    initialCarrier: String = "",
+    initialRawText: String = "",
+    headerBanner: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
     onConfirm: (code: String, station: String, carrier: String, rawText: String, note: String) -> Unit
 ) {
     val context = LocalContext.current
     val sem = LocalLedgerColors.current
-    var smsPaste by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
-    var station by remember { mutableStateOf("") }
-    var carrier by remember { mutableStateOf("") }
+    var smsPaste by remember(initialRawText) { mutableStateOf(initialRawText) }
+    var code by remember(initialCode) { mutableStateOf(initialCode) }
+    var station by remember(initialStation) { mutableStateOf(initialStation) }
+    var carrier by remember(initialCarrier) { mutableStateOf(initialCarrier) }
     var note by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("手动记录取件码", style = PulseType.titleSmall) },
+        title = { Text(if (initialCode.isNotBlank()) "确认截图取件码" else "手动记录取件码", style = PulseType.titleSmall) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                headerBanner?.invoke()
                 OutlinedTextField(
                     value = smsPaste,
                     onValueChange = { smsPaste = it },

@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.autoledger.data.ServerTransactionItem
 import com.autoledger.parser.LocalClassifier
+import com.autoledger.parser.SmartTransactionDraft
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -43,7 +44,10 @@ data class ManualEntryResult(
     val paymentMethod: String,
     val reimburseStatus: String,
     val reimburseAmountCents: Long,
-    val reimburseNote: String
+    val reimburseNote: String,
+    val occurredAtMs: Long = 0L,
+    val channel: String = "manual",
+    val merchant: String = ""
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -51,17 +55,45 @@ data class ManualEntryResult(
 fun ManualAddDialog(
     defaultMode: String = "me_expense", // me_expense | me_income | custody_expense | custody_deposit | custody_withdraw
     custodyName: String = "亲属卡/代管",
+    prefill: SmartTransactionDraft? = null,
+    headerBanner: (@Composable () -> Unit)? = null,
     onOpenHistoryImport: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSubmit: (ManualEntryResult) -> Unit
 ) {
     val sem = LocalLedgerColors.current
-    var mode by remember { mutableStateOf(defaultMode) }
-    var amountText by remember { mutableStateOf("") }
-    var purpose by remember {
-        mutableStateOf(if (defaultMode == "custody_deposit") "存入代管小金库" else "")
+    var mode by remember(prefill, defaultMode) {
+        mutableStateOf(
+            when {
+                prefill != null && prefill.direction == "income" -> "me_income"
+                prefill != null -> "me_expense"
+                else -> defaultMode
+            }
+        )
     }
-    var category by remember { mutableStateOf("餐饮") }
+    var amountText by remember(prefill) {
+        mutableStateOf(
+            if (prefill != null && prefill.amountCents > 0L) {
+                String.format(Locale.US, "%.2f", prefill.amountCents / 100.0)
+            } else {
+                ""
+            }
+        )
+    }
+    var purpose by remember(prefill, defaultMode) {
+        mutableStateOf(
+            when {
+                prefill != null -> prefill.purpose.ifBlank { prefill.merchant }
+                defaultMode == "custody_deposit" -> "存入代管小金库"
+                else -> ""
+            }
+        )
+    }
+    var category by remember(prefill) {
+        mutableStateOf(
+            prefill?.category?.takeIf { it.isNotBlank() && it != "收入" } ?: "餐饮"
+        )
+    }
     var markReimburse by remember { mutableStateOf(false) }
     var reimburseAmtText by remember { mutableStateOf("") }
     var reimburseNote by remember { mutableStateOf("") }
@@ -79,7 +111,7 @@ fun ManualAddDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                "手动记一笔",
+                if (prefill != null) "确认截图识别账单" else "手动记一笔",
                 fontSize = 17.sp,
                 maxLines = 1,
                 softWrap = false,
@@ -91,6 +123,14 @@ fun ManualAddDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                headerBanner?.invoke()
+                if (prefill != null && (prefill.paymentMethod.isNotBlank() || prefill.occurredTime.isNotBlank())) {
+                    val infoLine = buildList {
+                        if (prefill.paymentMethod.isNotBlank()) add("支付方式：${prefill.paymentMethod}")
+                        if (prefill.occurredTime.isNotBlank()) add("时间：${prefill.occurredTime}")
+                    }.joinToString(" · ")
+                    Text(infoLine, style = PulseType.caption, color = sem.textMuted)
+                }
                 if (onOpenHistoryImport != null) {
                     OutlinedButton(
                         onClick = onOpenHistoryImport,
@@ -215,7 +255,7 @@ fun ManualAddDialog(
                     "custody_deposit" -> "代管存入"
                     "custody_withdraw" -> "代管取回"
                     "custody_expense" -> "$custodyName · 手动"
-                    else -> "手机手动记账"
+                    else -> prefill?.paymentMethod?.takeIf { it.isNotBlank() } ?: "手机手动记账"
                 }
                 val rStatus = if (mode == "me_expense" && markReimburse) "pending" else "none"
                 val rCents = if (rStatus == "pending") {
@@ -229,6 +269,7 @@ fun ManualAddDialog(
                     else -> category
                 }
                 val defaultPurpose = if (mode == "me_income") "收入" else finalCategory
+                val finalPurpose = purpose.trim().ifBlank { defaultPurpose }
                 onSubmit(
                     ManualEntryResult(
                         amountCents = cents,
@@ -236,11 +277,14 @@ fun ManualAddDialog(
                         owner = owner,
                         txKind = txKind,
                         category = finalCategory,
-                        purpose = purpose.trim().ifBlank { defaultPurpose },
+                        purpose = finalPurpose,
                         paymentMethod = pm,
                         reimburseStatus = rStatus,
                         reimburseAmountCents = rCents,
-                        reimburseNote = reimburseNote.trim()
+                        reimburseNote = reimburseNote.trim(),
+                        occurredAtMs = prefill?.occurredAtMs ?: 0L,
+                        channel = prefill?.channel?.takeIf { it.isNotBlank() } ?: "manual",
+                        merchant = prefill?.merchant?.takeIf { it.isNotBlank() } ?: finalPurpose
                     )
                 )
             }) { Text("保存", maxLines = 1, softWrap = false) }

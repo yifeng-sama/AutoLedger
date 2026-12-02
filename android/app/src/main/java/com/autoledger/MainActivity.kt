@@ -7,11 +7,23 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -66,6 +78,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -95,6 +108,13 @@ import com.autoledger.data.ServerTransactionItem
 import com.autoledger.data.SubscriptionItem
 import com.autoledger.data.SyncState
 import com.autoledger.notification.LedgerNotificationHelper
+import com.autoledger.parser.PickupCodeParser
+import com.autoledger.parser.SmartPickupDraft
+import com.autoledger.parser.SmartScreenshotClassifier
+import com.autoledger.parser.SmartScreenshotResult
+import com.autoledger.parser.SmartScreenshotScene
+import com.autoledger.parser.SmartTransactionDraft
+import com.autoledger.parser.SubscriptionOcrParser
 import com.autoledger.service.OtpArrivalWatcher
 import com.autoledger.service.PickupCodePipeline
 import com.autoledger.service.SmsInboxObserver
@@ -109,26 +129,49 @@ import com.autoledger.ui.LedgerIcons
 import com.autoledger.ui.LocalLedgerColors
 import com.autoledger.ui.ManualAddDialog
 import com.autoledger.ui.MonthlyHomeTab
+import com.autoledger.ui.MultiPickupCodeConfirmDialog
 import com.autoledger.ui.OtpVaultDialog
 import com.autoledger.ui.PersonalBalanceDialog
 import com.autoledger.ui.PickupCodeAddDialog
 import com.autoledger.ui.PickupCodeDetailDialog
+import com.autoledger.ui.PulseMotion
+import com.autoledger.ui.PulseRotatingChevron
 import com.autoledger.ui.PulseType
+import com.autoledger.ui.ScreenshotMorphOverlay
+import com.autoledger.ui.ScreenshotMorphSlotSpacer
+import com.autoledger.ui.ScreenshotMorphStage
+import com.autoledger.ui.ScreenshotMorphState
 import com.autoledger.ui.SettingsAndSystemTab
+import com.autoledger.ui.SmartSceneSwitchBar
+import com.autoledger.ui.SubscriptionDraft
 import com.autoledger.ui.SubscriptionsTab
+import com.autoledger.ui.defaultSubscriptionExpireDate
+import com.autoledger.ui.encodeImageUriToCompressedBase64
 import com.autoledger.ui.fmtCents
 import com.autoledger.ui.formatYmLabel
+import com.autoledger.ui.recognizeScreenshotVisualLines
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
 
+private data class SharedScreenshotSession(
+    val uri: Uri,
+    val ocrLines: List<String>,
+    val imageBase64: String,
+    val lastResult: SmartScreenshotResult
+)
+
 class MainActivity : ComponentActivity() {
 
-    private var incomingSharedImageUri by mutableStateOf<Uri?>(null)
+    private var incomingSharedImageUris by mutableStateOf<List<Uri>>(emptyList())
     private var requestedTabIndex by mutableStateOf<Int?>(null)
     private var requestedOpenOtpVault by mutableStateOf(false)
 
@@ -164,8 +207,8 @@ class MainActivity : ComponentActivity() {
                         hideAmounts = it
                         prefs.hideAmounts = it
                     },
-                    incomingSharedImageUri = incomingSharedImageUri,
-                    onConsumeSharedImage = { incomingSharedImageUri = null },
+                    incomingSharedImageUris = incomingSharedImageUris,
+                    onConsumeSharedImages = { incomingSharedImageUris = emptyList() },
                     requestedTabIndex = requestedTabIndex,
                     onConsumeRequestedTab = { requestedTabIndex = null },
                     requestedOpenOtpVault = requestedOpenOtpVault,
@@ -191,8 +234,19 @@ class MainActivity : ComponentActivity() {
                 intent.getParcelableExtra(Intent.EXTRA_STREAM)
             }
             if (uri != null) {
-                incomingSharedImageUri = uri
-                requestedTabIndex = 2
+                incomingSharedImageUris = listOf(uri)
+            }
+            return
+        }
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE && intent.type?.startsWith("image/") == true) {
+            val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+            }
+            if (uris.isNotEmpty()) {
+                incomingSharedImageUris = uris.take(25)
             }
             return
         }
@@ -215,8 +269,8 @@ fun AutoLedgerMainScreen(
     onChangeThemeMode: (String) -> Unit,
     onChangeAccentTheme: (String) -> Unit,
     onChangeHideAmounts: (Boolean) -> Unit,
-    incomingSharedImageUri: Uri?,
-    onConsumeSharedImage: () -> Unit,
+    incomingSharedImageUris: List<Uri>,
+    onConsumeSharedImages: () -> Unit,
     requestedTabIndex: Int?,
     onConsumeRequestedTab: () -> Unit,
     requestedOpenOtpVault: Boolean,
@@ -259,13 +313,439 @@ fun AutoLedgerMainScreen(
     var subAddTrigger by remember { mutableIntStateOf(0) }
 
     var showManualAddMode by remember { mutableStateOf<String?>(null) }
+    var smartManualPrefill by remember { mutableStateOf<SmartTransactionDraft?>(null) }
+    var smartManualBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showMyBalanceDialog by remember { mutableStateOf(false) }
     var showHistoryImportDialog by remember { mutableStateOf(false) }
+    var historyImportInitialUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var historyImportAutoStart by remember { mutableStateOf(false) }
+    var historyImportPreOcr by remember { mutableStateOf<Map<Int, List<String>>>(emptyMap()) }
+    var historyImportBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
+    var smartPickupPrefill by remember { mutableStateOf<SmartPickupDraft?>(null) }
+    var smartPickupBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
+    var multiPickupCandidates by remember { mutableStateOf<List<SmartPickupDraft>>(emptyList()) }
+    var multiPickupBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
+    var incomingSubDraft by remember { mutableStateOf<SubscriptionDraft?>(null) }
+    var incomingSubBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
+
+    // 全局非阻塞截图上传卡片 -> 顶部横条扫描 -> 绿线成圆打勾 -> 三段收尾动效状态
+    var morphState by remember { mutableStateOf(ScreenshotMorphState()) }
+    var smartScanJob by remember { mutableStateOf<Job?>(null) }
+
+    fun cancelMorphScan() {
+        smartScanJob?.cancel()
+        smartScanJob = null
+        val cur = morphState
+        if (cur.stage == ScreenshotMorphStage.IDLE) return
+        scope.launch {
+            morphState = cur.copy(stage = ScreenshotMorphStage.EXIT_BAR)
+            delay(310L)
+            delay(40L)
+            morphState = cur.copy(stage = ScreenshotMorphStage.COLLAPSE_SPACER)
+            delay(320L)
+            morphState = ScreenshotMorphState()
+        }
+    }
+
+    suspend fun completeMorphAndReveal(
+        scanId: Long,
+        doneTitle: String,
+        doneSubtitle: String,
+        onReveal: () -> Unit
+    ) {
+        if (morphState.id != scanId) return
+        // 确保先停留在横条态再展开绿线成圆动画
+        if (morphState.stage == ScreenshotMorphStage.CARD_UPLOAD) {
+            morphState = morphState.copy(stage = ScreenshotMorphStage.BAR_SCANNING)
+            delay(380L)
+        }
+        if (morphState.id != scanId) return
+        // 幕 4：Apple Pay 绿线卷圆打勾轻弹
+        morphState = morphState.copy(
+            stage = ScreenshotMorphStage.SUCCESS,
+            doneTitle = doneTitle,
+            doneSubtitle = doneSubtitle
+        )
+        delay(1120L)
+        if (morphState.id != scanId) return
+        // 幕 5a：横条先独自上滑退进 TopAppBar 背后（让位槽锁死不重叠）
+        morphState = morphState.copy(stage = ScreenshotMorphStage.EXIT_BAR)
+        delay(320L)
+        delay(40L)
+        if (morphState.id != scanId) return
+        // 幕 5b：横条彻底消失后，主页面弹簧平滑上移归位
+        morphState = morphState.copy(stage = ScreenshotMorphStage.COLLAPSE_SPACER)
+        delay(330L)
+        if (morphState.id != scanId) return
+        // 幕 5c：主页面完全落定后，最后弹出底部/结果确认卡片
+        morphState = ScreenshotMorphState()
+        onReveal()
+    }
+
+    fun buildSmartDoneSummary(res: SmartScreenshotResult): Pair<String, String> = when (res.scene) {
+        SmartScreenshotScene.SUBSCRIPTION -> {
+            val s = res.subscription
+            val name = s?.name?.ifBlank { "会员订阅" } ?: "会员订阅"
+            val price = if ((s?.amountCents ?: 0L) > 0L) " · ¥${fmtCents(s!!.amountCents)}" else ""
+            val exp = s?.expireDate?.takeIf { it.isNotBlank() }?.let { " · $it 到期" } ?: ""
+            "识别成功 · 会员订阅" to "$name$exp$price"
+        }
+        SmartScreenshotScene.LEDGER_BILLS -> {
+            "识别成功 · 多笔账本明细" to "即将进入批量解析与去重比对"
+        }
+        SmartScreenshotScene.PICKUP_SMS -> {
+            val n = res.pickupCodes.size
+            val preview = res.pickupCodes.take(2).joinToString("、") { it.code }
+            "识别成功 · 快递取件码" to if (n > 0) "发现 $n 个包裹：$preview" else "已提取取件信息"
+        }
+        SmartScreenshotScene.SINGLE_TX -> {
+            val t = res.transaction
+            val m = t?.merchant?.ifBlank { "单笔交易" } ?: "单笔交易"
+            val a = if ((t?.amountCents ?: 0L) > 0L) " ¥${fmtCents(t!!.amountCents)}" else ""
+            "识别成功 · 动账记录" to "$m$a"
+        }
+    }
+
     var editingTx by remember { mutableStateOf<ServerTransactionItem?>(null) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var notifyAppUpdate by remember { mutableStateOf(prefs.notifyAppUpdate) }
+
+    fun clearAllSmartResultDialogs() {
+        showManualAddMode = null
+        smartManualPrefill = null
+        smartManualBanner = null
+        showAddPickupDialog = false
+        smartPickupPrefill = null
+        smartPickupBanner = null
+        multiPickupCandidates = emptyList()
+        multiPickupBanner = null
+        showHistoryImportDialog = false
+        historyImportInitialUris = emptyList()
+        historyImportAutoStart = false
+        historyImportPreOcr = emptyMap()
+        historyImportBanner = null
+        incomingSubDraft = null
+        incomingSubBanner = null
+    }
+
+    fun toSubscriptionDraft(
+        parsed: com.autoledger.data.ParsedScreenshotResult?,
+        ocrLines: List<String>
+    ): SubscriptionDraft {
+        if (parsed != null) {
+            val hintIsAuto = parsed.renewModeHint == "auto"
+            val needsChoice = parsed.renewModeHint == "unknown"
+            return SubscriptionDraft(
+                name = parsed.name,
+                amountCents = parsed.amountCents,
+                priceEstimated = parsed.priceEstimated,
+                priceSource = parsed.priceSource,
+                billingCycle = parsed.billingCycle,
+                expireDate = parsed.expireDate.ifBlank { defaultSubscriptionExpireDate() },
+                renewMode = if (hintIsAuto) "auto" else "manual",
+                renewModeNeedsChoice = needsChoice,
+                planRenew = hintIsAuto,
+                remindDaysBefore = 5,
+                category = parsed.category,
+                owner = selectedOwner,
+                note = parsed.note,
+                recognizedBy = parsed.recognizedBy,
+                ocrPreview = ocrLines.take(6).joinToString(" | ").take(180)
+            )
+        }
+        val local = SubscriptionOcrParser.parse(ocrLines)
+        val hintIsAuto = local.renewModeHint == "auto"
+        return SubscriptionDraft(
+            name = local.name,
+            amountCents = local.amountCents,
+            priceEstimated = local.priceEstimated,
+            priceSource = local.priceSource,
+            billingCycle = local.billingCycle,
+            expireDate = local.expireDate,
+            renewMode = if (hintIsAuto) "auto" else "manual",
+            renewModeNeedsChoice = local.renewModeHint == "unknown",
+            planRenew = hintIsAuto,
+            remindDaysBefore = 5,
+            category = local.category,
+            owner = selectedOwner,
+            note = local.note,
+            recognizedBy = "本地离线 OCR",
+            ocrPreview = local.rawPreview
+        )
+    }
+
+    fun launchSubscriptionMorphScan(uri: Uri) {
+        smartScanJob?.cancel()
+        val scanId = System.currentTimeMillis()
+        morphState = ScreenshotMorphState(
+            id = scanId,
+            stage = ScreenshotMorphStage.CARD_UPLOAD,
+            imageUri = uri,
+            badge = "VIP",
+            title = "已收到会员截图 · 正在上传",
+            subtitle = "本机离线 OCR 扫字并准备上传..."
+        )
+        smartScanJob = scope.launch {
+            val morphTimer = launch {
+                delay(780L)
+                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.CARD_UPLOAD) {
+                    morphState = morphState.copy(
+                        stage = ScreenshotMorphStage.BAR_SCANNING,
+                        title = "DeepSeek 正在识别会员信息...",
+                        subtitle = "提取名称、到期日并核对参考价"
+                    )
+                }
+            }
+            try {
+                val ocrLines = withTimeoutOrNull(5000L) { recognizeScreenshotVisualLines(context, uri) }.orEmpty()
+                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.BAR_SCANNING) {
+                    morphState = morphState.copy(
+                        title = "DeepSeek 正在分析会员信息...",
+                        subtitle = "正在核对到期日与参考续费价"
+                    )
+                }
+                val base64Jpeg = withContext(Dispatchers.IO) { encodeImageUriToCompressedBase64(context, uri) }
+                val hybridRes = withContext(Dispatchers.IO) {
+                    if (base64Jpeg.isNotBlank() || ocrLines.isNotEmpty()) {
+                        backendClient.parseSubscriptionScreenshotHybrid(
+                            imageBase64 = base64Jpeg,
+                            mimeType = "image/jpeg",
+                            ocrLines = ocrLines
+                        )
+                    } else null
+                }
+                morphTimer.cancel()
+                val draft = toSubscriptionDraft(hybridRes, ocrLines)
+                val priceTxt = if (draft.amountCents > 0L) " · ¥${fmtCents(draft.amountCents)}" else ""
+                val doneSub = "${draft.name.ifBlank { "会员订阅" }} · ${draft.expireDate} 到期$priceTxt"
+                completeMorphAndReveal(
+                    scanId = scanId,
+                    doneTitle = "识别成功 · 会员订阅",
+                    doneSubtitle = doneSub
+                ) {
+                    incomingSubBanner = null
+                    incomingSubDraft = draft
+                }
+            } catch (_: CancellationException) {
+                morphTimer.cancel()
+            } catch (e: Exception) {
+                morphTimer.cancel()
+                cancelMorphScan()
+                Toast.makeText(context, "会员识别失败：${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun routeSmartSession(session: SharedScreenshotSession, targetScene: SmartScreenshotScene) {
+        clearAllSmartResultDialogs()
+        val banner: @Composable () -> Unit = {
+            SmartSceneSwitchBar(
+                currentScene = targetScene,
+                reason = if (targetScene == session.lastResult.scene) session.lastResult.reason else "已手动切换识别模式",
+                recognizedBy = session.lastResult.recognizedBy,
+                onSwitchScene = { nextScene -> routeSmartSession(session, nextScene) }
+            )
+        }
+
+        when (targetScene) {
+            SmartScreenshotScene.PICKUP_SMS -> {
+                val codes = session.lastResult.pickupCodes.ifEmpty {
+                    PickupCodeParser.parseAll("", session.ocrLines.joinToString("\n")).map {
+                        SmartPickupDraft(
+                            code = it.code,
+                            station = it.station,
+                            carrier = it.carrier,
+                            rawText = it.rawText
+                        )
+                    }
+                }
+                scope.launch { pagerState.animateScrollToPage(0) }
+                if (codes.size >= 2) {
+                    multiPickupBanner = banner
+                    multiPickupCandidates = codes
+                } else {
+                    val first = codes.firstOrNull()
+                    smartPickupPrefill = first ?: SmartPickupDraft(
+                        code = "",
+                        rawText = session.ocrLines.joinToString("\n").take(260)
+                    )
+                    smartPickupBanner = banner
+                    showAddPickupDialog = true
+                }
+            }
+
+            SmartScreenshotScene.SINGLE_TX -> {
+                val tx = session.lastResult.transaction
+                    ?: SmartScreenshotClassifier.extractSingleTransaction(session.ocrLines)
+                    ?: SmartTransactionDraft(amountCents = 0L)
+                scope.launch { pagerState.animateScrollToPage(0) }
+                smartManualPrefill = tx
+                smartManualBanner = banner
+                showManualAddMode = if (tx.direction == "income") "me_income" else "me_expense"
+            }
+
+            SmartScreenshotScene.LEDGER_BILLS -> {
+                historyImportInitialUris = listOf(session.uri)
+                historyImportAutoStart = true
+                historyImportPreOcr = mapOf(0 to session.ocrLines)
+                historyImportBanner = banner
+                showHistoryImportDialog = true
+            }
+
+            SmartScreenshotScene.SUBSCRIPTION -> {
+                val existingSub = session.lastResult.subscription
+                if (existingSub != null) {
+                    incomingSubBanner = banner
+                    incomingSubDraft = toSubscriptionDraft(existingSub, session.ocrLines)
+                    scope.launch { pagerState.animateScrollToPage(2) }
+                } else {
+                    // 从其它场景手动切换到会员订阅：使用顶部非阻塞横条精扫会员信息
+                    smartScanJob?.cancel()
+                    val scanId = System.currentTimeMillis()
+                    morphState = ScreenshotMorphState(
+                        id = scanId,
+                        stage = ScreenshotMorphStage.BAR_SCANNING,
+                        imageUri = session.uri,
+                        badge = "VIP",
+                        title = "DeepSeek 正在识别会员信息...",
+                        subtitle = "提取名称、到期日并核对续费价"
+                    )
+                    smartScanJob = scope.launch {
+                        try {
+                            val subParsed = withContext(Dispatchers.IO) {
+                                backendClient.parseSubscriptionScreenshotHybrid(
+                                    imageBase64 = session.imageBase64,
+                                    mimeType = "image/jpeg",
+                                    ocrLines = session.ocrLines
+                                )
+                            }
+                            val draft = toSubscriptionDraft(subParsed, session.ocrLines)
+                            val updatedSession = session.copy(
+                                lastResult = session.lastResult.copy(subscription = subParsed)
+                            )
+                            val updatedBanner: @Composable () -> Unit = {
+                                SmartSceneSwitchBar(
+                                    currentScene = SmartScreenshotScene.SUBSCRIPTION,
+                                    reason = "已切换为会员订阅识别",
+                                    recognizedBy = subParsed?.recognizedBy ?: "本地离线 OCR",
+                                    onSwitchScene = { next -> routeSmartSession(updatedSession, next) }
+                                )
+                            }
+                            val priceTxt = if (draft.amountCents > 0L) " · ¥${fmtCents(draft.amountCents)}" else ""
+                            completeMorphAndReveal(
+                                scanId = scanId,
+                                doneTitle = "识别成功 · 会员订阅",
+                                doneSubtitle = "${draft.name.ifBlank { "会员订阅" }} · ${draft.expireDate}$priceTxt"
+                            ) {
+                                incomingSubBanner = updatedBanner
+                                incomingSubDraft = draft
+                                scope.launch { pagerState.animateScrollToPage(2) }
+                            }
+                        } catch (_: CancellationException) {
+                            // cancelMorphScan handles exit
+                        } catch (e: Exception) {
+                            cancelMorphScan()
+                            Toast.makeText(context, "会员识别失败：${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(incomingSharedImageUris) {
+        if (incomingSharedImageUris.isEmpty()) return@LaunchedEffect
+        val uris = incomingSharedImageUris
+        onConsumeSharedImages()
+
+        // 一次分享 2 张及以上截图：直接视为多图账本批量导入并自动启动识别与去重
+        if (uris.size >= 2) {
+            clearAllSmartResultDialogs()
+            historyImportInitialUris = uris
+            historyImportAutoStart = true
+            historyImportPreOcr = emptyMap()
+            historyImportBanner = null
+            showHistoryImportDialog = true
+            return@LaunchedEffect
+        }
+
+        // 单张截图：启动全局非阻塞卡片 -> 顶部横条扫描 -> 绿线成圆打勾 -> 三段收尾流程
+        val uri = uris.first()
+        smartScanJob?.cancel()
+        val scanId = System.currentTimeMillis()
+        morphState = ScreenshotMorphState(
+            id = scanId,
+            stage = ScreenshotMorphStage.CARD_UPLOAD,
+            imageUri = uri,
+            badge = "AI",
+            title = "已收到截图 · 正在上传分析",
+            subtitle = "本机离线 OCR 扫字并准备上传..."
+        )
+        smartScanJob = scope.launch {
+            val morphTimer = launch {
+                delay(780L)
+                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.CARD_UPLOAD) {
+                    morphState = morphState.copy(
+                        stage = ScreenshotMorphStage.BAR_SCANNING,
+                        title = "DeepSeek 正在研判截图类型...",
+                        subtitle = "自动分辨账本 / 短信 / 取件码 / 会员"
+                    )
+                }
+            }
+            try {
+                val ocrLines = withTimeoutOrNull(6000L) {
+                    recognizeScreenshotVisualLines(context, uri)
+                }.orEmpty()
+
+                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.BAR_SCANNING) {
+                    morphState = morphState.copy(
+                        title = "DeepSeek 正在提取关键信息...",
+                        subtitle = "识别金额、时间与归属类型"
+                    )
+                }
+                val base64Jpeg = withContext(Dispatchers.IO) {
+                    encodeImageUriToCompressedBase64(context, uri)
+                }
+
+                val aiResult = withContext(Dispatchers.IO) {
+                    if (base64Jpeg.isNotBlank() || ocrLines.isNotEmpty()) {
+                        backendClient.smartParseScreenshotHybrid(
+                            imageBase64 = base64Jpeg,
+                            mimeType = "image/jpeg",
+                            ocrLines = ocrLines
+                        )
+                    } else {
+                        null
+                    }
+                }
+
+                morphTimer.cancel()
+                val finalRes = aiResult ?: SmartScreenshotClassifier.classify(ocrLines)
+                val (doneTitle, doneSub) = buildSmartDoneSummary(finalRes)
+                val session = SharedScreenshotSession(
+                    uri = uri,
+                    ocrLines = ocrLines,
+                    imageBase64 = base64Jpeg,
+                    lastResult = finalRes
+                )
+                completeMorphAndReveal(
+                    scanId = scanId,
+                    doneTitle = doneTitle,
+                    doneSubtitle = doneSub
+                ) {
+                    routeSmartSession(session, finalRes.scene)
+                }
+            } catch (_: CancellationException) {
+                morphTimer.cancel()
+            } catch (e: Exception) {
+                morphTimer.cancel()
+                cancelMorphScan()
+                Toast.makeText(context, "截图识别失败：${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     val watcherOtpStatus by OtpArrivalWatcher.latestStatus.collectAsState()
     var otpStatus by remember { mutableStateOf(OtpStatusData()) }
@@ -509,299 +989,341 @@ fun AutoLedgerMainScreen(
                     actionIconContentColor = sem.textPrimary
                 ),
                 title = {
-                    when (currentPage) {
-                        0 -> {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { selectedYm = OverviewParser.shiftYm(selectedYm, -1) },
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(LedgerIcons.ChevronLeft, contentDescription = "上月", tint = sem.textMuted, modifier = Modifier.size(20.dp))
-                                }
-                                Text(
-                                    text = formatYmLabel(selectedYm),
-                                    style = PulseType.titleSmall,
-                                    color = sem.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                                IconButton(
-                                    onClick = { selectedYm = OverviewParser.shiftYm(selectedYm, 1) },
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(LedgerIcons.ChevronRight, contentDescription = "下月", tint = sem.textMuted, modifier = Modifier.size(20.dp))
-                                }
-                            }
-                        }
-                        1 -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text("日历与规划", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
-                                Text(
-                                    text = formatYmLabel(selectedYm),
-                                    style = PulseType.meta,
-                                    color = sem.textMuted,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                        2 -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text("会员与账单", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
-                                Text(
-                                    text = "${subscriptions.size + phonePlans.size + creditBills.size + friendLoans.size} 项",
-                                    style = PulseType.meta,
-                                    color = sem.textMuted,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                        else -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text("设置", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
-                                Text(
-                                    text = "$currentDisplayName · ${prefs.deviceName}",
-                                    style = PulseType.meta,
-                                    color = sem.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                },
-                actions = {
-                    if (currentPage == 0) {
-                        val custodyFullName = overview?.custodySummary?.name ?: "亲属卡"
-                        val custodyLabel = custodyFullName.take(3)
-                        val isCustodyOwner = selectedOwner == "custody"
-                        val ownerPillShape = RoundedCornerShape(10.dp)
-                        Box {
-                            Row(
-                                modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(ownerPillShape)
-                                    .background(if (isCustodyOwner) sem.custodySoftBg else sem.cardBg)
-                                    .border(
-                                        BorderStroke(
-                                            0.75.dp,
-                                            if (isCustodyOwner) sem.custodyText.copy(alpha = 0.42f) else sem.border
-                                        ),
-                                        ownerPillShape
-                                    )
-                                    .clickable { showOwnerDropdown = true }
-                                    .padding(start = 10.dp, end = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = if (isCustodyOwner) custodyLabel else "我的",
-                                    style = PulseType.tab,
-                                    color = if (isCustodyOwner) sem.custodyText else sem.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                                Icon(
-                                    imageVector = if (showOwnerDropdown) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "切换账本",
-                                    tint = if (isCustodyOwner) sem.custodyText else sem.textMuted,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showOwnerDropdown,
-                                onDismissRequest = { showOwnerDropdown = false },
-                                containerColor = sem.raisedBg,
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(0.75.dp, sem.borderStrong)
-                            ) {
-                                DropdownMenuItem(
-                                    text = {
+                    AnimatedContent(
+                        targetState = currentPage,
+                        transitionSpec = {
+                            (slideInVertically(animationSpec = PulseMotion.interactiveSpring()) { it / 5 } +
+                                fadeIn(tween(190))) togetherWith
+                                (slideOutVertically(animationSpec = tween(130)) { -it / 6 } +
+                                    fadeOut(tween(120)))
+                        },
+                        label = "topbar_title_morph"
+                    ) { page ->
+                        when (page) {
+                            0 -> {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = { selectedYm = OverviewParser.shiftYm(selectedYm, -1) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(LedgerIcons.ChevronLeft, contentDescription = "上月", tint = sem.textMuted, modifier = Modifier.size(20.dp))
+                                    }
+                                    AnimatedContent(
+                                        targetState = selectedYm,
+                                        transitionSpec = {
+                                            PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.25f)
+                                        },
+                                        label = "topbar_ym_slide"
+                                    ) { ym ->
                                         Text(
-                                            text = "我的账本",
-                                            style = PulseType.body,
-                                            color = if (!isCustodyOwner) sem.textPrimary else sem.textSecondary
+                                            text = formatYmLabel(ym),
+                                            style = PulseType.titleSmall,
+                                            color = sem.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
-                                    },
-                                    trailingIcon = if (!isCustodyOwner) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = sem.accent,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else null,
-                                    onClick = {
-                                        selectedOwner = "me"
-                                        showOwnerDropdown = false
                                     }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(sem.custodyText)
-                                            )
-                                            Text(
-                                                text = "$custodyFullName / 代管",
-                                                style = PulseType.body,
-                                                color = if (isCustodyOwner) sem.custodyText else sem.textSecondary
-                                            )
-                                        }
-                                    },
-                                    trailingIcon = if (isCustodyOwner) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = sem.custodyText,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else null,
-                                    onClick = {
-                                        selectedOwner = "custody"
-                                        showOwnerDropdown = false
+                                    IconButton(
+                                        onClick = { selectedYm = OverviewParser.shiftYm(selectedYm, 1) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(LedgerIcons.ChevronRight, contentDescription = "下月", tint = sem.textMuted, modifier = Modifier.size(20.dp))
                                     }
-                                )
+                                }
                             }
-                        }
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    if (currentPage == 2) {
-                        val subActionPillShape = RoundedCornerShape(10.dp)
-                        Row(
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .height(32.dp)
-                                .clip(subActionPillShape)
-                                .background(sem.cardBg)
-                                .border(BorderStroke(0.75.dp, sem.border), subActionPillShape),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .clickable { subScanTrigger++ }
-                                    .padding(horizontal = 11.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    "AI 识图",
-                                    style = PulseType.tab,
-                                    color = sem.accent,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .width(0.75.dp)
-                                    .height(16.dp)
-                                    .background(sem.divider)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .background(sem.accent)
-                                    .clickable { subAddTrigger++ }
-                                    .padding(horizontal = 11.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    "+ 添加",
-                                    style = PulseType.tab,
-                                    color = sem.onAccent,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    } else {
-                        // 方案 C：一体连体双段胶囊 [🔒 | 🔄•]，与「我的 ▾」等高同描边，两侧均单击直达
-                        val pillShape = RoundedCornerShape(10.dp)
-                        Row(
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .height(32.dp)
-                                .clip(pillShape)
-                                .background(sem.cardBg)
-                                .border(BorderStroke(0.75.dp, sem.border), pillShape),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .background(if (otpStatus.count > 0) sem.selectedBg else Color.Transparent)
-                                    .clickable { showOtpVaultDialog = true }
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Lock,
-                                    contentDescription = "加密验证码收件箱",
-                                    tint = if (otpStatus.count > 0) sem.accent else sem.textSecondary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                if (otpStatus.count > 0) {
+                            1 -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("日历与规划", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
                                     Text(
-                                        text = "${otpStatus.count}",
-                                        style = PulseType.caption,
-                                        color = sem.accent,
+                                        text = formatYmLabel(selectedYm),
+                                        style = PulseType.meta,
+                                        color = sem.textMuted,
                                         maxLines = 1,
                                         softWrap = false
                                     )
                                 }
                             }
-                            Box(
+                            2 -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("会员与账单", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = "${subscriptions.size + phonePlans.size + creditBills.size + friendLoans.size} 项",
+                                        style = PulseType.meta,
+                                        color = sem.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            else -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("设置", style = PulseType.title, color = sem.textPrimary, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = "$currentDisplayName · ${prefs.deviceName}",
+                                        style = PulseType.meta,
+                                        color = sem.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                actions = {
+                    AnimatedVisibility(
+                        visible = currentPage == 0,
+                        enter = scaleIn(initialScale = 0.90f, animationSpec = PulseMotion.interactiveSpring()) + fadeIn(tween(180)),
+                        exit = scaleOut(targetScale = 0.90f, animationSpec = tween(120)) + fadeOut(tween(120))
+                    ) {
+                        val custodyFullName = overview?.custodySummary?.name ?: "亲属卡"
+                        val custodyLabel = custodyFullName.take(3)
+                        val isCustodyOwner = selectedOwner == "custody"
+                        val ownerPillShape = RoundedCornerShape(10.dp)
+                        val ownerBg by animateColorAsState(
+                            targetValue = if (isCustodyOwner) sem.custodySoftBg else sem.cardBg,
+                            animationSpec = PulseMotion.interactiveSpring(),
+                            label = "owner_pill_bg"
+                        )
+                        val ownerBorder by animateColorAsState(
+                            targetValue = if (isCustodyOwner) sem.custodyText.copy(alpha = 0.42f) else sem.border,
+                            animationSpec = PulseMotion.interactiveSpring(),
+                            label = "owner_pill_border"
+                        )
+                        val ownerFg by animateColorAsState(
+                            targetValue = if (isCustodyOwner) sem.custodyText else sem.textPrimary,
+                            animationSpec = PulseMotion.interactiveSpring(),
+                            label = "owner_pill_fg"
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                Row(
+                                    modifier = Modifier
+                                        .height(32.dp)
+                                        .clip(ownerPillShape)
+                                        .background(ownerBg)
+                                        .border(BorderStroke(0.75.dp, ownerBorder), ownerPillShape)
+                                        .clickable { showOwnerDropdown = true }
+                                        .padding(start = 10.dp, end = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (isCustodyOwner) custodyLabel else "我的",
+                                        style = PulseType.tab,
+                                        color = ownerFg,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    PulseRotatingChevron(
+                                        expanded = showOwnerDropdown,
+                                        tint = if (isCustodyOwner) sem.custodyText else sem.textMuted,
+                                        size = 16.dp
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showOwnerDropdown,
+                                    onDismissRequest = { showOwnerDropdown = false },
+                                    containerColor = sem.raisedBg,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(0.75.dp, sem.borderStrong)
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "我的账本",
+                                                style = PulseType.body,
+                                                color = if (!isCustodyOwner) sem.textPrimary else sem.textSecondary
+                                            )
+                                        },
+                                        trailingIcon = if (!isCustodyOwner) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = null,
+                                                    tint = sem.accent,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            selectedOwner = "me"
+                                            showOwnerDropdown = false
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(sem.custodyText)
+                                                )
+                                                Text(
+                                                    text = "$custodyFullName / 代管",
+                                                    style = PulseType.body,
+                                                    color = if (isCustodyOwner) sem.custodyText else sem.textSecondary
+                                                )
+                                            }
+                                        },
+                                        trailingIcon = if (isCustodyOwner) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = null,
+                                                    tint = sem.custodyText,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            selectedOwner = "custody"
+                                            showOwnerDropdown = false
+                                        }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
+                        }
+                    }
+                    AnimatedContent(
+                        targetState = currentPage == 2,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.90f, animationSpec = PulseMotion.interactiveSpring()) + fadeIn(tween(180))) togetherWith
+                                (scaleOut(targetScale = 0.90f, animationSpec = tween(120)) + fadeOut(tween(110)))
+                        },
+                        label = "topbar_right_capsule"
+                    ) { isSubsPage ->
+                        if (isSubsPage) {
+                            val subActionPillShape = RoundedCornerShape(10.dp)
+                            Row(
                                 modifier = Modifier
-                                    .width(0.75.dp)
-                                    .height(16.dp)
-                                    .background(sem.divider)
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .clickable(onClick = triggerManualRefresh)
-                                    .padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center
+                                    .padding(end = 12.dp)
+                                    .height(32.dp)
+                                    .clip(subActionPillShape)
+                                    .background(sem.cardBg)
+                                    .border(BorderStroke(0.75.dp, sem.border), subActionPillShape),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .clickable { subScanTrigger++ }
+                                        .padding(horizontal = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "AI 识图",
+                                        style = PulseType.tab,
+                                        color = sem.accent,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.75.dp)
+                                        .height(16.dp)
+                                        .background(sem.divider)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .background(sem.accent)
+                                        .clickable { subAddTrigger++ }
+                                        .padding(horizontal = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "+ 添加",
+                                        style = PulseType.tab,
+                                        color = sem.onAccent,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        } else {
+                            // 方案 C：一体连体双段胶囊 [🔒 | 🔄•]，与「我的 ▾」等高同描边，两侧均单击直达
+                            val pillShape = RoundedCornerShape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .padding(end = 12.dp)
+                                    .height(32.dp)
+                                    .clip(pillShape)
+                                    .background(sem.cardBg)
+                                    .border(BorderStroke(0.75.dp, sem.border), pillShape),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .background(if (otpStatus.count > 0) sem.selectedBg else Color.Transparent)
+                                        .clickable { showOtpVaultDialog = true }
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     Icon(
-                                        LedgerIcons.Sync,
-                                        contentDescription = "同步并刷新",
-                                        tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .graphicsLayer { rotationZ = syncRotation }
+                                        Icons.Default.Lock,
+                                        contentDescription = "加密验证码收件箱",
+                                        tint = if (otpStatus.count > 0) sem.accent else sem.textSecondary,
+                                        modifier = Modifier.size(15.dp)
                                     )
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .offset(x = 3.dp, y = (-2).dp)
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(if (pendingCount > 0) sem.warnText else sem.successText)
-                                    )
+                                    if (otpStatus.count > 0) {
+                                        Text(
+                                            text = "${otpStatus.count}",
+                                            style = PulseType.caption,
+                                            color = sem.accent,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.75.dp)
+                                        .height(16.dp)
+                                        .background(sem.divider)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .clickable(onClick = triggerManualRefresh)
+                                        .padding(horizontal = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            LedgerIcons.Sync,
+                                            contentDescription = "同步并刷新",
+                                            tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .graphicsLayer { rotationZ = syncRotation }
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .offset(x = 3.dp, y = (-2).dp)
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (pendingCount > 0) sem.warnText else sem.successText)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -810,7 +1332,11 @@ fun AutoLedgerMainScreen(
             )
         },
         floatingActionButton = {
-            if (currentPage == 0 || currentPage == 1) {
+            AnimatedVisibility(
+                visible = currentPage == 0 || currentPage == 1,
+                enter = scaleIn(initialScale = 0.72f, animationSpec = PulseMotion.snappySpring()) + fadeIn(tween(180)),
+                exit = scaleOut(targetScale = 0.72f, animationSpec = tween(140)) + fadeOut(tween(120))
+            ) {
                 FloatingActionButton(
                     onClick = {
                         showManualAddMode = if (selectedOwner == "custody") "custody_expense" else "me_expense"
@@ -874,13 +1400,17 @@ fun AutoLedgerMainScreen(
             }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(sem.pageBg)
                 .padding(innerPadding)
+                .clipToBounds()
         ) {
-            if (notifyAppUpdate) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                ScreenshotMorphSlotSpacer(state = morphState)
+
+                if (notifyAppUpdate) {
                 availableUpdate?.takeIf { it.hasNewerVersion() }?.let { upd ->
                     Row(
                         modifier = Modifier
@@ -1206,8 +1736,13 @@ fun AutoLedgerMainScreen(
                         recurringRules = recurringRules,
                         plannedExpenses = plannedExpenses,
                         custodyName = overview?.custodySummary?.name ?: "亲属卡/代管",
-                        incomingSharedImageUri = incomingSharedImageUri,
-                        onConsumeSharedImage = onConsumeSharedImage,
+                        incomingSubscriptionDraft = incomingSubDraft,
+                        incomingDraftBanner = incomingSubBanner,
+                        onConsumeSubscriptionDraft = {
+                            incomingSubDraft = null
+                            incomingSubBanner = null
+                        },
+                        onScanSubscriptionImage = { uri -> launchSubscriptionMorphScan(uri) },
                         scanImageTrigger = subScanTrigger,
                         addSubTrigger = subAddTrigger,
                         onShiftCommitmentMonth = { delta ->
@@ -1681,6 +2216,11 @@ fun AutoLedgerMainScreen(
                     )
                 }
             }
+            }
+            ScreenshotMorphOverlay(
+                state = morphState,
+                onCancel = { cancelMorphScan() }
+            )
         }
     }
 
@@ -1714,23 +2254,37 @@ fun AutoLedgerMainScreen(
         ManualAddDialog(
             defaultMode = mode,
             custodyName = overview?.custodySummary?.name ?: "亲属卡/代管",
-            onOpenHistoryImport = {
+            prefill = smartManualPrefill,
+            headerBanner = smartManualBanner,
+            onOpenHistoryImport = if (smartManualPrefill == null) {
+                {
+                    showManualAddMode = null
+                    historyImportInitialUris = emptyList()
+                    historyImportAutoStart = false
+                    historyImportPreOcr = emptyMap()
+                    historyImportBanner = null
+                    showHistoryImportDialog = true
+                }
+            } else null,
+            onDismiss = {
                 showManualAddMode = null
-                showHistoryImportDialog = true
+                smartManualPrefill = null
+                smartManualBanner = null
             },
-            onDismiss = { showManualAddMode = null },
             onSubmit = { res ->
                 showManualAddMode = null
+                smartManualPrefill = null
+                smartManualBanner = null
                 scope.launch(Dispatchers.IO) {
                     val eventId = "manual-${prefs.deviceName.lowercase()}-${UUID.randomUUID().toString().replace("-", "").take(14)}"
                     val localTx = LocalTransaction(
                         clientEventId = eventId,
-                        occurredAt = System.currentTimeMillis(),
+                        occurredAt = res.occurredAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
                         amountCents = res.amountCents,
                         direction = res.direction,
-                        channel = "manual",
+                        channel = res.channel,
                         paymentMethod = res.paymentMethod,
-                        merchant = res.purpose,
+                        merchant = res.merchant.ifBlank { res.purpose },
                         category = res.category,
                         purpose = res.purpose,
                         purposeSource = "user",
@@ -1836,7 +2390,17 @@ fun AutoLedgerMainScreen(
             prefs = prefs,
             defaultOwner = selectedOwner,
             custodyName = overview?.custodySummary?.name ?: "亲属卡",
-            onDismiss = { showHistoryImportDialog = false },
+            initialUris = historyImportInitialUris,
+            autoStartRecognize = historyImportAutoStart,
+            precomputedOcrLines = historyImportPreOcr,
+            headerBanner = historyImportBanner,
+            onDismiss = {
+                showHistoryImportDialog = false
+                historyImportInitialUris = emptyList()
+                historyImportAutoStart = false
+                historyImportPreOcr = emptyMap()
+                historyImportBanner = null
+            },
             onImportCompleted = { refreshTrigger++ }
         )
     }
@@ -1901,9 +2465,21 @@ fun AutoLedgerMainScreen(
 
     if (showAddPickupDialog) {
         PickupCodeAddDialog(
-            onDismiss = { showAddPickupDialog = false },
-            onConfirm = { code, station, carrier, rawText, note ->
+            initialCode = smartPickupPrefill?.code.orEmpty(),
+            initialStation = smartPickupPrefill?.station.orEmpty(),
+            initialCarrier = smartPickupPrefill?.carrier.orEmpty(),
+            initialRawText = smartPickupPrefill?.rawText.orEmpty(),
+            headerBanner = smartPickupBanner,
+            onDismiss = {
                 showAddPickupDialog = false
+                smartPickupPrefill = null
+                smartPickupBanner = null
+            },
+            onConfirm = { code, station, carrier, rawText, note ->
+                val senderLabel = if (smartPickupPrefill != null) "截图识别" else "手动录入"
+                showAddPickupDialog = false
+                smartPickupPrefill = null
+                smartPickupBanner = null
                 scope.launch(Dispatchers.IO) {
                     val now = System.currentTimeMillis()
                     val savedLocal = db.insertLocalPickupCode(
@@ -1911,7 +2487,7 @@ fun AutoLedgerMainScreen(
                         station = station,
                         carrier = carrier,
                         rawText = rawText,
-                        sender = "手动录入",
+                        sender = senderLabel,
                         sourceDevice = prefs.deviceName,
                         receivedAt = now,
                         note = note
@@ -1921,7 +2497,7 @@ fun AutoLedgerMainScreen(
                         station = station,
                         carrier = carrier,
                         rawText = rawText,
-                        sender = "手动录入",
+                        sender = senderLabel,
                         sourceDevice = prefs.deviceName,
                         receivedAt = now,
                         note = note
@@ -1937,6 +2513,60 @@ fun AutoLedgerMainScreen(
                     withContext(Dispatchers.Main) {
                         pickupCodes = nextList
                         Toast.makeText(context, "已记住取件码：$code", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+    }
+
+    if (multiPickupCandidates.isNotEmpty()) {
+        MultiPickupCodeConfirmDialog(
+            items = multiPickupCandidates,
+            headerBanner = multiPickupBanner,
+            onDismiss = {
+                multiPickupCandidates = emptyList()
+                multiPickupBanner = null
+            },
+            onConfirmSelected = { chosen ->
+                multiPickupCandidates = emptyList()
+                multiPickupBanner = null
+                scope.launch(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    var anyNeedSync = false
+                    chosen.forEachIndexed { idx, p ->
+                        val savedLocal = db.insertLocalPickupCode(
+                            code = p.code,
+                            station = p.station,
+                            carrier = p.carrier,
+                            rawText = p.rawText,
+                            sender = "截图识别",
+                            sourceDevice = prefs.deviceName,
+                            receivedAt = now + idx,
+                            note = ""
+                        )
+                        val (remote, _) = BackendClient(prefs).createPickupCode(
+                            code = p.code,
+                            station = p.station,
+                            carrier = p.carrier,
+                            rawText = p.rawText,
+                            sender = "截图识别",
+                            sourceDevice = prefs.deviceName,
+                            receivedAt = now + idx,
+                            note = ""
+                        )
+                        val lid = savedLocal.localId
+                        if (remote != null && remote.id > 0L && lid != null) {
+                            db.markLocalPickupSynced(lid, remote.id)
+                        } else {
+                            anyNeedSync = true
+                        }
+                    }
+                    if (anyNeedSync) SyncWorker.enqueueNow(context)
+                    val (fresh, _) = BackendClient(prefs).fetchPickupCodes(includePicked = true, limit = 80)
+                    val nextList = if (fresh != null) db.replaceSyncedPickupCacheAndMerge(fresh) else db.listLocalPickupCodes()
+                    withContext(Dispatchers.Main) {
+                        pickupCodes = nextList
+                        Toast.makeText(context, "已记住 ${chosen.size} 个取件码", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -1999,6 +2629,32 @@ private fun PulseBottomNavItem(
     onClick: () -> Unit
 ) {
     val sem = LocalLedgerColors.current
+    val bounce = remember { Animatable(1f) }
+    LaunchedEffect(selected) {
+        if (selected) {
+            bounce.snapTo(0.80f)
+            bounce.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.58f, stiffness = 520f)
+            )
+        }
+    }
+    val pillBg by animateColorAsState(
+        targetValue = if (selected) sem.selectedBg else Color.Transparent,
+        animationSpec = PulseMotion.interactiveSpring(),
+        label = "nav_pill_bg"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (selected) sem.onAccentContainer else sem.textMuted,
+        animationSpec = tween(durationMillis = 180),
+        label = "nav_icon_tint"
+    )
+    val textTint by animateColorAsState(
+        targetValue = if (selected) sem.textPrimary else sem.textMuted,
+        animationSpec = tween(durationMillis = 180),
+        label = "nav_text_tint"
+    )
+
     Column(
         modifier = modifier
             .fillMaxHeight()
@@ -2015,14 +2671,19 @@ private fun PulseBottomNavItem(
                 .width(56.dp)
                 .height(28.dp)
                 .clip(CircleShape)
-                .background(if (selected) sem.selectedBg else Color.Transparent),
+                .background(pillBg),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (selected) sem.onAccentContainer else sem.textMuted,
-                modifier = Modifier.size(20.dp)
+                tint = iconTint,
+                modifier = Modifier
+                    .size(20.dp)
+                    .graphicsLayer {
+                        scaleX = bounce.value
+                        scaleY = bounce.value
+                    }
             )
             if (badgeCount > 0) {
                 Box(
@@ -2050,7 +2711,7 @@ private fun PulseBottomNavItem(
         Text(
             text = label,
             style = PulseType.label,
-            color = if (selected) sem.textPrimary else sem.textMuted,
+            color = textTint,
             maxLines = 1,
             softWrap = false
         )

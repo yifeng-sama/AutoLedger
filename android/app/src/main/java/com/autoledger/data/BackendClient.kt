@@ -1491,13 +1491,19 @@ class BackendClient(private val prefs: Prefs) {
             put("owner", owner)
             put("use_llm", useLlm)
             put("screenshots", scArr)
+            if (useLlm && prefs.llmApiKey.isNotBlank()) {
+                put("client_llm_api_key", prefs.llmApiKey)
+                put("client_llm_base_url", prefs.llmBaseUrl)
+                put("client_llm_model", prefs.llmModel.ifBlank { prefs.llmVisionModel })
+            }
         }.toString()
+        val activeClient = if (useLlm) visionClient else client
         return try {
             executeWithAutoFailover { activeBase ->
                 val req = authBuilder("$activeBase/api/import/preview-screenshots")
                     .post(body.toRequestBody(jsonType))
                     .build()
-                client.newCall(req).execute().use { resp ->
+                activeClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
                     val root = JSONObject(raw)
@@ -1914,6 +1920,204 @@ class BackendClient(private val prefs: Prefs) {
             CaptureDebugLog.add("会员识图", "手机直连 DeepSeek 失败：${e.message}")
             null
         }
+    }
+
+    /**
+     * 全能截图自适应混合识别（支持 4 大场景：快递取件码短信 / 单笔账单或动账短信 / 多笔账本明细 / 会员订阅）：
+     * 1) 优先走云端 POST /api/vision/smart-parse（DeepSeek 视觉分析 + 联网参考价估价 + 规则兜底）；
+     * 2) 云端不可达且本机配置了 DeepSeek Key 时，手机直连 DeepSeek Flash 完成同构 4 类判别；
+     * 3) 均不可用返回 null，由调用方瞬间无缝降级至本地 SmartScreenshotClassifier。
+     */
+    fun smartParseScreenshotHybrid(
+        imageBase64: String,
+        mimeType: String = "image/jpeg",
+        ocrLines: List<String> = emptyList()
+    ): com.autoledger.parser.SmartScreenshotResult? {
+        // Tier 1: 云端统一自适应识图
+        if (baseUrl().isNotBlank()) {
+            try {
+                val body = JSONObject().apply {
+                    put("image_base64", imageBase64)
+                    put("mime_type", mimeType)
+                    put("ocr_lines", JSONArray(ocrLines))
+                    if (prefs.llmApiKey.isNotBlank()) {
+                        put("client_llm_api_key", prefs.llmApiKey)
+                        put("client_llm_base_url", prefs.llmBaseUrl)
+                        put("client_llm_model", prefs.llmVisionModel)
+                    }
+                }.toString()
+                val remoteRes = executeWithAutoFailover { activeBase ->
+                    val req = authBuilder("$activeBase/api/vision/smart-parse")
+                        .post(body.toRequestBody(jsonType))
+                        .build()
+                    visionClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@executeWithAutoFailover null
+                        val root = JSONObject(resp.body?.string().orEmpty())
+                        val r = root.optJSONObject("result") ?: return@executeWithAutoFailover null
+                        parseSmartScreenshotJson(r, fallbackEngine = "云端 DeepSeek")
+                    }
+                }
+                if (remoteRes != null) {
+                    CaptureDebugLog.add("智能识图", "云端识别为 ${remoteRes.sceneLabel} (${remoteRes.recognizedBy})")
+                    return remoteRes
+                }
+            } catch (e: Exception) {
+                CaptureDebugLog.add("智能识图", "云端不可达(${e.javaClass.simpleName})，尝试手机直连 DeepSeek")
+            }
+        }
+
+        // Tier 2: 手机直连 DeepSeek Flash 多模态 4 类自适应判别
+        val key = prefs.llmApiKey.trim()
+        if (key.isBlank() || imageBase64.isBlank()) return null
+        val rawUrl = prefs.llmBaseUrl.trim().trimEnd('/').ifBlank { "https://api.deepseek.com/v1" }
+        val chatUrl = if (rawUrl.endsWith("/chat/completions")) rawUrl else "$rawUrl/chat/completions"
+        val model = prefs.llmVisionModel.trim().ifBlank { "deepseek-flash" }
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+        val sysPrompt = "你是全能中文记账与生活截图识别专家。判断截图属于 4 种场景之一：" +
+            "pickup_sms(快递取件码短信)、single_tx(单笔支付/单条银行动账短信)、ledger_bills(多笔账本明细/微信支付宝账单/多条短信列表)、subscription(会员订阅到期页)。" +
+            "只输出合法JSON：{\"scene\":\"pickup_sms|single_tx|ledger_bills|subscription\",\"confidence\":0.95,\"reason\":\"简短理由\",\"bill_hint_count\":0," +
+            "\"pickup_codes\":[{\"code\":\"\",\"station\":\"\",\"carrier\":\"\",\"raw_text\":\"\"}]," +
+            "\"transaction\":{\"amount_cents\":0,\"direction\":\"expense|income\",\"merchant\":\"\",\"category\":\"餐饮|交通|购物|娱乐|居家|学习|数码|医疗|人情|其他\",\"purpose\":\"\",\"payment_method\":\"\",\"channel\":\"wechat|alipay|sms_icbc|sms_cmb|manual\",\"occurred_time\":\"YYYY-MM-DD HH:MM\"}," +
+            "\"subscription\":{\"name\":\"\",\"expire_date\":\"YYYY-MM-DD\",\"amount_cents\":0,\"price_found\":false,\"billing_cycle\":\"monthly|quarterly|yearly|once\",\"renew_mode_hint\":\"auto|manual|unknown\",\"category\":\"娱乐\",\"note\":\"\"}}。" +
+            "银行短信严格提取消费/支出/入账金额，绝不提取账户余额；会员页忽略优惠券/已省/广告金额。"
+
+        val ocrHint = ocrLines.take(25).joinToString(" | ").take(600)
+        val userPrompt = buildString {
+            append("今天是 $todayStr。请识别截图类型并提取对应结构化信息，输出合法 JSON。")
+            if (ocrHint.isNotBlank()) append("\n本地辅助OCR参考：$ocrHint")
+        }
+        val contentArr = JSONArray().apply {
+            put(JSONObject().put("type", "text").put("text", userPrompt))
+            put(
+                JSONObject().put("type", "image_url").put(
+                    "image_url",
+                    JSONObject()
+                        .put("url", "data:$mimeType;base64,$imageBase64")
+                        .put("detail", "high")
+                )
+            )
+        }
+        val payload = JSONObject().apply {
+            put("model", model)
+            put("temperature", 0.1)
+            put("max_tokens", 580)
+            put("response_format", JSONObject().put("type", "json_object"))
+            put("messages", JSONArray().apply {
+                put(JSONObject().put("role", "system").put("content", sysPrompt))
+                put(JSONObject().put("role", "user").put("content", contentArr))
+            })
+        }.toString()
+
+        return try {
+            val req = Request.Builder()
+                .url(chatUrl)
+                .header("Authorization", "Bearer $key")
+                .post(payload.toRequestBody(jsonType))
+                .build()
+            visionClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.string().orEmpty()
+                val text = JSONObject(raw)
+                    .getJSONArray("choices")
+                    .getJSONObject(0)
+                    .getJSONObject("message")
+                    .getString("content")
+                val m = Regex("\\{[\\s\\S]*\\}").find(text) ?: return null
+                val parsed = parseSmartScreenshotJson(JSONObject(m.value), fallbackEngine = "手机直连 DeepSeek ($model)")
+                CaptureDebugLog.add("智能识图", "手机直连 DeepSeek 识别为：${parsed.sceneLabel}")
+                parsed
+            }
+        } catch (e: Exception) {
+            CaptureDebugLog.add("智能识图", "手机直连 DeepSeek 失败：${e.message}")
+            null
+        }
+    }
+
+    private fun parseSmartScreenshotJson(
+        r: JSONObject,
+        fallbackEngine: String
+    ): com.autoledger.parser.SmartScreenshotResult {
+        val scene = com.autoledger.parser.SmartScreenshotScene.fromKey(r.optString("scene"))
+        val recBy = r.optString("recognized_by", fallbackEngine).ifBlank { fallbackEngine }
+        val pickups = mutableListOf<com.autoledger.parser.SmartPickupDraft>()
+        val pArr = r.optJSONArray("pickup_codes")
+        if (pArr != null) {
+            for (i in 0 until pArr.length()) {
+                val o = pArr.optJSONObject(i) ?: continue
+                val c = o.optString("code", "").trim()
+                if (c.isNotBlank()) {
+                    pickups.add(
+                        com.autoledger.parser.SmartPickupDraft(
+                            code = c,
+                            station = o.optString("station", "").trim(),
+                            carrier = o.optString("carrier", "").trim(),
+                            rawText = o.optString("raw_text", "").trim()
+                        )
+                    )
+                }
+            }
+        }
+        val txObj = r.optJSONObject("transaction")
+        val txDraft = if (txObj != null && txObj.optLong("amount_cents", 0L) > 0L) {
+            val occStr = txObj.optString("occurred_time", "").trim()
+            com.autoledger.parser.SmartTransactionDraft(
+                amountCents = txObj.optLong("amount_cents", 0L),
+                direction = if (txObj.optString("direction", "expense") == "income") "income" else "expense",
+                merchant = txObj.optString("merchant", "").trim(),
+                category = txObj.optString("category", "其他").trim().ifBlank { "其他" },
+                purpose = txObj.optString("purpose", "").trim(),
+                paymentMethod = txObj.optString("payment_method", "").trim(),
+                channel = txObj.optString("channel", "manual").trim().ifBlank { "manual" },
+                occurredTime = occStr,
+                occurredAtMs = com.autoledger.parser.SmartScreenshotClassifier.parseOccurredTimeMs(occStr)
+            )
+        } else {
+            null
+        }
+
+        val subObj = r.optJSONObject("subscription")
+        val subRes = if (subObj != null && scene == com.autoledger.parser.SmartScreenshotScene.SUBSCRIPTION) {
+            val name = subObj.optString("name", "未知会员").trim().ifBlank { "未知会员" }
+            val cycle = subObj.optString("billing_cycle", "monthly")
+            var amt = subObj.optLong("amount_cents", 0L).coerceAtLeast(0L)
+            val found = subObj.optBoolean("price_found", amt > 0L) && amt > 0L
+            var estimated = subObj.optBoolean("price_estimated", !found)
+            var src = subObj.optString("price_source", "")
+            if (!found && amt <= 0L) {
+                val (estCents, estSrc) = com.autoledger.parser.SubscriptionOcrParser.lookupEstimatedPrice(name, cycle)
+                amt = estCents
+                estimated = true
+                src = estSrc.ifBlank { "暂未标价，续费后自动校准" }
+            }
+            ParsedScreenshotResult(
+                name = name,
+                expireDate = subObj.optString("expire_date", ""),
+                amountCents = amt,
+                priceFound = found,
+                priceEstimated = estimated,
+                priceSource = src.ifBlank { if (found) "截屏直接识别" else "参考官价预估" },
+                billingCycle = cycle,
+                renewModeHint = subObj.optString("renew_mode_hint", "unknown"),
+                category = subObj.optString("category", "娱乐"),
+                note = subObj.optString("note", ""),
+                recognizedBy = subObj.optString("recognized_by", recBy).ifBlank { recBy }
+            )
+        } else {
+            null
+        }
+
+        return com.autoledger.parser.SmartScreenshotResult(
+            scene = scene,
+            sceneLabel = r.optString("scene_label", scene.label).ifBlank { scene.label },
+            confidence = r.optDouble("confidence", 0.85).toFloat(),
+            reason = r.optString("reason", "").trim(),
+            recognizedBy = recBy,
+            billHintCount = r.optInt("bill_hint_count", 0),
+            pickupCodes = pickups,
+            transaction = txDraft,
+            subscription = subRes
+        )
     }
 
     /** 联网抓取会员预估续费价（优先走电脑 Docker 联网搜索，离线时降级至本地官价预估表） */

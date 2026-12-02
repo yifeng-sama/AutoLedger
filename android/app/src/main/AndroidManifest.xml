@@ -46,9 +46,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- 支持系统相册或截图浮窗直接「分享图片 -> AutoLedger 识别会员到期时间」 -->
-            <intent-filter android:label="识别会员续费到期时间">
+            <!-- 支持系统相册或截图浮窗直接「分享图片 -> AutoLedger 智能识别（账本 / 短信 / 会员）」 -->
+            <intent-filter android:label="智能识别（账本 / 短信 / 会员）">
                 <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <!-- 支持相册多选多张账单截图直接分享导入 -->
+            <intent-filter android:label="批量导入账本截图">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>

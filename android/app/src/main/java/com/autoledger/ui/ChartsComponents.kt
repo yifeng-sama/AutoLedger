@@ -1,5 +1,14 @@
 package com.autoledger.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +32,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.PlatformTextStyle
@@ -79,6 +91,26 @@ fun CategoryDonutChart(
     val sweeps = categories.map { (it.amountCents / total * 360.0).toFloat() }
     val selectedItem = selectedCategory?.let { sel -> categories.firstOrNull { it.category == sel } }
 
+    // 苹果弹簧驱动每个扇区的描边加粗与透明度柔化
+    val sliceStrokesDp = categories.map { item ->
+        key(item.category) {
+            animateFloatAsState(
+                targetValue = if (item.category == selectedCategory) 17.5f else 12.5f,
+                animationSpec = PulseMotion.snappySpring(),
+                label = "donut_stroke_${item.category}"
+            ).value
+        }
+    }
+    val sliceAlphas = categories.map { item ->
+        key(item.category) {
+            animateFloatAsState(
+                targetValue = if (selectedCategory == null || item.category == selectedCategory) 1f else 0.24f,
+                animationSpec = PulseMotion.interactiveSpring(),
+                label = "donut_alpha_${item.category}"
+            ).value
+        }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -119,54 +151,60 @@ fun CategoryDonutChart(
                         }
                     }
             ) {
-                val baseStroke = 13.dp.toPx()
-                val selectedStroke = 17.dp.toPx()
-                val inset = selectedStroke / 2f + 1.dp.toPx()
+                val maxStroke = 18.dp.toPx()
+                val inset = maxStroke / 2f + 1.dp.toPx()
                 val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
                 val topLeft = Offset(inset, inset)
 
                 var startAngle = -90f
                 categories.forEachIndexed { idx, item ->
                     val sweep = sweeps[idx]
-                    val isSel = item.category == selectedCategory
                     val color = categoryDotColor(item.category, sem.isDark)
-                    val alpha = if (selectedCategory == null || isSel) 1f else 0.25f
                     drawArc(
-                        color = color.copy(alpha = alpha),
+                        color = color.copy(alpha = sliceAlphas[idx]),
                         startAngle = startAngle,
                         sweepAngle = (sweep - 1.5f).coerceAtLeast(1.5f),
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
-                        style = Stroke(width = if (isSel) selectedStroke else baseStroke, cap = StrokeCap.Butt)
+                        style = Stroke(width = sliceStrokesDp[idx].dp.toPx(), cap = StrokeCap.Butt)
                     )
                     startAngle += sweep
                 }
             }
 
             val hideAmounts = LocalPrivacyHideAmounts.current
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = selectedItem?.category ?: "净支出",
-                    style = PulseType.caption,
-                    color = sem.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (hideAmounts) MASKED_MONEY_YUAN else "¥${compactYuan(selectedItem?.amountCents ?: totalExpenseCents)}",
-                    style = PulseType.titleSmall,
-                    color = sem.textPrimary,
-                    maxLines = 1,
-                    softWrap = false
-                )
-                if (selectedItem != null) {
+            AnimatedContent(
+                targetState = selectedItem,
+                transitionSpec = {
+                    (scaleIn(initialScale = 0.86f, animationSpec = PulseMotion.snappySpring()) + fadeIn(tween(170))) togetherWith
+                        (scaleOut(targetScale = 0.88f, animationSpec = tween(110)) + fadeOut(tween(100)))
+                },
+                label = "donut_center_pop"
+            ) { selItem ->
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "${selectedItem.percent.toInt()}%",
+                        text = selItem?.category ?: "净支出",
                         style = PulseType.caption,
-                        color = sem.accent,
-                        maxLines = 1
+                        color = sem.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    Text(
+                        text = if (hideAmounts) MASKED_MONEY_YUAN else "¥${compactYuan(selItem?.amountCents ?: totalExpenseCents)}",
+                        style = PulseType.titleSmall,
+                        color = sem.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    if (selItem != null) {
+                        Text(
+                            text = "${selItem.percent.toInt()}%",
+                            style = PulseType.caption,
+                            color = sem.accent,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -179,11 +217,16 @@ fun CategoryDonutChart(
             categories.take(6).forEach { item ->
                 val color = categoryDotColor(item.category, sem.isDark)
                 val isSel = item.category == selectedCategory
+                val rowBg by animateColorAsState(
+                    targetValue = if (isSel) sem.subCardBg else Color.Transparent,
+                    animationSpec = tween(durationMillis = 170),
+                    label = "donut_leg_bg_${item.category}"
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSel) sem.subCardBg else Color.Transparent)
+                        .background(rowBg)
                         .clickable { onSelectCategory(if (isSel) null else item.category) }
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -445,11 +488,20 @@ fun MonthlyCalendarGrid(
                             else -> trackBg
                         }
                         val cellShape = RoundedCornerShape(8.dp)
+                        val cellScale by animateFloatAsState(
+                            targetValue = if (isSel) 1.045f else 1f,
+                            animationSpec = PulseMotion.snappySpring(),
+                            label = "cal_day_scale_$dayNum"
+                        )
 
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
+                                .graphicsLayer {
+                                    scaleX = cellScale
+                                    scaleY = cellScale
+                                }
                                 .clip(cellShape)
                                 .background(baseCellBg)
                                 .drawBehind {

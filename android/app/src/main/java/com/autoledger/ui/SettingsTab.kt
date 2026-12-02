@@ -13,6 +13,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -133,46 +135,55 @@ fun SettingsAndSystemTab(
             onSelect = { subTab = it }
         )
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp)
-        ) {
-            when (subTab) {
-                0 -> AppearanceAndConnectionSection(
-                    prefs = prefs,
-                    themeMode = themeMode,
-                    accentTheme = accentTheme,
-                    authMe = authMe,
-                    currentDisplayName = currentDisplayName,
-                    currentUsername = currentUsername,
-                    isAdminUser = isAdminUser,
-                    monthlyBudgetCents = monthlyBudgetCents,
-                    custodyName = custodyName,
-                    onSwitchAccountSuccess = onSwitchAccountSuccess,
-                    onChangeThemeMode = onChangeThemeMode,
-                    onChangeAccentTheme = onChangeAccentTheme,
-                    hideAmounts = hideAmounts,
-                    onChangeHideAmounts = onChangeHideAmounts,
-                    notifyAppUpdate = notifyAppUpdate,
-                    onChangeNotifyAppUpdate = onChangeNotifyAppUpdate,
-                    otpStatus = otpStatus,
-                    onOpenOtpVault = onOpenOtpVault,
-                    onRefreshOtpStatus = onRefreshOtpStatus,
-                    onOpenBudgetDialog = onOpenBudgetDialog,
-                    onOpenHistoryImport = onOpenHistoryImport,
-                    onOpenUpdateDialog = onOpenUpdateDialog,
-                    onJumpToMonitor = { subTab = 1 },
-                    onSettingsSaved = onSettingsSaved
-                )
-                else -> {
-                    PermissionsAndMonitoringSection(prefs = prefs)
-                    SimulationAndLogsSection(prefs = prefs)
+        AnimatedContent(
+            targetState = subTab,
+            modifier = Modifier.weight(1f),
+            transitionSpec = {
+                PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.08f)
+            },
+            label = "settings_subtab_content"
+        ) { activeSubTab ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp)
+            ) {
+                when (activeSubTab) {
+                    0 -> AppearanceAndConnectionSection(
+                        prefs = prefs,
+                        themeMode = themeMode,
+                        accentTheme = accentTheme,
+                        authMe = authMe,
+                        currentDisplayName = currentDisplayName,
+                        currentUsername = currentUsername,
+                        isAdminUser = isAdminUser,
+                        monthlyBudgetCents = monthlyBudgetCents,
+                        custodyName = custodyName,
+                        onSwitchAccountSuccess = onSwitchAccountSuccess,
+                        onChangeThemeMode = onChangeThemeMode,
+                        onChangeAccentTheme = onChangeAccentTheme,
+                        hideAmounts = hideAmounts,
+                        onChangeHideAmounts = onChangeHideAmounts,
+                        notifyAppUpdate = notifyAppUpdate,
+                        onChangeNotifyAppUpdate = onChangeNotifyAppUpdate,
+                        otpStatus = otpStatus,
+                        onOpenOtpVault = onOpenOtpVault,
+                        onRefreshOtpStatus = onRefreshOtpStatus,
+                        onOpenBudgetDialog = onOpenBudgetDialog,
+                        onOpenHistoryImport = onOpenHistoryImport,
+                        onOpenUpdateDialog = onOpenUpdateDialog,
+                        onJumpToMonitor = { subTab = 1 },
+                        onSettingsSaved = onSettingsSaved
+                    )
+                    else -> {
+                        PermissionsAndMonitoringSection(prefs = prefs)
+                        SimulationAndLogsSection(prefs = prefs)
+                    }
                 }
+                Spacer(Modifier.height(16.dp))
             }
-            Spacer(Modifier.height(16.dp))
         }
     }
 }
@@ -226,6 +237,7 @@ private fun AppearanceAndConnectionSection(
     var llmKey by remember { mutableStateOf(prefs.llmApiKey) }
     var testResult by remember { mutableStateOf("") }
     var llmTestResult by remember { mutableStateOf("") }
+    var isTestingLlm by remember { mutableStateOf(false) }
 
     val accessibilityRunning = PaymentAccessibilityService.isRunning
     val accessibilityInSystem = remember { RootKeepAliveHelper.isAccessibilityEnabledInSystem(context) }
@@ -367,15 +379,14 @@ private fun AppearanceAndConnectionSection(
                         maxLines = 1,
                         softWrap = false
                     )
-                    Icon(
-                        imageVector = if (expandedSection == "account") Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
+                    PulseRotatingChevron(
+                        expanded = expandedSection == "account",
                         tint = sem.textMuted,
-                        modifier = Modifier.size(18.dp)
+                        size = 18.dp
                     )
                 }
             }
-            if (expandedSection == "account") {
+            PulseExpandableContent(visible = expandedSection == "account") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -562,7 +573,7 @@ private fun AppearanceAndConnectionSection(
                 expanded = expandedSection == "server",
                 onClick = { expandedSection = if (expandedSection == "server") null else "server" }
             )
-            if (expandedSection == "server") {
+            PulseExpandableContent(visible = expandedSection == "server") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -732,7 +743,7 @@ private fun AppearanceAndConnectionSection(
                     )
                 }
             }
-            if (expandedSection == "otp") {
+            PulseExpandableContent(visible = expandedSection == "otp") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -756,7 +767,7 @@ private fun AppearanceAndConnectionSection(
                 expanded = expandedSection == "llm",
                 onClick = { expandedSection = if (expandedSection == "llm") null else "llm" }
             )
-            if (expandedSection == "llm") {
+            PulseExpandableContent(visible = expandedSection == "llm") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -821,12 +832,15 @@ private fun AppearanceAndConnectionSection(
                             )
                         ) { Text("保存并同步", style = PulseType.button, maxLines = 1, softWrap = false) }
                         OutlinedButton(
+                            enabled = !isTestingLlm,
                             onClick = {
                                 saveConnection()
+                                isTestingLlm = true
                                 llmTestResult = "正在测试 DeepSeek Flash 连通性..."
                                 scope.launch(Dispatchers.IO) {
                                     val (ok, msg) = BackendClient(prefs).testDeepSeekFlash()
                                     withContext(Dispatchers.Main) {
+                                        isTestingLlm = false
                                         llmTestResult = (if (ok) "连通正常：" else "测试失败：") + msg
                                     }
                                 }
@@ -836,9 +850,30 @@ private fun AppearanceAndConnectionSection(
                                 .height(40.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             shape = RoundedCornerShape(10.dp)
-                        ) { Text("测试连通", style = PulseType.button, maxLines = 1, softWrap = false) }
+                        ) {
+                            if (isTestingLlm) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = sem.accent
+                                    )
+                                    Text("测试中", style = PulseType.button, maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                Text("测试连通", style = PulseType.button, maxLines = 1, softWrap = false)
+                            }
+                        }
                     }
-                    if (llmTestResult.isNotBlank()) {
+                    if (isTestingLlm) {
+                        InlineDeepSeekLoadingBanner(
+                            progressText = llmTestResult,
+                            isAiActive = true
+                        )
+                    } else if (llmTestResult.isNotBlank()) {
                         Text(llmTestResult, style = PulseType.caption, color = sem.textSecondary)
                     }
                 }
@@ -875,7 +910,7 @@ private fun AppearanceAndConnectionSection(
                     modifier = Modifier.clickable { checkOtaNow() }
                 )
             }
-            if (expandedSection == "ota") {
+            PulseExpandableContent(visible = expandedSection == "ota") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -969,11 +1004,10 @@ private fun SettingsExpandableHeader(
             )
         }
         Spacer(Modifier.width(8.dp))
-        Icon(
-            imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-            contentDescription = null,
+        PulseRotatingChevron(
+            expanded = expanded,
             tint = sem.textMuted,
-            modifier = Modifier.size(18.dp)
+            size = 18.dp
         )
     }
 }

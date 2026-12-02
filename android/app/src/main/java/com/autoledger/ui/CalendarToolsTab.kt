@@ -1,5 +1,6 @@
 package com.autoledger.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -118,12 +119,17 @@ fun CalendarAndToolsTab(
             onSelect = { subTab = it }
         )
 
-        Box(
+        AnimatedContent(
+            targetState = subTab,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-        ) {
-            when (subTab) {
+                .fillMaxWidth(),
+            transitionSpec = {
+                PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.08f)
+            },
+            label = "calendar_subtab_content"
+        ) { activeSubTab ->
+            when (activeSubTab) {
                 0 -> {
                     val dayTxs = remember(overview?.transactions, selectedDay) {
                         val d = selectedDay ?: return@remember emptyList()
@@ -154,13 +160,21 @@ fun CalendarAndToolsTab(
                                             IconButton(onClick = { onShiftMonth(-1) }, modifier = Modifier.size(30.dp)) {
                                                 Icon(LedgerIcons.ChevronLeft, contentDescription = "上月", tint = sem.textSecondary)
                                             }
-                                            Text(
-                                                text = formatYmLabel(selectedYm),
-                                                style = PulseType.titleSmall,
-                                                color = sem.textPrimary,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
+                                            AnimatedContent(
+                                                targetState = selectedYm,
+                                                transitionSpec = {
+                                                    PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.25f)
+                                                },
+                                                label = "cal_ym_slide"
+                                            ) { ymText ->
+                                                Text(
+                                                    text = formatYmLabel(ymText),
+                                                    style = PulseType.titleSmall,
+                                                    color = sem.textPrimary,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
                                             IconButton(onClick = { onShiftMonth(1) }, modifier = Modifier.size(30.dp)) {
                                                 Icon(LedgerIcons.ChevronRight, contentDescription = "下月", tint = sem.textSecondary)
                                             }
@@ -187,63 +201,82 @@ fun CalendarAndToolsTab(
                         }
 
                         item {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${selectedYm.takeLast(2).toIntOrNull() ?: selectedYm}月${selectedDay ?: 1}日 明细",
-                                        style = PulseType.section,
-                                        color = sem.textMuted
+                            AnimatedContent(
+                                targetState = selectedDay,
+                                transitionSpec = {
+                                    PulseMotion.directionalSlide(
+                                        forward = (targetState ?: 0) >= (initialState ?: 0),
+                                        fraction = 0.07f
                                     )
-                                    val expCents = dayStat?.expenseCents ?: 0L
-                                    val incCents = dayStat?.incomeCents ?: 0L
-                                    val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
-                                    val (_, _, daysInMonth) = OverviewParser.parseYmInfo(selectedYm)
-                                    val dailyBudgetCents = if (monthlyBudgetCents > 0L) {
-                                        (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
-                                    } else {
-                                        0L
+                                },
+                                label = "calendar_day_detail"
+                            ) { activeDay ->
+                                val activeDayTxs = remember(overview?.transactions, activeDay) {
+                                    val d = activeDay ?: return@remember emptyList()
+                                    overview?.transactions.orEmpty().filter { tx ->
+                                        val cal = Calendar.getInstance().apply { timeInMillis = tx.occurredAt }
+                                        cal.get(Calendar.DAY_OF_MONTH) == d
                                     }
-                                    val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
-                                    val expText = displayMoneyYuan(expCents)
-                                    val incText = displayMoneyYuan(incCents)
-                                    val summaryText = buildString {
-                                        append("支 $expText")
-                                        if (dailyBudgetCents > 0L && expCents > 0L) {
-                                            val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
-                                            append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
-                                        }
-                                        if (incCents > 0L) append(" · 收 $incText")
-                                        append(" · ${dayTxs.size} 笔")
-                                    }
-                                    Text(
-                                        text = summaryText,
-                                        style = PulseType.label,
-                                        color = if (isDayOverBudget) sem.dangerText else sem.textSecondary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
-                                if (dayTxs.isEmpty()) {
-                                    PulseGroupedSurface {
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .padding(24.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text("当日无消费记录", style = PulseType.meta, color = sem.textMuted)
+                                val activeDayStat = overview?.byDay?.firstOrNull { it.day == activeDay }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${selectedYm.takeLast(2).toIntOrNull() ?: selectedYm}月${activeDay ?: 1}日 明细",
+                                            style = PulseType.section,
+                                            color = sem.textMuted
+                                        )
+                                        val expCents = activeDayStat?.expenseCents ?: 0L
+                                        val incCents = activeDayStat?.incomeCents ?: 0L
+                                        val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
+                                        val (_, _, daysInMonth) = OverviewParser.parseYmInfo(selectedYm)
+                                        val dailyBudgetCents = if (monthlyBudgetCents > 0L) {
+                                            (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
+                                        } else {
+                                            0L
                                         }
+                                        val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
+                                        val expText = displayMoneyYuan(expCents)
+                                        val incText = displayMoneyYuan(incCents)
+                                        val summaryText = buildString {
+                                            append("支 $expText")
+                                            if (dailyBudgetCents > 0L && expCents > 0L) {
+                                                val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
+                                                append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
+                                            }
+                                            if (incCents > 0L) append(" · 收 $incText")
+                                            append(" · ${activeDayTxs.size} 笔")
+                                        }
+                                        Text(
+                                            text = summaryText,
+                                            style = PulseType.label,
+                                            color = if (isDayOverBudget) sem.dangerText else sem.textSecondary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                } else {
-                                    TransactionGroupCard(
-                                        transactions = dayTxs,
-                                        onClickTransaction = onClickTransaction
-                                    )
+                                    if (activeDayTxs.isEmpty()) {
+                                        PulseGroupedSurface {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(24.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("当日无消费记录", style = PulseType.meta, color = sem.textMuted)
+                                            }
+                                        }
+                                    } else {
+                                        TransactionGroupCard(
+                                            transactions = activeDayTxs,
+                                            onClickTransaction = onClickTransaction
+                                        )
+                                    }
                                 }
                             }
                         }
