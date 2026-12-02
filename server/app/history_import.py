@@ -388,14 +388,24 @@ async def try_parse_screenshots_with_llm(
     owner: str = "me",
     user_id: int = 1,
     today: Optional[dt.date] = None,
+    client_api_key: str = "",
+    client_base_url: str = "",
+    client_model: str = "",
 ) -> Optional[List[Dict[str, Any]]]:
-    """可选 AI 增强解析：若服务器启用了 DeepSeek/OpenAI 兼容接口，辅助解析复杂第三方便签/记账 App 截图文本。"""
+    """可选 AI 增强解析：若服务器或客户端配置了 DeepSeek/OpenAI 兼容接口，辅助解析复杂第三方便签/记账 App/短信列表截图文本。"""
     settings = db.get_settings()
-    if not settings.get("llm_enabled"):
-        return None
-    api_key = str(settings.get("llm_api_key") or "").strip()
-    base_url = str(settings.get("llm_base_url") or "").strip().rstrip("/")
-    model = str(settings.get("llm_model") or "deepseek-flash").strip()
+    srv_enabled = bool(settings.get("llm_enabled"))
+    api_key = (str(settings.get("llm_api_key") or "").strip() if srv_enabled else "") or (client_api_key or "").strip()
+    base_url = (
+        (str(settings.get("llm_base_url") or "").strip() if srv_enabled else "")
+        or (client_base_url or "").strip()
+        or "https://api.deepseek.com/v1"
+    ).rstrip("/")
+    model = (
+        (str(settings.get("llm_model") or "").strip() if srv_enabled else "")
+        or (client_model or "").strip()
+        or "deepseek-flash"
+    )
     if not api_key or not base_url:
         return None
 
@@ -410,20 +420,21 @@ async def try_parse_screenshots_with_llm(
         return None
 
     prompt = (
-        f"今天日期是 {ref_today.isoformat()}（东八区）。请从以下多张账单截图的 OCR 文本中提取所有真实单笔交易记录，"
-        "严格忽略月度总支出/总收入汇总行和按钮文字。\n"
+        f"今天日期是 {ref_today.isoformat()}（东八区）。请从以下多张账单或银行动账短信截图的 OCR 文本中提取所有真实单笔交易记录，"
+        "严格忽略月度总支出/总收入汇总行、账户余额数字、取件码、验证码和按钮文字。\n"
         '请只返回 JSON 对象：{"items": [{"merchant": "商户名", "amount_yuan": 12.5, '
         '"direction": "expense 或 income", "occurred_time": "YYYY-MM-DD HH:MM 或 YYYY-MM-DD", '
-        '"channel": "wechat/alipay/manual", "payment_method": "", '
+        '"channel": "wechat/alipay/sms_icbc/sms_cmb/manual", "payment_method": "", '
         f'"category": "从 {",".join(VALID_CATEGORIES)} 中选一个", "purpose": "简短用途", "source_image": 1'
         "}]}\n\n"
         + "\n\n".join(blocks)[:12000]
     )
 
+    chat_url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     try:
         async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(
-                f"{base_url}/chat/completions",
+                chat_url,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json={
                     "model": model,

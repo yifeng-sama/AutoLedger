@@ -617,3 +617,572 @@ async def parse_subscription_screenshot(
         result["price_source"] = "截屏直接识别"
 
     return result
+
+
+SMART_SCREENSHOT_SYSTEM_PROMPT = """你是一位全能中文个人记账与生活信息截图识别专家。用户会随手把手机里的各种截图分享给你，它**不一定**是会员页面，可能是以下 4 种场景之一：
+1. `pickup_sms`：快递取件码短信/驿站通知截图（菜鸟驿站、丰巢、兔喜、驿小哥、多多驿站、京东/顺丰/四通一达等含取件码、货架号、提货码、开箱码）。
+2. `single_tx`：单笔消费/收款截图或单条银行动账短信截图（如单条工行/招行/建行/农行/中行/交行/信用卡扣款或入账短信、单笔微信/支付宝「支付成功」页或单笔「账单详情」页）。
+3. `ledger_bills`：多笔账单列表截图或记账软件账本页面（如微信账单列表、支付宝账单列表、第三方记账 App 账本页、银行流水明细页，或包含 2 条及以上消费/入账记录的短信列表截图）。
+4. `subscription`：会员订阅/连续包月/到期时间页面（如淘宝 88VIP、京东 PLUS、百度网盘 SVIP、B站大会员、Apple Music、骑行卡、宽带/云盘/视频音乐会员管理页）。
+
+请先仔细看图并结合辅助 OCR 文字，精准判定 `scene`，再填写对应字段，严格只输出合法 JSON（不要 markdown 代码块、不要多余说明）：
+- 若 `scene == "pickup_sms"`：提取图中所有未取快递取件码填入 `pickup_codes` 数组（每项含 `code`, `station`, `carrier`, `raw_text`）；严格忽略登录/支付验证码与手机号。
+- 若 `scene == "single_tx"`：填写 `transaction`（`amount_cents` 整数分、`direction`: `"expense"` 或 `"income"`、`merchant`、`category` 限于 餐饮/交通/购物/娱乐/居家/学习/数码/医疗/人情/其他、`purpose`、`payment_method`、`channel`: `wechat/alipay/sms_icbc/sms_cmb/manual`、`occurred_time`: `"YYYY-MM-DD HH:MM"` 或 `""`）。注意：银行动账短信必须严格提取实际消费/支出/收入金额，**绝不能提取账户余额**！
+- 若 `scene == "ledger_bills"`：填写 `bill_hint_count`（估计图中共有几笔独立账单，>=2），不需要逐条展开全部明细（系统会立刻转入专用多笔账本去重与冲突比对界面）。
+- 若 `scene == "subscription"`：完整填写 `subscription`（字段与规则：两位年份补全为 20XX；忽略已过期与优惠券/已省/打车券金额；优先次年自动续费价；单选列表只取选中项；有待生效叠加卡请累加天数并写进 note；画面无续费价则 `amount_cents: 0, price_found: false`）。
+
+严格返回以下 JSON 结构：
+{
+  "scene": "pickup_sms | single_tx | ledger_bills | subscription",
+  "confidence": 0.95,
+  "reason": "一句简短判断依据",
+  "bill_hint_count": 0,
+  "pickup_codes": [
+    {"code": "12-3-4567", "station": "东门菜鸟驿站", "carrier": "菜鸟驿站", "raw_text": ""}
+  ],
+  "transaction": {
+    "amount_cents": 0,
+    "direction": "expense",
+    "merchant": "",
+    "category": "其他",
+    "purpose": "",
+    "payment_method": "",
+    "channel": "manual",
+    "occurred_time": ""
+  },
+  "subscription": {
+    "name": "",
+    "expire_date": "",
+    "amount_cents": 0,
+    "price_found": false,
+    "billing_cycle": "monthly",
+    "renew_mode_hint": "unknown",
+    "category": "娱乐",
+    "note": ""
+  }
+}"""
+
+_SCENE_LABELS = {
+    "pickup_sms": "快递取件码短信",
+    "single_tx": "单笔账单 / 动账短信",
+    "ledger_bills": "多笔账本明细",
+    "subscription": "会员订阅",
+}
+
+_PICKUP_ANCHOR_RE = re.compile(
+    r"(?:取件码|取货码|提货码|开箱码|取件密码|货架号|货架码|入柜码|取件号)"
+    r"[为是:：\s【\[「]*([A-Za-z0-9\-]+(?:\s*[、,，/和及]\s*[A-Za-z0-9\-]+)*)"
+)
+_PICKUP_PING_RE = re.compile(
+    r"凭\s*(?:取件码|取货码|提货码|开箱码|码)?\s*[【\[「]?"
+    r"([A-Za-z0-9]{1,5}(?:-[A-Za-z0-9]{1,6}){1,3}|[A-Za-z]{1,2}\d{3,8}[A-Za-z]?|\d{4,8}[A-Za-z]?)"
+    r"[】\]」]?\s*(?:到店|到|前往|至|取件|取货|取走|提取|领取|取出|自提|开箱)"
+)
+_PICKUP_SHELF_RE = re.compile(r"(?<![A-Za-z0-9\-])([A-Za-z]{0,2}\d{1,4}-[A-Za-z0-9]{1,4}-[A-Za-z0-9]{1,6})(?![A-Za-z0-9\-])")
+_PICKUP_CARRIERS = [
+    ("菜鸟驿站", "菜鸟驿站"), ("菜鸟裹裹", "菜鸟裹裹"), ("菜鸟", "菜鸟驿站"),
+    ("驿小哥", "驿小哥"), ("多多驿站", "多多驿站"), ("丰巢", "丰巢"),
+    ("兔喜生活", "兔喜生活"), ("兔喜", "兔喜生活"), ("妈妈驿站", "妈妈驿站"),
+    ("小兵驿站", "小兵驿站"), ("熊猫快收", "熊猫快收"), ("近邻宝", "近邻宝"),
+    ("京东快递服务站", "京东快递服务站"), ("京东快递", "京东快递"), ("顺丰", "顺丰"),
+    ("中通", "中通"), ("圆通", "圆通"), ("韵达", "韵达"), ("申通", "申通"), ("极兔", "极兔"),
+]
+_SMART_BANK_NAMES = (
+    "工商银行", "工行", "招商银行", "招行", "建设银行", "建行", "农业银行", "农行",
+    "中国银行", "中行", "交通银行", "交行", "平安银行", "中信银行", "浦发银行",
+    "民生银行", "光大银行", "广发银行", "兴业银行", "邮储银行", "邮政储蓄", "信用卡", "储蓄卡",
+)
+_SMART_AMOUNT_LINE_RE = re.compile(
+    r"(?<![A-Za-z0-9.])([+\-−]?)\s*(?:[¥￥]\s*)?(\d{1,6}(?:,\d{3})*\.\d{1,2}|(?<=[+\-−¥￥])\s*\d{1,6})(?:\s*元)?(?![A-Za-z0-9.%])"
+)
+_SMART_BALANCE_STRIP_RE = re.compile(
+    r"(?:活期|可用|账户|当前)?余额(?:为)?\s*(?:人民币|RMB|CNY|[¥￥])?\s*[0-9,]+(?:\.\d{1,2})?\s*元?"
+)
+
+
+def _extract_pickup_codes_fallback(cleaned: List[str]) -> List[Dict[str, str]]:
+    full = "\n".join(cleaned)
+    has_pickup_kw = any(
+        k in full
+        for k in (
+            "取件码", "取货码", "提货码", "开箱码", "货架号", "菜鸟", "丰巢",
+            "兔喜", "驿小哥", "多多驿站", "驿站", "快递柜", "包裹", "快递已到", "已到站",
+        )
+    )
+    if not has_pickup_kw:
+        return []
+    if any(k in full for k in ("验证码", "校验码", "动态密码")) and not any(
+        k in full for k in ("取件码", "取货码", "提货码", "开箱码")
+    ):
+        return []
+
+    codes: List[str] = []
+    for m in _PICKUP_ANCHOR_RE.finditer(full):
+        for tok in re.split(r"[、,，/和及\s]+", m.group(1)):
+            t = tok.strip().strip("-—")
+            if 3 <= len(t) <= 18 and any(ch.isdigit() for ch in t) and not re.fullmatch(r"1[3-9]\d{9}", t):
+                if t not in codes:
+                    codes.append(t)
+    for m in _PICKUP_PING_RE.finditer(full):
+        t = m.group(1).strip()
+        if 3 <= len(t) <= 18 and t not in codes:
+            codes.append(t)
+    if not codes:
+        for m in _PICKUP_SHELF_RE.finditer(full):
+            t = m.group(1).strip()
+            if not re.fullmatch(r"20\d{2}-\d{1,2}-\d{1,2}", t) and t not in codes:
+                codes.append(t)
+    if not codes:
+        return []
+
+    carrier = ""
+    for kw, std in _PICKUP_CARRIERS:
+        if kw in full:
+            carrier = std
+            break
+    station = ""
+    for pat in (
+        r"(?:取件|驿站|自提)?地址[：:]\s*([^，。；！？\r\n]{2,32})",
+        r"(?:已到达|已到|已放至|已存入|存放在|送达至?)\s*([^，。；！？\r\n]{2,32})",
+        r"(?:前往|请到|请至|到)\s*([^，。；！？\r\n]{2,32}?(?:驿站|快递柜|丰巢|服务站|菜鸟|自提点|门店|店))",
+    ):
+        ms = re.search(pat, full)
+        if ms:
+            station = ms.group(1).strip()
+            break
+    if not station:
+        station = carrier or "快递驿站"
+
+    raw_clip = full[:260]
+    return [
+        {"code": c, "station": station, "carrier": carrier, "raw_text": raw_clip}
+        for c in codes[:6]
+    ]
+
+
+def _extract_single_tx_fallback(cleaned: List[str]) -> Optional[Dict[str, Any]]:
+    full = "\n".join(cleaned)
+    no_bal = _SMART_BALANCE_STRIP_RE.sub("", full)
+    amount_cents = 0
+    for m in re.finditer(
+        r"(?:支出|消费|扣款|扣费|付款|代扣|转出|刷卡|实付|支付|收入|入账|退款|退回|转入|到账)"
+        r"(?:[（(][^）)]{1,28}[）)])?\s*(?:人民币|RMB|CNY|[¥￥])?\s*([0-9,]+(?:\.\d{1,2})?)\s*元?",
+        no_bal,
+    ):
+        try:
+            v = float(m.group(1).replace(",", ""))
+            if 0.01 <= v <= 500000.0:
+                amount_cents = int(round(v * 100))
+                break
+        except Exception:
+            pass
+    if amount_cents <= 0:
+        for m in re.finditer(r"(?:人民币|RMB|CNY|[¥￥])\s*([0-9,]+(?:\.\d{1,2})?)", no_bal):
+            try:
+                v = float(m.group(1).replace(",", ""))
+                if 0.01 <= v <= 500000.0:
+                    amount_cents = int(round(v * 100))
+                    break
+            except Exception:
+                pass
+    if amount_cents <= 0:
+        return None
+
+    is_income = any(k in full for k in ("退款", "退回", "冲正", "收款", "转入", "工资", "代发", "收入", "入账", "到账")) and not any(
+        k in full for k in ("支出", "消费", "扣款", "扣费", "付款", "刷卡", "支付成功")
+    )
+    if any(k in full for k in ("退款", "退回", "冲正")):
+        is_income = True
+    direction = "income" if is_income else "expense"
+
+    channel = "manual"
+    payment_method = ""
+    if "工商银行" in full or "工行" in full or "95588" in full:
+        channel = "sms_icbc"
+        payment_method = "工商银行"
+    elif "招商银行" in full or "招行" in full or "95555" in full:
+        channel = "sms_cmb"
+        payment_method = "招商银行"
+    elif "微信" in full or "零钱" in full:
+        channel = "wechat"
+        payment_method = "微信支付"
+    elif "支付宝" in full or "花呗" in full or "余额宝" in full:
+        channel = "alipay"
+        payment_method = "支付宝"
+    else:
+        for bk in _SMART_BANK_NAMES:
+            if bk in full:
+                payment_method = bk
+                break
+
+    tail_m = re.search(r"(?:尾号(?:为)?|账户|卡号[*xX]*)\s*(\d{4})", full)
+    if tail_m and payment_method:
+        payment_method = f"{payment_method}({tail_m.group(1)})"
+
+    merchant = ""
+    for pat in (
+        r"在[【\[]([^】\]]{2,36})[】\]]",
+        r"(?:支出|消费|扣款|收入)[（(]([^）)]{2,36})[）)]",
+        r"(?:商户|收款方|交易对象|商品说明|付款给)[：:\s]*([^\r\n]{2,36})",
+    ):
+        mm = re.search(pat, full)
+        if mm:
+            cand = mm.group(1).strip()
+            if "余额" not in cand:
+                merchant = cand[:36]
+                break
+    if not merchant:
+        merchant = payment_method or ("收入入账" if direction == "income" else "截图记账")
+
+    time_m = re.search(r"(20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?\s+\d{1,2}:\d{2})", full)
+    occ_time = ""
+    if time_m:
+        occ_time = re.sub(r"[年月/.]", "-", time_m.group(1)).replace("日", "").replace("号", "")
+
+    from .classifier import rule_classify
+
+    cat, auto_purpose = rule_classify(merchant=merchant, direction=direction, occurred_at_ms=0)
+    return {
+        "amount_cents": amount_cents,
+        "direction": direction,
+        "merchant": merchant,
+        "category": cat,
+        "purpose": auto_purpose or merchant,
+        "payment_method": payment_method,
+        "channel": channel,
+        "occurred_time": occ_time,
+    }
+
+
+def _classify_and_fallback_smart_screenshot(ocr_lines: List[str]) -> Dict[str, Any]:
+    cleaned = [ln.strip() for raw in (ocr_lines or []) for ln in str(raw).split("\n") if ln.strip()]
+    full = "\n".join(cleaned)
+    lower = full.lower()
+
+    # 1. 强信号：快递取件码短信
+    pickups = _extract_pickup_codes_fallback(cleaned)
+    if pickups:
+        return {
+            "scene": "pickup_sms",
+            "scene_label": _SCENE_LABELS["pickup_sms"],
+            "confidence": 0.94,
+            "reason": f"检测到 {len(pickups)} 个快递取件码",
+            "bill_hint_count": 0,
+            "pickup_codes": pickups,
+            "transaction": None,
+            "subscription": None,
+            "recognized_by": "local_rule_fallback",
+        }
+
+    # 2. 统计各场景特征分
+    ledger_list_kw = sum(
+        1
+        for k in (
+            "账单明细", "月账单", "全部交易类型", "交易明细", "收支明细", "微信账单",
+            "支付宝账单", "本月支出", "总支出", "总收入", "筛选", "记账", "账本",
+        )
+        if k in full
+    )
+    amount_lines = 0
+    for ln in cleaned:
+        if any(bad in ln for bad in ("已省", "原价", "立减", "优惠券", "余额", "总支出", "总收入", "月支出", "月收入")):
+            continue
+        if _SMART_AMOUNT_LINE_RE.search(ln):
+            amount_lines += 1
+
+    has_bank_sms = any(bk in full for bk in _SMART_BANK_NAMES) and any(
+        k in full for k in ("尾号", "余额", "快捷支付", "网上支付", "支出", "消费", "扣款", "入账", "转入", "转出")
+    )
+    has_single_pay = any(
+        k in full for k in ("支付成功", "付款成功", "账单详情", "交易单号", "商户单号", "当前状态")
+    )
+    sub_score = sum(
+        1
+        for k in (
+            "到期", "有效期", "自动续费", "连续包月", "连续包年", "连续包季",
+            "取消订阅", "管理订阅", "续期", "会员中心", "88vip", "plus会员",
+            "svip", "大会员", "骑行卡", "apple music", "黑胶", "绿钻",
+        )
+        if k in lower
+    )
+
+    # 3. 优先判定多笔账单列表（账本 / 微信支付宝账单 / 多条银行短信）
+    if (ledger_list_kw >= 2 and amount_lines >= 2) or (amount_lines >= 3 and sub_score <= 1):
+        return {
+            "scene": "ledger_bills",
+            "scene_label": _SCENE_LABELS["ledger_bills"],
+            "confidence": 0.88,
+            "reason": f"检测到多笔账单明细（约 {amount_lines} 行金额记录）",
+            "bill_hint_count": amount_lines,
+            "pickup_codes": [],
+            "transaction": None,
+            "subscription": None,
+            "recognized_by": "local_rule_fallback",
+        }
+
+    # 4. 单笔银行动账短信或单笔支付结果页
+    if (has_bank_sms or has_single_pay) and sub_score <= 1:
+        tx = _extract_single_tx_fallback(cleaned)
+        if tx is not None:
+            return {
+                "scene": "single_tx",
+                "scene_label": _SCENE_LABELS["single_tx"],
+                "confidence": 0.9,
+                "reason": "检测到银行动账短信或单笔支付截图",
+                "bill_hint_count": 1,
+                "pickup_codes": [],
+                "transaction": tx,
+                "subscription": None,
+                "recognized_by": "local_rule_fallback",
+            }
+
+    # 5. 会员订阅截图
+    if sub_score >= 1:
+        sub_res = _fallback_parse_from_ocr_lines(cleaned)
+        return {
+            "scene": "subscription",
+            "scene_label": _SCENE_LABELS["subscription"],
+            "confidence": 0.85,
+            "reason": f"检测到会员订阅页面特征（{sub_res.get('name', '会员')}）",
+            "bill_hint_count": 0,
+            "pickup_codes": [],
+            "transaction": None,
+            "subscription": sub_res,
+            "recognized_by": "local_rule_fallback",
+        }
+
+    # 6. 兜底：若提取出单笔金额则归为单笔账单，否则若多行金额归为账本列表，最后回退会员
+    if amount_lines >= 2:
+        return {
+            "scene": "ledger_bills",
+            "scene_label": _SCENE_LABELS["ledger_bills"],
+            "confidence": 0.65,
+            "reason": "检测到多处金额信息，按账本明细处理",
+            "bill_hint_count": amount_lines,
+            "pickup_codes": [],
+            "transaction": None,
+            "subscription": None,
+            "recognized_by": "local_rule_fallback",
+        }
+    tx = _extract_single_tx_fallback(cleaned)
+    if tx is not None:
+        return {
+            "scene": "single_tx",
+            "scene_label": _SCENE_LABELS["single_tx"],
+            "confidence": 0.68,
+            "reason": "检测到单笔交易金额，按单笔记账处理",
+            "bill_hint_count": 1,
+            "pickup_codes": [],
+            "transaction": tx,
+            "subscription": None,
+            "recognized_by": "local_rule_fallback",
+        }
+
+    sub_res = _fallback_parse_from_ocr_lines(cleaned)
+    return {
+        "scene": "subscription",
+        "scene_label": _SCENE_LABELS["subscription"],
+        "confidence": 0.5,
+        "reason": "未命中明确账单或短信特征，默认按会员/订阅处理（可手动切换）",
+        "bill_hint_count": 0,
+        "pickup_codes": [],
+        "transaction": None,
+        "subscription": sub_res,
+        "recognized_by": "local_rule_fallback",
+    }
+
+
+async def smart_parse_screenshot(
+    settings: Dict[str, Any],
+    image_base64: str,
+    mime_type: str = "image/jpeg",
+    ocr_lines: Optional[List[str]] = None,
+    client_api_key: str = "",
+    client_base_url: str = "",
+    client_model: str = "",
+) -> Dict[str, Any]:
+    """
+    全能截图自适应识别流水线：
+    1. 优先调用 DeepSeek Flash 多模态一次看图自动判定 4 大场景（pickup_sms / single_tx / ledger_bills / subscription）
+       并同步提取结构化内容；
+    2. 无 Key / 外网失败时自动无缝降级到本地强规则多分类器；
+    3. 当判定为 subscription 且画面未标续费价时，自动联网抓取官方预估价格。
+    """
+    api_key = (settings.get("llm_api_key") or client_api_key or "").strip()
+    base_url = (settings.get("llm_base_url") or client_base_url or "https://api.deepseek.com/v1").strip()
+    model = (settings.get("llm_vision_model") or client_model or settings.get("llm_model") or "deepseek-flash").strip()
+    today = dt.datetime.now(TZ_SHANGHAI).date()
+
+    b64_clean = (image_base64 or "").strip()
+    if b64_clean.startswith("data:"):
+        data_url = b64_clean
+    elif b64_clean:
+        safe_mime = mime_type if mime_type in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
+        data_url = f"data:{safe_mime};base64,{b64_clean}"
+    else:
+        data_url = ""
+
+    result: Optional[Dict[str, Any]] = None
+    vision_error = ""
+
+    if api_key and data_url:
+        user_text = f"今天日期是 {today.strftime('%Y-%m-%d')}（东八区）。请自动判断这张截图属于 4 种场景中的哪一种并提取对应信息，严格输出 JSON。"
+        if ocr_lines:
+            ocr_snippet = " | ".join(s.strip() for s in ocr_lines[:30] if s.strip())[:800]
+            if ocr_snippet:
+                user_text += f"\n（本地辅助OCR文字仅供参考，请以图片视觉内容为准：{ocr_snippet}）"
+
+        payload = {
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 600,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": SMART_SCREENSHOT_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
+                    ],
+                },
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=24.0) as client:
+                resp = await client.post(
+                    _normalize_chat_url(base_url),
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                raw_content = resp.json()["choices"][0]["message"]["content"].strip()
+            m = re.search(r"\{[\s\S]*\}", raw_content)
+            parsed = json.loads(m.group(0) if m else raw_content)
+
+            scene = str(parsed.get("scene") or "").strip().lower()
+            if scene not in _SCENE_LABELS:
+                scene = "subscription"
+            confidence = float(parsed.get("confidence") or 0.85)
+            confidence = max(0.0, min(1.0, confidence))
+            reason = str(parsed.get("reason") or "").strip()[:100]
+            bill_hint_count = max(0, int(parsed.get("bill_hint_count") or 0))
+
+            pickups_out: List[Dict[str, str]] = []
+            if scene == "pickup_sms":
+                raw_pickups = parsed.get("pickup_codes") or []
+                if isinstance(raw_pickups, list):
+                    for p in raw_pickups[:8]:
+                        if not isinstance(p, dict):
+                            continue
+                        c = str(p.get("code") or "").strip()[:32]
+                        if not c:
+                            continue
+                        pickups_out.append(
+                            {
+                                "code": c,
+                                "station": str(p.get("station") or "").strip()[:48],
+                                "carrier": str(p.get("carrier") or "").strip()[:24],
+                                "raw_text": str(p.get("raw_text") or "").strip()[:260],
+                            }
+                        )
+
+            tx_out: Optional[Dict[str, Any]] = None
+            if scene == "single_tx":
+                raw_tx = parsed.get("transaction")
+                if isinstance(raw_tx, dict):
+                    cents = max(0, int(raw_tx.get("amount_cents") or 0))
+                    direction = "income" if str(raw_tx.get("direction") or "").lower() == "income" else "expense"
+                    merchant = str(raw_tx.get("merchant") or "").strip()[:48]
+                    cat = str(raw_tx.get("category") or "其他").strip()
+                    if cat not in VALID_CATEGORIES:
+                        cat = "其他"
+                    purpose = str(raw_tx.get("purpose") or merchant).strip()[:64]
+                    pm = str(raw_tx.get("payment_method") or "").strip()[:36]
+                    ch = str(raw_tx.get("channel") or "manual").strip().lower()
+                    if ch not in ("wechat", "alipay", "sms_icbc", "sms_cmb", "manual"):
+                        ch = "manual"
+                    tx_out = {
+                        "amount_cents": cents,
+                        "direction": direction,
+                        "merchant": merchant,
+                        "category": cat,
+                        "purpose": purpose,
+                        "payment_method": pm,
+                        "channel": ch,
+                        "occurred_time": str(raw_tx.get("occurred_time") or "").strip()[:32],
+                    }
+
+            sub_out: Optional[Dict[str, Any]] = None
+            if scene == "subscription":
+                raw_sub = parsed.get("subscription") if isinstance(parsed.get("subscription"), dict) else parsed
+                name = str(raw_sub.get("name") or "未知会员").strip()[:40] or "未知会员"
+                expire_date = _normalize_date_str(str(raw_sub.get("expire_date") or ""), today)
+                amount_cents = max(0, int(raw_sub.get("amount_cents") or 0))
+                price_found = bool(raw_sub.get("price_found")) and amount_cents > 0
+                cycle = str(raw_sub.get("billing_cycle") or "monthly").strip()
+                if cycle not in ("monthly", "quarterly", "yearly", "once"):
+                    cycle = "monthly"
+                renew_hint = str(raw_sub.get("renew_mode_hint") or "unknown").strip()
+                if renew_hint not in ("auto", "manual", "unknown"):
+                    renew_hint = "unknown"
+                cat = str(raw_sub.get("category") or "娱乐").strip()
+                if cat not in VALID_CATEGORIES:
+                    cat = "娱乐"
+                note = str(raw_sub.get("note") or "").strip()[:140]
+                sub_out = {
+                    "name": name,
+                    "expire_date": expire_date,
+                    "amount_cents": amount_cents if price_found else 0,
+                    "price_found": price_found,
+                    "billing_cycle": cycle,
+                    "renew_mode_hint": renew_hint,
+                    "category": cat,
+                    "note": note,
+                    "recognized_by": f"deepseek_vision ({model})",
+                }
+
+            result = {
+                "scene": scene,
+                "scene_label": _SCENE_LABELS[scene],
+                "confidence": confidence,
+                "reason": reason or f"DeepSeek 视觉识别为{_SCENE_LABELS[scene]}",
+                "bill_hint_count": bill_hint_count,
+                "pickup_codes": pickups_out,
+                "transaction": tx_out,
+                "subscription": sub_out,
+                "recognized_by": f"deepseek_vision ({model})",
+            }
+        except Exception as e:
+            vision_error = str(e)[:120]
+
+    if result is None:
+        result = _classify_and_fallback_smart_screenshot(ocr_lines or [])
+        if vision_error:
+            result["vision_error"] = vision_error
+
+    # 若判定为会员订阅且未在图上标价 -> 自动联网抓取官方参考预估价
+    if result.get("scene") == "subscription" and isinstance(result.get("subscription"), dict):
+        sub_d = result["subscription"]
+        if not sub_d.get("price_found") or int(sub_d.get("amount_cents") or 0) <= 0:
+            est = await estimate_subscription_price_online(
+                name=sub_d["name"],
+                billing_cycle=sub_d["billing_cycle"],
+                settings=settings,
+                override_api_key=client_api_key,
+                override_base_url=client_base_url,
+                override_model=client_model,
+            )
+            sub_d["amount_cents"] = est["amount_cents"]
+            sub_d["amount_yuan"] = est["amount_yuan"]
+            sub_d["price_estimated"] = True
+            sub_d["price_source"] = est["price_source"]
+        else:
+            sub_d["amount_yuan"] = round(int(sub_d["amount_cents"]) / 100.0, 2)
+            sub_d["price_estimated"] = False
+            sub_d["price_source"] = "截屏直接识别"
+
+    return result

@@ -432,6 +432,9 @@ class HistoryImportPreviewRequest(BaseModel):
     screenshots: List[HistoryScreenshotInput] = Field(..., min_length=1, max_length=30)
     owner: str = Field(default="me", pattern="^(me|custody)$")
     use_llm: bool = Field(default=True)
+    client_llm_api_key: str = Field(default="")
+    client_llm_base_url: str = Field(default="")
+    client_llm_model: str = Field(default="")
 
 
 class HistoryImportDecisionItem(BaseModel):

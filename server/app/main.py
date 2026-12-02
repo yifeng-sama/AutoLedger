@@ -117,6 +117,7 @@ from .recurring import execute_recurring_rule, recurring_scheduler
 from .sub_vision import (
     estimate_subscription_price_online,
     parse_subscription_screenshot,
+    smart_parse_screenshot,
     validate_public_https_url,
 )
 from .subscriptions import (
@@ -1582,6 +1583,29 @@ def create_app(
         )
         return {"ok": True, "parsed": parsed}
 
+    @app.post("/api/vision/smart-parse")
+    async def api_smart_parse_screenshot(
+        payload: ScreenshotParseRequest,
+        _: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        safe_base_url = ""
+        if payload.client_llm_base_url.strip():
+            try:
+                safe_base_url = validate_public_https_url(payload.client_llm_base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"自定义大模型地址不安全：{exc}")
+        settings = db.get_settings()
+        parsed = await smart_parse_screenshot(
+            settings=settings,
+            image_base64=payload.image_base64,
+            mime_type=payload.mime_type,
+            ocr_lines=payload.ocr_lines,
+            client_api_key=payload.client_llm_api_key,
+            client_base_url=safe_base_url,
+            client_model=payload.client_llm_model,
+        )
+        return {"ok": True, "result": parsed}
+
     @app.post("/api/subscriptions/estimate-price")
     async def api_estimate_subscription_price(
         payload: PriceEstimateRequest,
@@ -2513,12 +2537,21 @@ def create_app(
         raw_candidates: List[Dict[str, Any]] = []
         used_engine = "rule"
         if payload.use_llm:
+            safe_client_url = ""
+            if payload.client_llm_base_url.strip():
+                try:
+                    safe_client_url = validate_public_https_url(payload.client_llm_base_url)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"自定义大模型地址不安全：{exc}")
             llm_items = await try_parse_screenshots_with_llm(
                 screenshots=screenshots_dicts,
                 db=db,
                 owner=payload.owner,
                 user_id=uid,
                 today=today,
+                client_api_key=payload.client_llm_api_key,
+                client_base_url=safe_client_url,
+                client_model=payload.client_llm_model,
             )
             if llm_items:
                 raw_candidates = llm_items

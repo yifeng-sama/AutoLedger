@@ -2485,6 +2485,107 @@ class AutoLedgerServerTests(unittest.TestCase):
         self.assertFalse(ov3["summary"]["my_balance_calibrated"])
         self.assertEqual(ov3["summary"]["my_balance_cents"], 200000 - 4500 - 9900 - 3550 + 10000)
 
+    def test_v2210_smart_screenshot_adaptive_parse(self):
+        # 1. 快递取件码短信截图 -> 自动识别为 pickup_sms 并提取多码
+        r_pick = self.client.post(
+            "/api/vision/smart-parse",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "106900008888",
+                    "【菜鸟驿站】您的包裹已到达东门菜鸟驿站，凭取件码12-3-4567、12-3-4568到店领取。",
+                ]
+            },
+        )
+        self.assertEqual(r_pick.status_code, 200)
+        res_pick = r_pick.json()["result"]
+        self.assertEqual(res_pick["scene"], "pickup_sms")
+        codes = [x["code"] for x in res_pick["pickup_codes"]]
+        self.assertIn("12-3-4567", codes)
+        self.assertIn("12-3-4568", codes)
+
+        # 2. 银行动账短信截图 -> 自动识别为 single_tx，严格排除账户余额
+        r_sms = self.client.post(
+            "/api/vision/smart-parse",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "95555",
+                    "【招商银行】您尾号1234储蓄卡12月02日12:18在【支付宝-瑞幸咖啡】快捷支付扣款人民币19.90元，可用余额3520.10元。",
+                ]
+            },
+        )
+        self.assertEqual(r_sms.status_code, 200)
+        res_sms = r_sms.json()["result"]
+        self.assertEqual(res_sms["scene"], "single_tx")
+        self.assertEqual(res_sms["transaction"]["amount_cents"], 1990)
+        self.assertEqual(res_sms["transaction"]["direction"], "expense")
+        self.assertIn("瑞幸", res_sms["transaction"]["merchant"])
+        self.assertIn("1234", res_sms["transaction"]["payment_method"])
+
+        # 3. 第三方账本/微信账单多笔明细截图 -> 自动识别为 ledger_bills
+        r_ledger = self.client.post(
+            "/api/vision/smart-parse",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "微信账单",
+                    "2026年12月 全部交易类型",
+                    "支出 ¥128.50 收入 ¥0.00",
+                    "星巴克咖啡 -32.00",
+                    "12月2日 09:15",
+                    "美团外卖 -28.50",
+                    "12月1日 18:30",
+                    "地铁出行 -6.00",
+                    "12月1日 08:20",
+                ]
+            },
+        )
+        self.assertEqual(r_ledger.status_code, 200)
+        res_ledger = r_ledger.json()["result"]
+        self.assertEqual(res_ledger["scene"], "ledger_bills")
+        self.assertGreaterEqual(res_ledger["bill_hint_count"], 3)
+
+        # 4. 会员中心到期截图 -> 自动识别为 subscription 并估价
+        r_sub = self.client.post(
+            "/api/vision/smart-parse",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "88VIP会员中心",
+                    "88VIP生活卡",
+                    "2027-03-06到期",
+                ]
+            },
+        )
+        self.assertEqual(r_sub.status_code, 200)
+        res_sub = r_sub.json()["result"]
+        self.assertEqual(res_sub["scene"], "subscription")
+        self.assertEqual(res_sub["subscription"]["name"], "淘宝88VIP")
+        self.assertEqual(res_sub["subscription"]["expire_date"], "2027-03-06")
+        self.assertEqual(res_sub["subscription"]["amount_cents"], 8800)
+
+        # 5. 自定义大模型地址 SSRF 拦截校验（同时覆盖 smart-parse 与 preview-screenshots）
+        r_ssrf = self.client.post(
+            "/api/vision/smart-parse",
+            headers=self.headers,
+            json={
+                "ocr_lines": ["测试"],
+                "client_llm_base_url": "http://127.0.0.1:8000/v1",
+            },
+        )
+        self.assertEqual(r_ssrf.status_code, 400)
+        r_ssrf2 = self.client.post(
+            "/api/import/preview-screenshots",
+            headers=self.headers,
+            json={
+                "screenshots": [{"image_index": 1, "ocr_lines": ["星巴克 -32.00"]}],
+                "use_llm": True,
+                "client_llm_base_url": "https://169.254.169.254/latest",
+            },
+        )
+        self.assertEqual(r_ssrf2.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
