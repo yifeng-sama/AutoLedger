@@ -87,7 +87,7 @@ sequenceDiagram
 | **`service/` & `parser/`** | 自动捕获、OCR、快递取件码、短信解析与离线补传 |
 | └ `PaymentAccessibilityService.kt` | 无障碍节点监听 + Android 11+ 静默截屏内存态 ML Kit 中文 OCR 兜底 |
 | └ `BankSmsReceiver.kt` / `SmsInboxObserver.kt` | 银行动账短信、快递取件码短信与加密验证码发件监听 |
-| └ `BankSmsParser.kt` / `PaymentScreenParser.kt` / `PickupCodeParser.kt` / `SubscriptionOcrParser.kt` | 多渠道支付文本、动账短信、多驿站取件码与会员截图解析规则 |
+| └ `BankSmsParser.kt` / `PaymentScreenParser.kt` / `PickupCodeParser.kt` / `SubscriptionOcrParser.kt` / `SmartScreenshotClassifier.kt` | 多渠道支付文本、动账短信、多驿站取件码、会员截图及四场景自适应离线分类规则 |
 | └ `CapturePipeline.kt` / `PickupCodePipeline.kt` / `OtpRelayPipeline.kt` & `SyncWorker.kt` | 统一入库、离线取件码队列同步、通知触发与 WorkManager 后台断点补传 |
 | └ `PickupLiveService.kt` & `OtpArrivalWatcher.kt` | Android 16 实时胶囊 `specialUse` 前景服务（无未取件自动退出零耗电）与跨机后台长轮询 |
 | └ `RootKeepAliveHelper.kt` | 可选 Root 环境下拉活无障碍服务与电池白名单 |
@@ -95,7 +95,8 @@ sequenceDiagram
 | └ `LedgerNotificationHelper.kt` & `NotificationActionReceiver.kt` | 通知栏直接回复（`RemoteInput`）、一键撤销、Android 16 Live Updates（`setShortCriticalText` / 锁屏与解锁自适应胶囊）与诊断自检 |
 | └ `HyperFocusHelper.kt` | 可选小米澎湃 OS 焦点通知与超级岛 V3 长驻适配 |
 | **`ui/`** | Jetpack Compose 界面层（PulseLedger 视觉体系） |
-| └ `AppTheme.kt` & `PulsePrimitives.kt` | 主题令牌、5 套强调色、4 套语义防冲突色移表、独立 6 大类色盘、`LocalPrivacyHideAmounts` 全局一键脱敏引擎（`PulseAmountText` / `displayMoneyYuan` / `maskMoneyInText` / `PrivacyEyeToggle`）、形状图腾（`KindGlyph`）、超支动态红条（`PulseBudgetMeter`）、6 格续航条（`RunwayMeter`） |
+| └ `AppTheme.kt` / `PulseMotion.kt` / `PulsePrimitives.kt` | 主题令牌、5 套强调色、4 套防冲突色移表、统一苹果阻尼弹簧规范（`PulseMotion` / `PulseExpandableContent` / `PulseRotatingChevron`）、全局隐私脱敏动画（`PulseAmountText` / `PrivacyEyeToggle`）、iOS 滑动胶囊滑块（`PulseSegmentedToggle`）、弹簧下划线导航（`PulseSubTabRow`）、动态预算条（`PulseBudgetMeter`）与 6 格续航条 |
+| └ `SmartScreenshotComponents.kt` | 非阻塞「卡片上传 → 顶部扫描横条 → Apple Pay 绿线成圆打勾 → 三段串行收尾」动效宿主（`ScreenshotMorphOverlay` / `ScreenshotMorphSlotSpacer`）、离线横行 OCR 合并与结果类型纠偏条 |
 | └ `LedgerIcons.kt` | 轻量自绘矢量图标集（含隐私睁/闭眼图标，替代 14MB `material-icons-extended`） |
 | └ `MonthlyHomeTab.kt` & `ChartsComponents.kt` | Tab 0 大呼吸感全屏仪表盘（本月净支出 + 我的余额校准 + 待扣/亲属卡）、环形图、每日柱状图、日均预算水位填充月历 |
 | └ `CalendarToolsTab.kt` & `PlanningComponents.kt` | Tab 1 日历、带双段进度条的 6 大类预算规划表、近期预付款、报销核销、固定账单 |
