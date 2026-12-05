@@ -3774,6 +3774,118 @@ class AutoLedgerServerTests(unittest.TestCase):
             self.assertTrue(r_list.json()["encrypted"])
             app_snap.state.db.close()
 
+    def test_v2226_aa_multi_person_split_and_partial_settle(self) -> None:
+        """测试多人 AA 自动分摊（含自己 / 全额代垫）及按人数分批核销实时冲抵净支出"""
+        now_ms = int(time.time() * 1000)
+
+        # 1. 4 人含自己 AA：总花费 ¥200 -> 人均 ¥50，别人 3 人共欠 ¥150
+        r1 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "aa-4p-1",
+                "occurred_at": now_ms,
+                "amount_cents": 20000,
+                "direction": "expense",
+                "channel": "manual",
+                "merchant": "海底捞",
+                "category": "餐饮",
+                "purpose": "4人聚餐",
+                "purpose_source": "user",
+                "reimburse_status": "pending",
+                "aa_total_people": 4,
+                "aa_include_self": True,
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        tx1 = r1.json()["transaction"]
+        self.assertEqual(tx1["aa_total_people"], 4)
+        self.assertTrue(tx1["aa_include_self"])
+        self.assertEqual(tx1["aa_owed_people"], 3)
+        self.assertEqual(tx1["aa_per_person_cents"], 5000)
+        self.assertEqual(tx1["reimburse_amount_cents"], 15000)
+        self.assertEqual(tx1["aa_remaining_people"], 3)
+        self.assertEqual(tx1["aa_remaining_cents"], 15000)
+
+        # 核销 1 人 -> 仍为 pending，实时冲抵净支出为 15000，待收 10000
+        rs1 = self.client.post(
+            f"/api/transactions/{tx1['id']}/reimburse/settle",
+            headers=self.headers,
+            json={"settle_people": 1},
+        )
+        self.assertEqual(rs1.status_code, 200)
+        t_after1 = rs1.json()
+        self.assertEqual(t_after1["reimburse_status"], "pending")
+        self.assertEqual(t_after1["aa_settled_people"], 1)
+        self.assertEqual(t_after1["aa_settled_cents"], 5000)
+        self.assertEqual(t_after1["aa_remaining_people"], 2)
+        self.assertEqual(t_after1["aa_remaining_cents"], 10000)
+
+        ov1 = self.client.get("/api/monthly-overview", headers=self.headers).json()
+        self.assertEqual(ov1["summary"]["net_expense_cents"], 15000)
+        self.assertEqual(ov1["summary"]["pending_reimburse_cents"], 10000)
+
+        # 再核销剩余 2 人 -> 自动归档 settled，净支出只剩自己承担的 ¥50 (5000 分)
+        rs2 = self.client.post(
+            f"/api/transactions/{tx1['id']}/reimburse/settle",
+            headers=self.headers,
+            json={"settle_people": 2},
+        )
+        self.assertEqual(rs2.status_code, 200)
+        t_after2 = rs2.json()
+        self.assertEqual(t_after2["reimburse_status"], "settled")
+        self.assertEqual(t_after2["aa_settled_people"], 3)
+        self.assertEqual(t_after2["aa_settled_cents"], 15000)
+        self.assertEqual(t_after2["aa_remaining_people"], 0)
+        self.assertEqual(t_after2["aa_remaining_cents"], 0)
+
+        ov2 = self.client.get("/api/monthly-overview", headers=self.headers).json()
+        self.assertEqual(ov2["summary"]["net_expense_cents"], 5000)
+        self.assertEqual(ov2["summary"]["pending_reimburse_cents"], 0)
+
+        # 2. 3 人全额代垫：总花费 ¥100 (10000 分)，aa_include_self=False，共 3 人各欠 ¥33.33
+        r2 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "aa-3p-adv",
+                "occurred_at": now_ms + 1000,
+                "amount_cents": 10000,
+                "direction": "expense",
+                "channel": "manual",
+                "merchant": "买电影票",
+                "category": "娱乐",
+                "reimburse_status": "pending",
+                "reimburse_amount_cents": 10000,
+                "aa_total_people": 3,
+                "aa_include_self": False,
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        tx2 = r2.json()["transaction"]
+        self.assertEqual(tx2["aa_owed_people"], 3)
+        self.assertEqual(tx2["aa_per_person_cents"], 3333)
+
+        # 核销 1 人 (3333) 再核销剩余 2 人 -> 最后 1 分误差归零，结清至 ¥100 (10000)
+        p1 = self.client.post(
+            f"/api/transactions/{tx2['id']}/reimburse/settle",
+            headers=self.headers,
+            json={"settle_people": 1},
+        ).json()
+        self.assertEqual(p1["reimburse_status"], "pending")
+        self.assertEqual(p1["aa_settled_cents"], 3333)
+        self.assertEqual(p1["aa_remaining_people"], 2)
+        self.assertEqual(p1["aa_remaining_cents"], 6667)
+
+        p2 = self.client.post(
+            f"/api/transactions/{tx2['id']}/reimburse/settle",
+            headers=self.headers,
+            json={"settle_people": 2},
+        ).json()
+        self.assertEqual(p2["reimburse_status"], "settled")
+        self.assertEqual(p2["aa_settled_cents"], 10000)
+        self.assertEqual(p2["aa_remaining_cents"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

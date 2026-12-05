@@ -85,6 +85,7 @@ from .models import (
     RecurringRuleUpdate,
     RegisterRequest,
     ReimburseBatchSettleRequest,
+    ReimburseSettleRequest,
     ScheduleScreenshotParseRequest,
     ScheduleSettingsUpdate,
     ScreenshotParseRequest,
@@ -205,6 +206,10 @@ def _effective_expense_cents(tx: Dict[str, Any]) -> int:
         return 0
     if tx["reimburse_status"] == "settled":
         return max(0, int(tx["amount_cents"]) - int(tx["reimburse_amount_cents"]))
+    if tx["reimburse_status"] == "pending":
+        settled_part = int(tx.get("aa_settled_cents") or 0)
+        if settled_part > 0:
+            return max(0, int(tx["amount_cents"]) - settled_part)
     return int(tx["amount_cents"])
 
 
@@ -313,7 +318,7 @@ def create_app(
     # 公网强制加密托管模式下关闭公开 OpenAPI 文档与旧版 Web 入口，收敛暴露面
     app = FastAPI(
         title="AutoLedger 自动记账后端",
-        version="2.2.25",
+        version="2.2.26",
         lifespan=lifespan,
         docs_url=None if strict_cloud_mode else "/docs",
         redoc_url=None if strict_cloud_mode else "/redoc",
@@ -440,7 +445,7 @@ def create_app(
         return {
             "ok": True,
             "service": "auto-ledger",
-            "version": "2.2.25",
+            "version": "2.2.26",
             "server_time": int(time.time() * 1000),
             "encrypted_transport_enabled": bool(resolved_transport_secret),
             "encrypted_transport_required": False,
@@ -1262,10 +1267,21 @@ def create_app(
             elif patch.reimburse_status == "none":
                 updates["reimbursed_at"] = None
                 updates["reimburse_amount_cents"] = 0
+                updates["aa_total_people"] = 0
+                updates["aa_settled_people"] = 0
+                updates["aa_settled_cents"] = 0
         if patch.reimburse_amount_cents is not None:
             updates["reimburse_amount_cents"] = patch.reimburse_amount_cents
         if patch.reimburse_note is not None:
             updates["reimburse_note"] = patch.reimburse_note.strip()[:120]
+        if patch.aa_total_people is not None:
+            updates["aa_total_people"] = max(0, int(patch.aa_total_people))
+        if patch.aa_include_self is not None:
+            updates["aa_include_self"] = 1 if patch.aa_include_self else 0
+        if patch.aa_settled_people is not None:
+            updates["aa_settled_people"] = max(0, int(patch.aa_settled_people))
+        if patch.aa_settled_cents is not None:
+            updates["aa_settled_cents"] = max(0, int(patch.aa_settled_cents))
         if patch.confirm_status is not None and not (patch.confirm_status == "pending" and not was_pending):
             updates["confirm_status"] = patch.confirm_status
 
@@ -1432,16 +1448,60 @@ def create_app(
     @app.post("/api/transactions/{tx_id}/reimburse/settle", response_model=TransactionOut)
     async def settle_reimburse(
         tx_id: int,
+        req: Optional[ReimburseSettleRequest] = Body(default=None),
         user: Dict[str, Any] = Depends(get_current_user),
     ) -> TransactionOut:
         uid = int(user["id"])
         tx = db.find_tx_by_id(tx_id, user_id=uid)
         if not tx or tx["is_deleted"]:
             raise HTTPException(status_code=404, detail="账单不存在")
-        amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
+        target_amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
+        owed_people = int(tx.get("aa_owed_people") or 0)
+        per_person = int(tx.get("aa_per_person_cents") or 0)
+        cur_settled_people = int(tx.get("aa_settled_people") or 0)
+        cur_settled_cents = int(tx.get("aa_settled_cents") or 0)
+
+        if req is not None and req.settle_people is not None and owed_people > 1:
+            add_people = max(1, int(req.settle_people))
+            new_people = min(owed_people, cur_settled_people + add_people)
+            if new_people >= owed_people:
+                updated, _ = _apply_update(
+                    tx,
+                    TransactionUpdate(
+                        reimburse_status="settled",
+                        reimburse_amount_cents=target_amt,
+                        aa_settled_people=owed_people,
+                        aa_settled_cents=target_amt,
+                    ),
+                    user_id=uid,
+                )
+            else:
+                add_cents = (
+                    int(req.settle_amount_cents)
+                    if (req.settle_amount_cents is not None and req.settle_amount_cents > 0)
+                    else (per_person * add_people if per_person > 0 else (target_amt * add_people) // owed_people)
+                )
+                new_settled_cents = min(target_amt, cur_settled_cents + max(0, add_cents))
+                updated, _ = _apply_update(
+                    tx,
+                    TransactionUpdate(
+                        reimburse_status="pending",
+                        reimburse_amount_cents=target_amt,
+                        aa_settled_people=new_people,
+                        aa_settled_cents=new_settled_cents,
+                    ),
+                    user_id=uid,
+                )
+            return TransactionOut(**updated)
+
         updated, _ = _apply_update(
             tx,
-            TransactionUpdate(reimburse_status="settled", reimburse_amount_cents=amt),
+            TransactionUpdate(
+                reimburse_status="settled",
+                reimburse_amount_cents=target_amt,
+                aa_settled_people=owed_people,
+                aa_settled_cents=target_amt,
+            ),
             user_id=uid,
         )
         return TransactionOut(**updated)
@@ -1459,14 +1519,21 @@ def create_app(
             tx = db.find_tx_by_id(int(tx_id), user_id=uid)
             if not tx or tx["is_deleted"] or tx.get("reimburse_status") != "pending":
                 continue
-            amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
+            target_amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
+            cur_settled_c = int(tx.get("aa_settled_cents") or 0)
+            owed_p = int(tx.get("aa_owed_people") or 0)
             updated, _ = _apply_update(
                 tx,
-                TransactionUpdate(reimburse_status="settled", reimburse_amount_cents=amt),
+                TransactionUpdate(
+                    reimburse_status="settled",
+                    reimburse_amount_cents=target_amt,
+                    aa_settled_people=owed_p,
+                    aa_settled_cents=target_amt,
+                ),
                 user_id=uid,
             )
             settled_count += 1
-            total_settled_cents += amt
+            total_settled_cents += max(0, target_amt - cur_settled_c)
             settled_items.append(updated)
         return {
             "ok": True,
@@ -1490,7 +1557,8 @@ def create_app(
             ).fetchall()
         items = [db.row_to_tx(r) for r in rows]
         total_cents = sum(
-            (int(t["reimburse_amount_cents"]) or int(t["amount_cents"])) for t in items
+            max(0, (int(t["reimburse_amount_cents"]) or int(t["amount_cents"])) - int(t.get("aa_settled_cents") or 0))
+            for t in items
         )
         return {
             "count": len(items),
@@ -1663,7 +1731,7 @@ def create_app(
         with db.connection() as conn:
             post_rows = conn.execute(
                 """
-                SELECT amount_cents, direction, tx_kind, reimburse_status, reimburse_amount_cents
+                SELECT amount_cents, direction, tx_kind, reimburse_status, reimburse_amount_cents, aa_settled_cents
                 FROM transactions
                 WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = 'me' AND tx_kind = 'normal' AND occurred_at > ?
                 """,
@@ -1688,7 +1756,8 @@ def create_app(
         )
 
         pending_reimb_cents = sum(
-            (int(t["reimburse_amount_cents"]) or int(t["amount_cents"])) for t in pending_reimb_txs
+            max(0, (int(t["reimburse_amount_cents"]) or int(t["amount_cents"])) - int(t.get("aa_settled_cents") or 0))
+            for t in pending_reimb_txs
         )
 
         # 本月会员预扣 + 手动近期预付款（若上月未购买则自动顺延至当前月）+ 6大类月度预算进度

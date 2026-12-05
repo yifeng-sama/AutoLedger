@@ -162,10 +162,23 @@ async def ingest_transaction(
             updates["owner"] = payload.owner
         if was_pending and payload.reimburse_status in ("pending", "settled"):
             updates["reimburse_status"] = payload.reimburse_status
-            updates["reimburse_amount_cents"] = payload.reimburse_amount_cents or existing_exact["amount_cents"]
+            aa_total = max(0, int(payload.aa_total_people or 0))
+            aa_inc_self = bool(payload.aa_include_self)
+            owed_p = (aa_total - 1 if aa_inc_self else aa_total) if (aa_total > 0 and (not aa_inc_self or aa_total >= 2)) else 0
+            per_p = (existing_exact["amount_cents"] + aa_total // 2) // aa_total if aa_total > 0 else 0
+            auto_amt = min(existing_exact["amount_cents"], per_p * owed_p) if owed_p > 0 else existing_exact["amount_cents"]
+            target_amt = payload.reimburse_amount_cents or auto_amt
+            updates["reimburse_amount_cents"] = target_amt
             updates["reimburse_note"] = payload.reimburse_note.strip()[:120]
+            updates["aa_total_people"] = aa_total
+            updates["aa_include_self"] = 1 if aa_inc_self else 0
             if payload.reimburse_status == "settled":
                 updates["reimbursed_at"] = now
+                updates["aa_settled_people"] = owed_p
+                updates["aa_settled_cents"] = target_amt
+            else:
+                updates["aa_settled_people"] = min(owed_p, max(0, int(payload.aa_settled_people or 0))) if owed_p > 0 else 0
+                updates["aa_settled_cents"] = min(target_amt, max(0, int(payload.aa_settled_cents or 0)))
         if updates:
             updates["updated_at"] = now
             set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
@@ -412,9 +425,27 @@ async def ingest_transaction(
         )
 
     reimburse_status = payload.reimburse_status
+    aa_total_people = max(0, int(payload.aa_total_people or 0))
+    aa_include_self = bool(payload.aa_include_self)
+    owed_people = (aa_total_people - 1 if aa_include_self else aa_total_people) if (aa_total_people > 0 and (not aa_include_self or aa_total_people >= 2)) else 0
+    per_person_cents = (payload.amount_cents + aa_total_people // 2) // aa_total_people if aa_total_people > 0 else 0
     reimburse_amount_cents = payload.reimburse_amount_cents
     if reimburse_status in ("pending", "settled") and reimburse_amount_cents <= 0:
-        reimburse_amount_cents = payload.amount_cents
+        reimburse_amount_cents = (
+            min(payload.amount_cents, per_person_cents * owed_people)
+            if owed_people > 0
+            else payload.amount_cents
+        )
+    if reimburse_status == "none":
+        aa_total_people = 0
+        aa_settled_people = 0
+        aa_settled_cents = 0
+    elif reimburse_status == "settled":
+        aa_settled_people = owed_people
+        aa_settled_cents = reimburse_amount_cents
+    else:
+        aa_settled_people = min(owed_people, max(0, int(payload.aa_settled_people or 0))) if owed_people > 0 else 0
+        aa_settled_cents = min(reimburse_amount_cents, max(0, int(payload.aa_settled_cents or 0)))
     reimbursed_at = now if reimburse_status == "settled" else None
 
     initial_sources = [
@@ -435,8 +466,9 @@ async def ingest_transaction(
                 payment_method, card_last4, merchant, category, purpose,
                 purpose_source, device_name, raw_text, owner, tx_kind,
                 reimburse_status, reimburse_amount_cents, reimburse_note, reimbursed_at,
+                aa_total_people, aa_include_self, aa_settled_people, aa_settled_cents,
                 merged_sources, merged_event_ids, confirm_status, is_deleted, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 user_id,
@@ -459,6 +491,10 @@ async def ingest_transaction(
                 reimburse_amount_cents,
                 payload.reimburse_note.strip()[:120],
                 reimbursed_at,
+                aa_total_people,
+                1 if aa_include_self else 0,
+                aa_settled_people,
+                aa_settled_cents,
                 json.dumps(initial_sources, ensure_ascii=False),
                 json.dumps(initial_event_ids, ensure_ascii=False),
                 payload.confirm_status,

@@ -233,6 +233,10 @@ class Database:
                     reimburse_amount_cents INTEGER NOT NULL DEFAULT 0,
                     reimburse_note TEXT NOT NULL DEFAULT '',
                     reimbursed_at INTEGER,
+                    aa_total_people INTEGER NOT NULL DEFAULT 0,
+                    aa_include_self INTEGER NOT NULL DEFAULT 1,
+                    aa_settled_people INTEGER NOT NULL DEFAULT 0,
+                    aa_settled_cents INTEGER NOT NULL DEFAULT 0,
                     merged_sources TEXT NOT NULL DEFAULT '[]',
                     merged_event_ids TEXT NOT NULL DEFAULT '[]',
                     confirm_status TEXT NOT NULL DEFAULT 'confirmed',
@@ -530,6 +534,10 @@ class Database:
                 ("reimburse_amount_cents", "INTEGER NOT NULL DEFAULT 0"),
                 ("reimburse_note", "TEXT NOT NULL DEFAULT ''"),
                 ("reimbursed_at", "INTEGER"),
+                ("aa_total_people", "INTEGER NOT NULL DEFAULT 0"),
+                ("aa_include_self", "INTEGER NOT NULL DEFAULT 1"),
+                ("aa_settled_people", "INTEGER NOT NULL DEFAULT 0"),
+                ("aa_settled_cents", "INTEGER NOT NULL DEFAULT 0"),
                 ("confirm_status", "TEXT NOT NULL DEFAULT 'confirmed'"),
             ]
             for col_name, col_def in migrations:
@@ -676,6 +684,34 @@ class Database:
         d["reimburse_amount_cents"] = int(d.get("reimburse_amount_cents") or 0)
         d["reimburse_amount_yuan"] = round(d["reimburse_amount_cents"] / 100.0, 2)
         d["reimburse_note"] = d.get("reimburse_note") or ""
+        aa_total = max(0, int(d.get("aa_total_people") or 0))
+        aa_inc_self = bool(int(d.get("aa_include_self") if d.get("aa_include_self") is not None else 1))
+        aa_settled_p = max(0, int(d.get("aa_settled_people") or 0))
+        aa_settled_c = max(0, int(d.get("aa_settled_cents") or 0))
+        d["aa_total_people"] = aa_total
+        d["aa_include_self"] = aa_inc_self
+        d["aa_settled_people"] = aa_settled_p
+        d["aa_settled_cents"] = aa_settled_c
+        amt_c = int(d.get("amount_cents") or 0)
+        reimb_c = int(d["reimburse_amount_cents"])
+        if aa_total > 0 and (not aa_inc_self or aa_total >= 2):
+            owed_p = aa_total - 1 if aa_inc_self else aa_total
+            per_p = (amt_c + aa_total // 2) // aa_total
+        else:
+            owed_p = 0
+            per_p = 0
+        d["aa_owed_people"] = owed_p
+        d["aa_per_person_cents"] = per_p
+        target_reimb = reimb_c if reimb_c > 0 else amt_c
+        if d["reimburse_status"] == "settled":
+            d["aa_remaining_people"] = 0
+            d["aa_remaining_cents"] = 0
+        elif d["reimburse_status"] == "pending":
+            d["aa_remaining_people"] = max(0, owed_p - aa_settled_p) if owed_p > 0 else 0
+            d["aa_remaining_cents"] = max(0, target_reimb - aa_settled_c)
+        else:
+            d["aa_remaining_people"] = 0
+            d["aa_remaining_cents"] = 0
         d["confirm_status"] = d.get("confirm_status") or "confirmed"
         d["is_deleted"] = bool(d["is_deleted"])
         try:

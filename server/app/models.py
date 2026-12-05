@@ -26,6 +26,10 @@ class TransactionIngest(BaseModel):
     reimburse_status: str = Field(default="none", pattern="^(none|pending|settled)$")
     reimburse_amount_cents: int = Field(default=0, ge=0)
     reimburse_note: str = Field(default="")
+    aa_total_people: int = Field(default=0, ge=0, le=99)
+    aa_include_self: bool = Field(default=True)
+    aa_settled_people: int = Field(default=0, ge=0, le=99)
+    aa_settled_cents: int = Field(default=0, ge=0)
     confirm_status: str = Field(default="confirmed", pattern="^(pending|confirmed)$")
 
 
@@ -43,6 +47,10 @@ class TransactionUpdate(BaseModel):
     reimburse_status: Optional[str] = Field(default=None, pattern="^(none|pending|settled)$")
     reimburse_amount_cents: Optional[int] = Field(default=None, ge=0)
     reimburse_note: Optional[str] = None
+    aa_total_people: Optional[int] = Field(default=None, ge=0, le=99)
+    aa_include_self: Optional[bool] = None
+    aa_settled_people: Optional[int] = Field(default=None, ge=0, le=99)
+    aa_settled_cents: Optional[int] = Field(default=None, ge=0)
     confirm_status: Optional[str] = Field(default=None, pattern="^(pending|confirmed)$")
 
 
@@ -70,6 +78,14 @@ class TransactionOut(BaseModel):
     reimburse_amount_yuan: float
     reimburse_note: str
     reimbursed_at: Optional[int] = None
+    aa_total_people: int = 0
+    aa_include_self: bool = True
+    aa_settled_people: int = 0
+    aa_settled_cents: int = 0
+    aa_owed_people: int = 0
+    aa_per_person_cents: int = 0
+    aa_remaining_people: int = 0
+    aa_remaining_cents: int = 0
     merged_sources: List[dict[str, Any]]
     merged_event_ids: List[str]
     confirm_status: str = "confirmed"
@@ -97,6 +113,11 @@ class ConfirmResponse(BaseModel):
 class ConfirmBatchRequest(BaseModel):
     tx_ids: Optional[List[int]] = None
     owner: Optional[str] = Field(default=None, pattern="^(me|custody)$")
+
+
+class ReimburseSettleRequest(BaseModel):
+    settle_people: Optional[int] = Field(default=None, ge=1, le=99)
+    settle_amount_cents: Optional[int] = Field(default=None, ge=1)
 
 
 class ReimburseBatchSettleRequest(BaseModel):
