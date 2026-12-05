@@ -261,7 +261,7 @@ object ScheduleCalculator {
                 val nodeLabel = if (c.step <= 1) "${c.startNode}节" else "${c.startNode}-${c.startNode + c.step - 1}节"
                 val cleanRoom = c.room.trim()
                 val roomStr = cleanRoom.ifBlank { "第${nodeLabel}" }
-                val sub = if (cleanRoom.isNotEmpty()) "$cs-$ce · $cleanRoom" else "$cs-$ce"
+                val sub = if (cleanRoom.isNotEmpty()) "$cs-$ce\n$cleanRoom" else "$cs-$ce"
                 WidgetCourseEntry(
                     title = c.name,
                     room = roomStr,
@@ -332,8 +332,10 @@ object ScheduleCalculator {
                 }
                 val sub = buildString {
                     append("$cs-$ce")
-                    if (cleanRoom.isNotEmpty()) append(" · $cleanRoom")
-                    else if (previewDayText != "明日") append(" · $previewDayText")
+                    if (previewDayText != "明日") append(" · $previewDayText")
+                    if (cleanRoom.isNotEmpty()) {
+                        append("\n$cleanRoom")
+                    }
                 }
                 WidgetCourseEntry(
                     title = c.name,

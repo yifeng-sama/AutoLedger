@@ -5,13 +5,13 @@
     android:layout_height="wrap_content"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingTop="3dp"
-    android:paddingBottom="3dp">
+    android:paddingTop="2.5dp"
+    android:paddingBottom="2.5dp">
 
     <ImageView
         android:id="@+id/iv_item_bar"
         android:layout_width="3.5dp"
-        android:layout_height="32dp"
+        android:layout_height="42dp"
         android:layout_marginEnd="8dp"
         android:contentDescription="@null"
         android:scaleType="fitXY" />
@@ -29,17 +29,18 @@
             android:ellipsize="end"
             android:maxLines="1"
             android:text="商法概论"
-            android:textSize="13.5sp"
+            android:textSize="13sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/tv_item_sub"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:layout_marginTop="1.5dp"
             android:ellipsize="end"
-            android:maxLines="1"
-            android:text="10:05-11:40 · 南教一 111"
+            android:lineSpacingExtra="1.5dp"
+            android:maxLines="2"
+            android:text="10:05-11:40\n南教一 111"
             android:textSize="10.5sp" />
     </LinearLayout>
 

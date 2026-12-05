@@ -62,10 +62,13 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -88,6 +91,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autoledger.data.AppUpdateInfo
@@ -157,6 +161,8 @@ import com.autoledger.ui.SettingsAndSystemTab
 import com.autoledger.ui.SmartSceneSwitchBar
 import com.autoledger.ui.SubscriptionDraft
 import com.autoledger.ui.SubscriptionsTab
+import com.autoledger.ui.UnifiedScanMode
+import com.autoledger.ui.UnifiedScreenshotHubSheet
 import com.autoledger.ui.defaultSubscriptionExpireDate
 import com.autoledger.ui.encodeImageUriToCompressedBase64
 import com.autoledger.ui.fmtCents
@@ -345,6 +351,12 @@ fun AutoLedgerMainScreen(
     var lastResumeRefreshMs by remember { mutableLongStateOf(0L) }
     var hasPassedInitialResume by remember { mutableStateOf(false) }
     var showHistoryImportDialog by remember { mutableStateOf(false) }
+    var historyImportInitialTab by remember { mutableIntStateOf(0) }
+    var showQuickAddSheet by remember { mutableStateOf(false) }
+    var showUnifiedHubSheet by remember { mutableStateOf(false) }
+    var unifiedHubUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var unifiedHubMode by remember { mutableStateOf(UnifiedScanMode.AUTO) }
+    var unifiedHubAutoStart by remember { mutableStateOf(false) }
     var showMerchantMemoryDialog by remember { mutableStateOf(false) }
     var scheduleBundle by remember { mutableStateOf(scheduleCache.loadBundle(prefs.currentUserId)) }
     var incomingScheduleImportUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
@@ -591,7 +603,7 @@ fun AutoLedgerMainScreen(
                         )
                     }
                 }
-                scope.launch { pagerState.animateScrollToPage(0) }
+                scope.launch { pagerState.scrollToPage(0) }
                 if (codes.size >= 2) {
                     multiPickupBanner = banner
                     multiPickupCandidates = codes
@@ -610,7 +622,7 @@ fun AutoLedgerMainScreen(
                 val tx = session.lastResult.transaction
                     ?: SmartScreenshotClassifier.extractSingleTransaction(session.ocrLines)
                     ?: SmartTransactionDraft(amountCents = 0L)
-                scope.launch { pagerState.animateScrollToPage(0) }
+                scope.launch { pagerState.scrollToPage(0) }
                 smartManualPrefill = tx
                 smartManualBanner = banner
                 showManualAddMode = if (tx.direction == "income") "me_income" else "me_expense"
@@ -629,7 +641,7 @@ fun AutoLedgerMainScreen(
                 if (existingSub != null) {
                     incomingSubBanner = banner
                     incomingSubDraft = toSubscriptionDraft(existingSub, session.ocrLines)
-                    scope.launch { pagerState.animateScrollToPage(2) }
+                    scope.launch { pagerState.scrollToPage(2) }
                 } else {
                     // 从其它场景手动切换到会员订阅：使用顶部非阻塞横条精扫会员信息
                     smartScanJob?.cancel()
@@ -671,7 +683,7 @@ fun AutoLedgerMainScreen(
                             ) {
                                 incomingSubBanner = updatedBanner
                                 incomingSubDraft = draft
-                                scope.launch { pagerState.animateScrollToPage(2) }
+                                scope.launch { pagerState.scrollToPage(2) }
                             }
                         } catch (_: CancellationException) {
                             // cancelMorphScan handles exit
@@ -685,149 +697,14 @@ fun AutoLedgerMainScreen(
         }
     }
 
-    fun isLikelyScheduleOcr(ocrLines: List<String>): Boolean {
-        if (ocrLines.isEmpty()) return false
-        val ocrFull = ocrLines.joinToString("\n")
-        val hasStrongScheduleHints = (ocrFull.contains("课表") ||
-            (Regex("第\\s*\\d{1,2}\\s*周").containsMatchIn(ocrFull) && (ocrFull.contains("周一") || ocrFull.contains("星期一") || ocrFull.contains("节"))) ||
-            ocrFull.contains("教务") ||
-            (ocrFull.contains("考场") && (ocrFull.contains("座位") || ocrFull.contains("考试"))))
-        val hasStrongPaymentHints = ocrFull.contains("支付成功") ||
-            ocrFull.contains("微信支付") ||
-            ocrFull.contains("支付宝") ||
-            ocrFull.contains("账户余额") ||
-            ocrFull.contains("￥") ||
-            ocrFull.contains("¥")
-        return hasStrongScheduleHints && !hasStrongPaymentHints
-    }
-
     LaunchedEffect(incomingSharedImageUris) {
         if (incomingSharedImageUris.isEmpty()) return@LaunchedEffect
         val uris = incomingSharedImageUris
         onConsumeSharedImages()
-
-        // 一次分享 2 张及以上截图：快速探测前 2 张 OCR，课表/考试批量进入智能排版，其余进入多图账单批量识别
-        if (uris.size >= 2) {
-            clearAllSmartResultDialogs()
-            smartScanJob?.cancel()
-            smartScanJob = scope.launch {
-                val probedOcr = mutableMapOf<Int, List<String>>()
-                var looksLikeSchedule = false
-                val probeCount = minOf(2, uris.size)
-                for (i in 0 until probeCount) {
-                    val lines = withTimeoutOrNull(4500L) {
-                        recognizeScreenshotVisualLines(context, uris[i])
-                    }.orEmpty()
-                    if (lines.isNotEmpty()) {
-                        probedOcr[i] = lines
-                        if (isLikelyScheduleOcr(lines)) {
-                            looksLikeSchedule = true
-                        }
-                    }
-                }
-                if (looksLikeSchedule) {
-                    requestedCalendarSubTab = 1
-                    incomingScheduleImportUris = uris.take(12)
-                    pagerState.animateScrollToPage(1)
-                } else {
-                    historyImportInitialUris = uris
-                    historyImportAutoStart = true
-                    historyImportPreOcr = probedOcr
-                    historyImportBanner = null
-                    showHistoryImportDialog = true
-                }
-            }
-            return@LaunchedEffect
-        }
-
-        // 单张截图：启动全局非阻塞卡片 -> 顶部横条扫描 -> 绿线成圆打勾 -> 三段收尾流程
-        val uri = uris.first()
-        smartScanJob?.cancel()
-        val scanId = System.currentTimeMillis()
-        morphState = ScreenshotMorphState(
-            id = scanId,
-            stage = ScreenshotMorphStage.CARD_UPLOAD,
-            imageUri = uri,
-            badge = "AI",
-            title = "已收到截图 · 正在上传分析",
-            subtitle = "本机离线 OCR 扫字并准备上传..."
-        )
-        smartScanJob = scope.launch {
-            val morphTimer = launch {
-                delay(780L)
-                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.CARD_UPLOAD) {
-                    morphState = morphState.copy(
-                        stage = ScreenshotMorphStage.BAR_SCANNING,
-                        title = "DeepSeek 正在研判截图类型...",
-                        subtitle = "自动分辨账本 / 短信 / 取件码 / 会员"
-                    )
-                }
-            }
-            try {
-                val ocrLines = withTimeoutOrNull(6000L) {
-                    recognizeScreenshotVisualLines(context, uri)
-                }.orEmpty()
-
-                if (isLikelyScheduleOcr(ocrLines)) {
-                    morphTimer.cancel()
-                    completeMorphAndReveal(
-                        scanId = scanId,
-                        doneTitle = "识别到教务课表 / 考试截图",
-                        doneSubtitle = "即将自动排版并导入课表"
-                    ) {
-                        requestedCalendarSubTab = 1
-                        incomingScheduleImportUris = listOf(uri)
-                        scope.launch { pagerState.animateScrollToPage(1) }
-                    }
-                    return@launch
-                }
-
-                if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.BAR_SCANNING) {
-                    morphState = morphState.copy(
-                        title = "DeepSeek 正在提取关键信息...",
-                        subtitle = "识别金额、时间与归属类型"
-                    )
-                }
-                val base64Jpeg = withContext(Dispatchers.IO) {
-                    encodeImageUriToCompressedBase64(context, uri)
-                }
-
-                val aiResult = withContext(Dispatchers.IO) {
-                    if (base64Jpeg.isNotBlank() || ocrLines.isNotEmpty()) {
-                        backendClient.smartParseScreenshotHybrid(
-                            imageBase64 = base64Jpeg,
-                            mimeType = "image/jpeg",
-                            ocrLines = ocrLines
-                        )
-                    } else {
-                        null
-                    }
-                }
-
-                morphTimer.cancel()
-                val finalRes = aiResult ?: SmartScreenshotClassifier.classify(ocrLines)
-                val (doneTitle, doneSub) = buildSmartDoneSummary(finalRes)
-                val session = SharedScreenshotSession(
-                    uri = uri,
-                    ocrLines = ocrLines,
-                    imageBase64 = base64Jpeg,
-                    lastResult = finalRes
-                )
-                completeMorphAndReveal(
-                    scanId = scanId,
-                    doneTitle = doneTitle,
-                    doneSubtitle = doneSub
-                ) {
-                    routeSmartSession(session, finalRes.scene)
-                }
-            } catch (_: CancellationException) {
-                morphTimer.cancel()
-            } catch (e: Exception) {
-                morphTimer.cancel()
-                cancelMorphScan()
-                Toast.makeText(context, "截图识别失败：${e.message}", Toast.LENGTH_SHORT).show()
-            }
-        }
+        unifiedHubUris = uris.take(25)
+        unifiedHubMode = UnifiedScanMode.AUTO
+        unifiedHubAutoStart = true
+        showUnifiedHubSheet = true
     }
 
     val watcherOtpStatus by OtpArrivalWatcher.latestStatus.collectAsState()
@@ -854,7 +731,7 @@ fun AutoLedgerMainScreen(
 
     LaunchedEffect(requestedTabIndex) {
         val target = requestedTabIndex ?: return@LaunchedEffect
-        pagerState.animateScrollToPage(target.coerceIn(0, 3))
+        pagerState.scrollToPage(target.coerceIn(0, 3))
         onConsumeRequestedTab()
     }
 
@@ -1357,132 +1234,72 @@ fun AutoLedgerMainScreen(
                             Spacer(Modifier.width(6.dp))
                         }
                     }
-                    AnimatedContent(
-                        targetState = currentPage == 2,
-                        transitionSpec = {
-                            (scaleIn(initialScale = 0.90f, animationSpec = PulseMotion.interactiveSpring()) + fadeIn(tween(180))) togetherWith
-                                (scaleOut(targetScale = 0.90f, animationSpec = tween(120)) + fadeOut(tween(110)))
-                        },
-                        label = "topbar_right_capsule"
-                    ) { isSubsPage ->
-                        if (isSubsPage) {
-                            val subActionPillShape = RoundedCornerShape(10.dp)
-                            Row(
-                                modifier = Modifier
-                                    .padding(end = 12.dp)
-                                    .height(32.dp)
-                                    .clip(subActionPillShape)
-                                    .background(sem.cardBg)
-                                    .border(BorderStroke(0.75.dp, sem.border), subActionPillShape),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .clickable { subScanTrigger++ }
-                                        .padding(horizontal = 11.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        "AI 识图",
-                                        style = PulseType.tab,
-                                        color = sem.accent,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .width(0.75.dp)
-                                        .height(16.dp)
-                                        .background(sem.divider)
+                    // 方案 C：一体连体双段胶囊 [🔒 | 🔄•]，与「我的 ▾」等高同描边，两侧均单击直达（全局一致，不再在会员页切换顶部胶囊）
+                    val pillShape = RoundedCornerShape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .padding(end = 12.dp)
+                            .height(32.dp)
+                            .clip(pillShape)
+                            .background(sem.cardBg)
+                            .border(BorderStroke(0.75.dp, sem.border), pillShape),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .background(if (otpStatus.count > 0) sem.selectedBg else Color.Transparent)
+                                .clickable { showOtpVaultDialog = true }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "加密验证码收件箱",
+                                tint = if (otpStatus.count > 0) sem.accent else sem.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            if (otpStatus.count > 0) {
+                                Text(
+                                    text = "${otpStatus.count}",
+                                    style = PulseType.caption,
+                                    color = sem.accent,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .background(sem.accent)
-                                        .clickable { subAddTrigger++ }
-                                        .padding(horizontal = 11.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        "+ 添加",
-                                        style = PulseType.tab,
-                                        color = sem.onAccent,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
                             }
-                        } else {
-                            // 方案 C：一体连体双段胶囊 [🔒 | 🔄•]，与「我的 ▾」等高同描边，两侧均单击直达
-                            val pillShape = RoundedCornerShape(10.dp)
-                            Row(
-                                modifier = Modifier
-                                    .padding(end = 12.dp)
-                                    .height(32.dp)
-                                    .clip(pillShape)
-                                    .background(sem.cardBg)
-                                    .border(BorderStroke(0.75.dp, sem.border), pillShape),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(0.75.dp)
+                                .height(16.dp)
+                                .background(sem.divider)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable(onClick = triggerManualRefresh)
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    LedgerIcons.Sync,
+                                    contentDescription = "同步并刷新",
+                                    tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
                                     modifier = Modifier
-                                        .fillMaxHeight()
-                                        .background(if (otpStatus.count > 0) sem.selectedBg else Color.Transparent)
-                                        .clickable { showOtpVaultDialog = true }
-                                        .padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Lock,
-                                        contentDescription = "加密验证码收件箱",
-                                        tint = if (otpStatus.count > 0) sem.accent else sem.textSecondary,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    if (otpStatus.count > 0) {
-                                        Text(
-                                            text = "${otpStatus.count}",
-                                            style = PulseType.caption,
-                                            color = sem.accent,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .width(0.75.dp)
-                                        .height(16.dp)
-                                        .background(sem.divider)
+                                        .size(16.dp)
+                                        .graphicsLayer { rotationZ = syncRotation }
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxHeight()
-                                        .clickable(onClick = triggerManualRefresh)
-                                        .padding(horizontal = 10.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            LedgerIcons.Sync,
-                                            contentDescription = "同步并刷新",
-                                            tint = if (pendingCount > 0) sem.warnText else sem.textSecondary,
-                                            modifier = Modifier
-                                                .size(16.dp)
-                                                .graphicsLayer { rotationZ = syncRotation }
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .offset(x = 3.dp, y = (-2).dp)
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(if (pendingCount > 0) sem.warnText else sem.successText)
-                                        )
-                                    }
-                                }
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 3.dp, y = (-2).dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (pendingCount > 0) sem.warnText else sem.successText)
+                                )
                             }
                         }
                     }
@@ -1491,20 +1308,18 @@ fun AutoLedgerMainScreen(
         },
         floatingActionButton = {
             AnimatedVisibility(
-                visible = currentPage == 0 || currentPage == 1,
+                visible = currentPage in 0..2,
                 enter = scaleIn(initialScale = 0.72f, animationSpec = PulseMotion.snappySpring()) + fadeIn(tween(180)),
                 exit = scaleOut(targetScale = 0.72f, animationSpec = tween(140)) + fadeOut(tween(120))
             ) {
                 FloatingActionButton(
-                    onClick = {
-                        showManualAddMode = if (selectedOwner == "custody") "custody_expense" else "me_expense"
-                    },
+                    onClick = { showQuickAddSheet = true },
                     containerColor = sem.accent,
                     contentColor = sem.onAccent,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.size(56.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = "手动记账")
+                    Icon(Icons.Default.Add, contentDescription = "记账 / 识图导入")
                 }
             }
         },
@@ -1528,7 +1343,7 @@ fun AutoLedgerMainScreen(
                         selected = currentPage == 0,
                         badgeCount = 0,
                         modifier = Modifier.weight(1f),
-                        onClick = { scope.launch { pagerState.animateScrollToPage(0) } }
+                        onClick = { scope.launch { pagerState.scrollToPage(0) } }
                     )
                     PulseBottomNavItem(
                         label = "日历",
@@ -1536,7 +1351,7 @@ fun AutoLedgerMainScreen(
                         selected = currentPage == 1,
                         badgeCount = 0,
                         modifier = Modifier.weight(1f),
-                        onClick = { scope.launch { pagerState.animateScrollToPage(1) } }
+                        onClick = { scope.launch { pagerState.scrollToPage(1) } }
                     )
                     PulseBottomNavItem(
                         label = "会员",
@@ -1544,7 +1359,7 @@ fun AutoLedgerMainScreen(
                         selected = currentPage == 2,
                         badgeCount = dueSoonCount,
                         modifier = Modifier.weight(1f),
-                        onClick = { scope.launch { pagerState.animateScrollToPage(2) } }
+                        onClick = { scope.launch { pagerState.scrollToPage(2) } }
                     )
                     PulseBottomNavItem(
                         label = "设置",
@@ -1552,7 +1367,7 @@ fun AutoLedgerMainScreen(
                         selected = currentPage == 3,
                         badgeCount = 0,
                         modifier = Modifier.weight(1f),
-                        onClick = { scope.launch { pagerState.animateScrollToPage(3) } }
+                        onClick = { scope.launch { pagerState.scrollToPage(3) } }
                     )
                 }
             }
@@ -1630,6 +1445,7 @@ fun AutoLedgerMainScreen(
 
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = false,
                 beyondViewportPageCount = 1,
                 modifier = Modifier
                     .weight(1f)
@@ -1651,14 +1467,14 @@ fun AutoLedgerMainScreen(
                         onOpenMyBalanceDialog = { showMyBalanceDialog = true },
                         onOpenBudgetPlanner = {
                             requestedCalendarSubTab = 2
-                            scope.launch { pagerState.animateScrollToPage(1) }
+                            scope.launch { pagerState.scrollToPage(1) }
                         },
                         onOpenPlannedExpenses = {
                             requestedCalendarSubTab = 3
-                            scope.launch { pagerState.animateScrollToPage(1) }
+                            scope.launch { pagerState.scrollToPage(1) }
                         },
                         onQuickDepositCustody = { showManualAddMode = "custody_deposit" },
-                        onGoToSubscriptions = { scope.launch { pagerState.animateScrollToPage(2) } },
+                        onGoToSubscriptions = { scope.launch { pagerState.scrollToPage(2) } },
                         onClickTransaction = { editingTx = it },
                         onConfirmPendingTx = { pendingTx ->
                             scope.launch(Dispatchers.IO) {
@@ -1949,6 +1765,23 @@ fun AutoLedgerMainScreen(
                                 }
                             }
                         },
+                        onSettleReimbursePartial = { txId, settlePeople, settleAmountCents ->
+                            scope.launch(Dispatchers.IO) {
+                                val ok = BackendClient(prefs).settleReimburse(
+                                    txId = txId,
+                                    settlePeople = settlePeople,
+                                    settleAmountCents = settleAmountCents
+                                )
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已按人数核销 ${settlePeople} 人" else "分批核销失败（请检查服务器连接）",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (ok) refreshTrigger++
+                                }
+                            }
+                        },
                         onSettleReimburseBatch = { txIds ->
                             scope.launch(Dispatchers.IO) {
                                 val (ok, count, totalCents) = BackendClient(prefs).settleReimburseBatch(txIds)
@@ -1964,6 +1797,12 @@ fun AutoLedgerMainScreen(
                                     if (ok && count > 0) refreshTrigger++
                                 }
                             }
+                        },
+                        onOpenUnifiedScheduleImport = {
+                            unifiedHubUris = emptyList()
+                            unifiedHubMode = UnifiedScanMode.SCHEDULE
+                            unifiedHubAutoStart = false
+                            showUnifiedHubSheet = true
                         },
                         onAddRecurring = { name, cents, day, cat, owner ->
                             scope.launch(Dispatchers.IO) {
@@ -2009,7 +1848,7 @@ fun AutoLedgerMainScreen(
                             }
                         },
                         onGoToSubscriptions = {
-                            scope.launch { pagerState.animateScrollToPage(2) }
+                            scope.launch { pagerState.scrollToPage(2) }
                         }
                     )
 
@@ -2045,7 +1884,7 @@ fun AutoLedgerMainScreen(
                         },
                         onOpenCalendarSubTab = { subIdx ->
                             requestedCalendarSubTab = subIdx
-                            scope.launch { pagerState.animateScrollToPage(1) }
+                            scope.launch { pagerState.scrollToPage(1) }
                         },
                         onCreateSubscription = { draft ->
                             scope.launch(Dispatchers.IO) {
@@ -2497,7 +2336,10 @@ fun AutoLedgerMainScreen(
                         onOpenOtpVault = { showOtpVaultDialog = true },
                         onRefreshOtpStatus = { otpRefreshTrigger++ },
                         onOpenBudgetDialog = { showBudgetDialog = true },
-                        onOpenHistoryImport = { showHistoryImportDialog = true },
+                        onOpenHistoryImport = {
+                            historyImportInitialTab = 1
+                            showHistoryImportDialog = true
+                        },
                         onOpenMerchantMemories = { showMerchantMemoryDialog = true },
                         onOpenUpdateDialog = { upd ->
                             availableUpdate = upd
@@ -2550,16 +2392,6 @@ fun AutoLedgerMainScreen(
             custodyName = overview?.custodySummary?.name ?: "亲属卡/代管",
             prefill = smartManualPrefill,
             headerBanner = smartManualBanner,
-            onOpenHistoryImport = if (smartManualPrefill == null) {
-                {
-                    showManualAddMode = null
-                    historyImportInitialUris = emptyList()
-                    historyImportAutoStart = false
-                    historyImportPreOcr = emptyMap()
-                    historyImportBanner = null
-                    showHistoryImportDialog = true
-                }
-            } else null,
             onDismiss = {
                 showManualAddMode = null
                 smartManualPrefill = null
@@ -2588,6 +2420,8 @@ fun AutoLedgerMainScreen(
                         reimburseStatus = res.reimburseStatus,
                         reimburseAmountCents = res.reimburseAmountCents,
                         reimburseNote = res.reimburseNote,
+                        aaTotalPeople = res.aaTotalPeople,
+                        aaIncludeSelf = res.aaIncludeSelf,
                         syncState = SyncState.PENDING
                     )
                     db.insert(localTx)
@@ -2652,6 +2486,26 @@ fun AutoLedgerMainScreen(
                     }
                 }
             } else null,
+            onSettleReimbursePartial = if (tx.serverId != null) {
+                { settlePeople, settleAmountCents ->
+                    editingTx = null
+                    scope.launch(Dispatchers.IO) {
+                        val ok = BackendClient(prefs).settleReimburse(
+                            txId = tx.serverId,
+                            settlePeople = settlePeople,
+                            settleAmountCents = settleAmountCents
+                        )
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                context,
+                                if (ok) "已按人数核销 ${settlePeople} 人" else "分批核销失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            if (ok) refreshTrigger++
+                        }
+                    }
+                }
+            } else null,
             onSave = { patch ->
                 editingTx = null
                 scope.launch(Dispatchers.IO) {
@@ -2665,7 +2519,9 @@ fun AutoLedgerMainScreen(
                             newReimburseAmountCents = patch.reimburseAmountCents,
                             newAmountCents = patch.amountCents,
                             newMerchant = patch.merchant,
-                            newOccurredAt = patch.occurredAt
+                            newOccurredAt = patch.occurredAt,
+                            newAaTotalPeople = patch.aaTotalPeople,
+                            newAaIncludeSelf = patch.aaIncludeSelf
                         )
                         LedgerNotificationHelper.cancelNotification(context, tx.clientEventId)
                     }
@@ -2681,7 +2537,9 @@ fun AutoLedgerMainScreen(
                                 reimburseNote = patch.reimburseNote,
                                 amountCents = patch.amountCents,
                                 merchant = patch.merchant,
-                                occurredAt = patch.occurredAt
+                                occurredAt = patch.occurredAt,
+                                aaTotalPeople = patch.aaTotalPeople,
+                                aaIncludeSelf = patch.aaIncludeSelf
                             )
                             if (confirmed) {
                                 if (tx.clientEventId.isNotBlank()) {
@@ -2709,7 +2567,9 @@ fun AutoLedgerMainScreen(
                                 reimburseNote = patch.reimburseNote,
                                 amountCents = patch.amountCents,
                                 merchant = patch.merchant,
-                                occurredAt = patch.occurredAt
+                                occurredAt = patch.occurredAt,
+                                aaTotalPeople = patch.aaTotalPeople,
+                                aaIncludeSelf = patch.aaIncludeSelf
                             )
                         }
                     } else {
@@ -2758,8 +2618,10 @@ fun AutoLedgerMainScreen(
             autoStartRecognize = historyImportAutoStart,
             precomputedOcrLines = historyImportPreOcr,
             headerBanner = historyImportBanner,
+            initialDialogTab = historyImportInitialTab,
             onDismiss = {
                 showHistoryImportDialog = false
+                historyImportInitialTab = 0
                 historyImportInitialUris = emptyList()
                 historyImportAutoStart = false
                 historyImportPreOcr = emptyMap()
@@ -2980,6 +2842,210 @@ fun AutoLedgerMainScreen(
                 }
             }
         )
+    }
+
+    if (showQuickAddSheet) {
+        QuickAddActionSheet(
+            isSubscriptionsTab = currentPage == 2,
+            onDismiss = { showQuickAddSheet = false },
+            onManualExpense = {
+                showQuickAddSheet = false
+                showManualAddMode = if (selectedOwner == "custody") "custody_expense" else "me_expense"
+            },
+            onScreenshotHub = {
+                showQuickAddSheet = false
+                unifiedHubUris = emptyList()
+                unifiedHubMode = UnifiedScanMode.AUTO
+                unifiedHubAutoStart = false
+                showUnifiedHubSheet = true
+            },
+            onPickupCode = {
+                showQuickAddSheet = false
+                showAddPickupDialog = true
+            },
+            onAddSubscriptionOrLiability = {
+                showQuickAddSheet = false
+                subAddTrigger++
+            }
+        )
+    }
+
+    if (showUnifiedHubSheet) {
+        UnifiedScreenshotHubSheet(
+            prefs = prefs,
+            db = db,
+            defaultOwner = selectedOwner,
+            custodyName = overview?.custodySummary?.name ?: "亲属卡",
+            initialUris = unifiedHubUris,
+            initialMode = unifiedHubMode,
+            autoStart = unifiedHubAutoStart,
+            onDismiss = {
+                showUnifiedHubSheet = false
+                unifiedHubUris = emptyList()
+                unifiedHubAutoStart = false
+            },
+            onCompleted = { refreshSchedule, refreshPickups ->
+                showUnifiedHubSheet = false
+                unifiedHubUris = emptyList()
+                unifiedHubAutoStart = false
+                scope.launch(Dispatchers.IO) {
+                    val freshBundle = if (refreshSchedule) scheduleCache.loadBundle(currentUserId) else null
+                    val freshPickups = if (refreshPickups) db.listLocalPickupCodes() else null
+                    withContext(Dispatchers.Main) {
+                        if (freshBundle != null) scheduleBundle = freshBundle
+                        if (freshPickups != null) pickupCodes = freshPickups
+                        refreshTrigger++
+                    }
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickAddActionSheet(
+    isSubscriptionsTab: Boolean,
+    onDismiss: () -> Unit,
+    onManualExpense: () -> Unit,
+    onScreenshotHub: () -> Unit,
+    onPickupCode: () -> Unit,
+    onAddSubscriptionOrLiability: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = sem.cardBg,
+        contentColor = sem.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "快速记录与识别",
+                style = PulseType.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = sem.textPrimary
+            )
+            Text(
+                text = "手动记账（支持多人 AA 自动分摊）与截图统一识图入口已收拢于此",
+                style = PulseType.meta,
+                color = sem.textMuted
+            )
+            Spacer(Modifier.height(2.dp))
+            QuickAddSheetRow(
+                title = "记一笔账单",
+                subtitle = "支出 / 收入 / 亲属卡充值 · 支持多人 AA 拆分",
+                accentTag = "记账",
+                highlighted = false,
+                onClick = onManualExpense
+            )
+            QuickAddSheetRow(
+                title = "截图识图导入",
+                subtitle = "账单流水 / 教务课表与考试 / 会员订阅 / 取件码一站识别",
+                accentTag = "AI 识图",
+                highlighted = true,
+                onClick = onScreenshotHub
+            )
+            QuickAddSheetRow(
+                title = "记录快递取件码",
+                subtitle = "手动粘贴驿站短信或输入取件码",
+                accentTag = "取件",
+                highlighted = false,
+                onClick = onPickupCode
+            )
+            if (isSubscriptionsTab) {
+                QuickAddSheetRow(
+                    title = "添加白条 / 借账 / 话费 / 会员",
+                    subtitle = "新增订阅会员、话费套餐、信用账单或朋友往来",
+                    accentTag = "会员",
+                    highlighted = false,
+                    onClick = onAddSubscriptionOrLiability
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickAddSheetRow(
+    title: String,
+    subtitle: String,
+    accentTag: String,
+    highlighted: Boolean,
+    onClick: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        onClick = onClick,
+        shape = shape,
+        color = if (highlighted) sem.selectedBg else sem.pageBg,
+        border = BorderStroke(0.75.dp, if (highlighted) sem.accent.copy(alpha = 0.45f) else sem.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (highlighted) sem.accent else sem.cardBg)
+                    .border(
+                        width = if (highlighted) 0.dp else 0.75.dp,
+                        color = if (highlighted) Color.Transparent else sem.border,
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = accentTag,
+                    style = PulseType.caption,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (highlighted) sem.onAccent else sem.textSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = PulseType.tab,
+                    fontWeight = FontWeight.SemiBold,
+                    color = sem.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = PulseType.caption,
+                    color = sem.textMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = LedgerIcons.ChevronRight,
+                contentDescription = null,
+                tint = sem.textMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 

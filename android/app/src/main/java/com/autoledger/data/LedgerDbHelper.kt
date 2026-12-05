@@ -43,6 +43,10 @@ class LedgerDbHelper private constructor(context: Context) :
                 reimburse_status TEXT NOT NULL DEFAULT 'none',
                 reimburse_amount_cents INTEGER NOT NULL DEFAULT 0,
                 reimburse_note TEXT NOT NULL DEFAULT '',
+                aa_total_people INTEGER NOT NULL DEFAULT 0,
+                aa_include_self INTEGER NOT NULL DEFAULT 1,
+                aa_settled_people INTEGER NOT NULL DEFAULT 0,
+                aa_settled_cents INTEGER NOT NULL DEFAULT 0,
                 confirm_status TEXT NOT NULL DEFAULT 'confirmed',
                 sync_state TEXT NOT NULL DEFAULT 'PENDING',
                 is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -134,6 +138,26 @@ class LedgerDbHelper private constructor(context: Context) :
             db.execSQL(
                 "UPDATE local_transactions SET confirm_status = 'pending', sync_state = 'PENDING' WHERE sync_state = 'AWAITING_CONFIRM' AND is_deleted = 0"
             )
+        }
+        if (oldVersion < 5) {
+            val existing = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(local_transactions)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existing.add(c.getString(nameIdx))
+                }
+            }
+            val aaCols = listOf(
+                "aa_total_people" to "INTEGER NOT NULL DEFAULT 0",
+                "aa_include_self" to "INTEGER NOT NULL DEFAULT 1",
+                "aa_settled_people" to "INTEGER NOT NULL DEFAULT 0",
+                "aa_settled_cents" to "INTEGER NOT NULL DEFAULT 0"
+            )
+            for ((col, def) in aaCols) {
+                if (col !in existing) {
+                    db.execSQL("ALTER TABLE local_transactions ADD COLUMN $col $def")
+                }
+            }
         }
     }
 
@@ -345,7 +369,9 @@ class LedgerDbHelper private constructor(context: Context) :
         newReimburseAmountCents: Long? = null,
         newAmountCents: Long? = null,
         newMerchant: String? = null,
-        newOccurredAt: Long? = null
+        newOccurredAt: Long? = null,
+        newAaTotalPeople: Int? = null,
+        newAaIncludeSelf: Boolean? = null
     ): LocalTransaction? {
         val existing = findByClientEventId(clientEventId) ?: return null
         val neverUploaded = existing.serverId == null &&
@@ -358,15 +384,20 @@ class LedgerDbHelper private constructor(context: Context) :
             resolvedOwner = "custody"
             cleanedPurpose = cleanedPurpose.removePrefix("@").removePrefix("亲属卡 ").trim()
         }
+        val nextReimbStatus = newReimburseStatus ?: existing.reimburseStatus
         val updated = existing.copy(
             purpose = cleanedPurpose.ifBlank { existing.purpose },
             category = newCategory?.takeIf { it.isNotBlank() } ?: existing.category,
             owner = resolvedOwner,
-            reimburseStatus = newReimburseStatus ?: existing.reimburseStatus,
+            reimburseStatus = nextReimbStatus,
             reimburseAmountCents = newReimburseAmountCents ?: existing.reimburseAmountCents,
             amountCents = newAmountCents?.takeIf { it > 0L } ?: existing.amountCents,
             merchant = newMerchant?.trim() ?: existing.merchant,
             occurredAt = newOccurredAt?.takeIf { it > 0L } ?: existing.occurredAt,
+            aaTotalPeople = if (nextReimbStatus == "none") 0 else (newAaTotalPeople ?: existing.aaTotalPeople),
+            aaIncludeSelf = newAaIncludeSelf ?: existing.aaIncludeSelf,
+            aaSettledPeople = if (nextReimbStatus == "none") 0 else existing.aaSettledPeople,
+            aaSettledCents = if (nextReimbStatus == "none") 0L else existing.aaSettledCents,
             purposeSource = "user",
             confirmStatus = ConfirmStatus.CONFIRMED,
             syncState = nextSyncState,
@@ -696,6 +727,10 @@ class LedgerDbHelper private constructor(context: Context) :
         put("reimburse_status", tx.reimburseStatus)
         put("reimburse_amount_cents", tx.reimburseAmountCents)
         put("reimburse_note", tx.reimburseNote)
+        put("aa_total_people", tx.aaTotalPeople)
+        put("aa_include_self", if (tx.aaIncludeSelf) 1 else 0)
+        put("aa_settled_people", tx.aaSettledPeople)
+        put("aa_settled_cents", tx.aaSettledCents)
         put("confirm_status", tx.confirmStatus)
         put("sync_state", tx.syncState)
         put("is_deleted", if (tx.isDeleted) 1 else 0)
@@ -723,6 +758,10 @@ class LedgerDbHelper private constructor(context: Context) :
         reimburseStatus = c.getString(c.getColumnIndexOrThrow("reimburse_status")) ?: "none",
         reimburseAmountCents = c.getLong(c.getColumnIndexOrThrow("reimburse_amount_cents")),
         reimburseNote = c.getString(c.getColumnIndexOrThrow("reimburse_note")) ?: "",
+        aaTotalPeople = c.getColumnIndex("aa_total_people").let { idx -> if (idx >= 0) c.getInt(idx) else 0 },
+        aaIncludeSelf = c.getColumnIndex("aa_include_self").let { idx -> if (idx >= 0) c.getInt(idx) != 0 else true },
+        aaSettledPeople = c.getColumnIndex("aa_settled_people").let { idx -> if (idx >= 0) c.getInt(idx) else 0 },
+        aaSettledCents = c.getColumnIndex("aa_settled_cents").let { idx -> if (idx >= 0) c.getLong(idx) else 0L },
         confirmStatus = c.getColumnIndex("confirm_status").let { idx ->
             if (idx >= 0) c.getString(idx) ?: ConfirmStatus.CONFIRMED else ConfirmStatus.CONFIRMED
         },
@@ -733,7 +772,7 @@ class LedgerDbHelper private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "auto_ledger_local.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
 
         @Volatile
         private var instance: LedgerDbHelper? = null

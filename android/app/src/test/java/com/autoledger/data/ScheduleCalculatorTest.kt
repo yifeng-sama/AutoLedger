@@ -53,6 +53,7 @@ class ScheduleCalculatorTest {
         assertTrue(stateMorning.hasCourse)
         assertEquals("商法概论", stateMorning.courseTitle)
         assertEquals("3-4节", stateMorning.courses.first().nodeLabel)
+        assertEquals("10:05-11:40\n南教一 111", stateMorning.courses.first().subLine)
         assertEquals("南教一 111", stateMorning.courseRoom)
         assertEquals("10:05 - 11:40", stateMorning.courseTime)
         assertEquals("课表与考试 >", stateMorning.footerText)

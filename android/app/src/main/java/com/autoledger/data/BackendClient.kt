@@ -203,6 +203,10 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", tx.reimburseStatus)
             put("reimburse_amount_cents", tx.reimburseAmountCents)
             put("reimburse_note", tx.reimburseNote)
+            put("aa_total_people", tx.aaTotalPeople)
+            put("aa_include_self", tx.aaIncludeSelf)
+            put("aa_settled_people", tx.aaSettledPeople)
+            put("aa_settled_cents", tx.aaSettledCents)
             put("confirm_status", tx.confirmStatus)
         }
         val payloadStr = bodyObj.toString()
@@ -264,6 +268,10 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", tx.reimburseStatus)
             put("reimburse_amount_cents", tx.reimburseAmountCents)
             put("reimburse_note", tx.reimburseNote)
+            put("aa_total_people", tx.aaTotalPeople)
+            put("aa_include_self", tx.aaIncludeSelf)
+            put("aa_settled_people", tx.aaSettledPeople)
+            put("aa_settled_cents", tx.aaSettledCents)
             put("confirm_status", tx.confirmStatus)
             if (tx.amountCents > 0L) put("amount_cents", tx.amountCents)
             if (tx.occurredAt > 0L) put("occurred_at", tx.occurredAt)
@@ -300,6 +308,8 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", tx.reimburseStatus)
             put("reimburse_amount_cents", tx.reimburseAmountCents)
             put("reimburse_note", tx.reimburseNote)
+            put("aa_total_people", tx.aaTotalPeople)
+            put("aa_include_self", tx.aaIncludeSelf)
             if (tx.amountCents > 0L) put("amount_cents", tx.amountCents)
             if (tx.occurredAt > 0L) put("occurred_at", tx.occurredAt)
             if (tx.merchant.isNotBlank()) put("merchant", tx.merchant)
@@ -360,7 +370,9 @@ class BackendClient(private val prefs: Prefs) {
         reimburseNote: String? = null,
         amountCents: Long? = null,
         merchant: String? = null,
-        occurredAt: Long? = null
+        occurredAt: Long? = null,
+        aaTotalPeople: Int? = null,
+        aaIncludeSelf: Boolean? = null
     ): Pair<Boolean, SubCalibratedInfo?> {
         if (baseUrl().isBlank()) return false to null
         val body = JSONObject().apply {
@@ -376,6 +388,8 @@ class BackendClient(private val prefs: Prefs) {
             if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
             if (merchant != null) put("merchant", merchant)
             if (occurredAt != null && occurredAt > 0L) put("occurred_at", occurredAt)
+            if (aaTotalPeople != null) put("aa_total_people", aaTotalPeople)
+            if (aaIncludeSelf != null) put("aa_include_self", aaIncludeSelf)
         }
         val payloadStr = body.toString()
         return try {
@@ -557,7 +571,9 @@ class BackendClient(private val prefs: Prefs) {
         reimburseNote: String = "",
         amountCents: Long? = null,
         merchant: String? = null,
-        occurredAt: Long? = null
+        occurredAt: Long? = null,
+        aaTotalPeople: Int? = null,
+        aaIncludeSelf: Boolean? = null
     ): Boolean {
         if (baseUrl().isBlank()) return false
         val body = JSONObject().apply {
@@ -571,6 +587,8 @@ class BackendClient(private val prefs: Prefs) {
             if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
             if (merchant != null) put("merchant", merchant)
             if (occurredAt != null && occurredAt > 0L) put("occurred_at", occurredAt)
+            if (aaTotalPeople != null) put("aa_total_people", aaTotalPeople)
+            if (aaIncludeSelf != null) put("aa_include_self", aaIncludeSelf)
         }
         val payloadStr = body.toString()
         return try {
@@ -597,12 +615,20 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
-    fun settleReimburse(txId: Long): Boolean {
+    fun settleReimburse(
+        txId: Long,
+        settlePeople: Int? = null,
+        settleAmountCents: Long? = null
+    ): Boolean {
         if (baseUrl().isBlank()) return false
+        val body = JSONObject().apply {
+            if (settlePeople != null && settlePeople > 0) put("settle_people", settlePeople)
+            if (settleAmountCents != null && settleAmountCents > 0L) put("settle_amount_cents", settleAmountCents)
+        }.toString()
         return try {
             executeWithAutoFailover { activeBase ->
                 val req = authBuilder("$activeBase/api/transactions/$txId/reimburse/settle")
-                    .post("{}".toRequestBody(jsonType))
+                    .post(body.toRequestBody(jsonType))
                     .build()
                 client.newCall(req).execute().use { it.isSuccessful }
             }

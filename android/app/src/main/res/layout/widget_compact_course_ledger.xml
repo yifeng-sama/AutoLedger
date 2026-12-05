@@ -17,7 +17,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:padding="10dp">
 
         <!-- 顶栏：学期 / 明日预告 + 日期 周X -->
         <LinearLayout
@@ -67,7 +67,7 @@
                 android:layout_height="match_parent"
                 android:clipToPadding="false"
                 android:divider="@android:color/transparent"
-                android:dividerHeight="4dp"
+                android:dividerHeight="3dp"
                 android:listSelector="@android:color/transparent"
                 android:overScrollMode="never"
                 android:scrollbars="none" />

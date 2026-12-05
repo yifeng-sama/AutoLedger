@@ -343,6 +343,7 @@ fun TimetableSubTabContent(
     prefs: Prefs,
     onScheduleChanged: () -> Unit,
     onOpenWidgetConfig: () -> Unit,
+    onOpenUnifiedScheduleImport: (() -> Unit)? = null,
     incomingImportUris: List<Uri> = emptyList(),
     onConsumeIncomingImportUris: () -> Unit = {}
 ) {
@@ -445,8 +446,12 @@ fun TimetableSubTabContent(
                         .clip(RoundedCornerShape(8.dp))
                         .background(sem.selectedBg)
                         .clickable {
-                            importPreUris = emptyList()
-                            showImportDialog = true
+                            if (onOpenUnifiedScheduleImport != null) {
+                                onOpenUnifiedScheduleImport()
+                            } else {
+                                importPreUris = emptyList()
+                                showImportDialog = true
+                            }
                         }
                         .padding(horizontal = 9.dp),
                     contentAlignment = Alignment.Center
@@ -539,8 +544,12 @@ fun TimetableSubTabContent(
                     )
                 },
                 onImportExamScreenshot = {
-                    importPreUris = emptyList()
-                    showImportDialog = true
+                    if (onOpenUnifiedScheduleImport != null) {
+                        onOpenUnifiedScheduleImport()
+                    } else {
+                        importPreUris = emptyList()
+                        showImportDialog = true
+                    }
                 }
             )
         } else {
@@ -576,8 +585,12 @@ fun TimetableSubTabContent(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(onClick = {
-                                    importPreUris = emptyList()
-                                    showImportDialog = true
+                                    if (onOpenUnifiedScheduleImport != null) {
+                                        onOpenUnifiedScheduleImport()
+                                    } else {
+                                        importPreUris = emptyList()
+                                        showImportDialog = true
+                                    }
                                 }) {
                                     Text("上传教务截图")
                                 }

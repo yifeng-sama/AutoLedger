@@ -92,6 +92,7 @@ fun HistoryImportDialog(
     autoStartRecognize: Boolean = false,
     precomputedOcrLines: Map<Int, List<String>> = emptyMap(),
     headerBanner: (@Composable () -> Unit)? = null,
+    initialDialogTab: Int = 0,
     onDismiss: () -> Unit,
     onImportCompleted: () -> Unit
 ) {
@@ -99,7 +100,7 @@ fun HistoryImportDialog(
     val scope = rememberCoroutineScope()
     val sem = LocalLedgerColors.current
 
-    var dialogTab by remember { mutableIntStateOf(0) } // 0=导入新截图, 1=导入记录/撤回
+    var dialogTab by remember(initialDialogTab) { mutableIntStateOf(initialDialogTab.coerceIn(0, 1)) } // 0=导入新截图, 1=导入记录/撤回
     var selectedUris by remember(initialUris) { mutableStateOf(initialUris.take(25)) }
     var targetOwner by remember { mutableStateOf(defaultOwner) }
     var useLlm by remember { mutableStateOf(prefs.llmEnabled || prefs.llmApiKey.isNotBlank()) }
@@ -870,7 +871,7 @@ private fun ImportBatchRollbackCard(
 }
 
 @Composable
-private fun HistoryConflictCard(
+internal fun HistoryConflictCard(
     item: HistoryImportPreviewItem,
     selectedAction: String,
     onSelectAction: (String) -> Unit
@@ -997,7 +998,7 @@ private fun HistoryConflictCard(
 }
 
 @Composable
-private fun HistorySimpleImportCard(
+internal fun HistorySimpleImportCard(
     item: HistoryImportPreviewItem,
     checked: Boolean,
     onToggle: (Boolean) -> Unit

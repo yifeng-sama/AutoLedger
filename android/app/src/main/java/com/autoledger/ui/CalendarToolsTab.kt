@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
@@ -41,7 +43,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,7 +94,9 @@ fun CalendarAndToolsTab(
     onRolloverPlannedExpenseNext: (id: Long) -> Unit,
     onDeletePlannedExpense: (id: Long) -> Unit,
     onSettleReimburse: (Long) -> Unit,
+    onSettleReimbursePartial: (txId: Long, settlePeople: Int, settleAmountCents: Long) -> Unit = { _, _, _ -> },
     onSettleReimburseBatch: (List<Long>) -> Unit = {},
+    onOpenUnifiedScheduleImport: (() -> Unit)? = null,
     onAddRecurring: (name: String, amountCents: Long, dayOfMonth: Int, category: String, owner: String) -> Unit,
     onToggleRecurring: (Long, Boolean) -> Unit,
     onDeleteRecurring: (Long) -> Unit,
@@ -98,7 +104,8 @@ fun CalendarAndToolsTab(
     onGoToSubscriptions: () -> Unit = {}
 ) {
     val sem = LocalLedgerColors.current
-    var subTab by remember { mutableIntStateOf(0) } // 0=日历, 1=课表, 2=预算, 3=预付, 4=报销, 5=固定
+    val scope = rememberCoroutineScope()
+    val subPagerState = rememberPagerState(initialPage = 0, pageCount = { 6 }) // 0=日历, 1=课表, 2=预算, 3=预付, 4=报销, 5=固定
     var selectedDay by remember(selectedYm) {
         mutableStateOf<Int?>(Calendar.getInstance().get(Calendar.DAY_OF_MONTH))
     }
@@ -106,7 +113,7 @@ fun CalendarAndToolsTab(
 
     LaunchedEffect(requestedSubTab) {
         val target = requestedSubTab ?: return@LaunchedEffect
-        subTab = target.coerceIn(0, 5)
+        subPagerState.scrollToPage(target.coerceIn(0, 5))
         onConsumeRequestedSubTab()
     }
 
@@ -128,7 +135,7 @@ fun CalendarAndToolsTab(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部固定 44dp 单层六栏导航（日历 | 课表 | 预算 | 预付 | 报销 | 固定）
+        // 顶部固定 44dp 单层六栏导航（日历 | 课表 | 预算 | 预付 | 报销 | 固定），支持左右滑动切换小页面
         PulseSubTabRow(
             tabs = listOf(
                 "日历" to null,
@@ -138,19 +145,16 @@ fun CalendarAndToolsTab(
                 "报销" to (pendingReimb.size.takeIf { it > 0 }),
                 "固定" to null
             ),
-            selected = subTab,
-            onSelect = { subTab = it }
+            selected = subPagerState.currentPage,
+            onSelect = { idx -> scope.launch { subPagerState.animateScrollToPage(idx) } }
         )
 
-        AnimatedContent(
-            targetState = subTab,
+        HorizontalPager(
+            state = subPagerState,
+            beyondViewportPageCount = 1,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            transitionSpec = {
-                PulseMotion.directionalSlide(forward = targetState >= initialState, fraction = 0.08f)
-            },
-            label = "calendar_subtab_content"
+                .fillMaxWidth()
         ) { activeSubTab ->
             when (activeSubTab) {
                 0 -> {
@@ -299,7 +303,7 @@ fun CalendarAndToolsTab(
                                         year = calYr,
                                         month1to12 = calMo,
                                         day = activeDay ?: 1,
-                                        onJumpToTimetable = { subTab = 1 }
+                                        onJumpToTimetable = { scope.launch { subPagerState.animateScrollToPage(1) } }
                                     )
 
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -377,6 +381,7 @@ fun CalendarAndToolsTab(
                         prefs = prefs,
                         onScheduleChanged = onScheduleChanged,
                         onOpenWidgetConfig = onOpenWidgetConfig,
+                        onOpenUnifiedScheduleImport = onOpenUnifiedScheduleImport,
                         incomingImportUris = incomingScheduleImportUris,
                         onConsumeIncomingImportUris = onConsumeIncomingScheduleImportUris
                     )
@@ -402,13 +407,12 @@ fun CalendarAndToolsTab(
                 )
 
                 4 -> {
-                    val totalPendingCents = pendingReimb.sumOf {
-                        if (it.reimburseAmountCents > 0L) it.reimburseAmountCents else it.amountCents
-                    }
+                    val totalPendingCents = pendingReimb.sumOf { it.pendingReimburseRemainingCents() }
                     val settleableTxs = remember(pendingReimb) { pendingReimb.filter { it.serverId != null } }
                     val settleableIds = remember(settleableTxs) { settleableTxs.mapNotNull { it.serverId }.toSet() }
                     var batchReimbMode by remember { mutableStateOf(false) }
                     var selectedReimbIds by remember(pendingReimb) { mutableStateOf<Set<Long>>(emptySet()) }
+                    var settlingAaTx by remember { mutableStateOf<ServerTransactionItem?>(null) }
                     LaunchedEffect(settleableIds.size) {
                         if (settleableIds.size < 2) {
                             batchReimbMode = false
@@ -419,7 +423,7 @@ fun CalendarAndToolsTab(
                     }
                     val selectedSumCents = remember(pendingReimb, selectedReimbIds) {
                         pendingReimb.filter { it.serverId != null && it.serverId in selectedReimbIds }.sumOf {
-                            if (it.reimburseAmountCents > 0L) it.reimburseAmountCents else it.amountCents
+                            it.pendingReimburseRemainingCents()
                         }
                     }
                     LazyColumn(
@@ -554,7 +558,7 @@ fun CalendarAndToolsTab(
                                 PulseGroupedSurface {
                                     pendingReimb.forEachIndexed { idx, tx ->
                                         if (idx > 0) HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
-                                        val recCents = if (tx.reimburseAmountCents > 0L) tx.reimburseAmountCents else tx.amountCents
+                                        val recCents = tx.pendingReimburseRemainingCents()
                                         val sid = tx.serverId
                                         val isChecked = sid != null && sid in selectedReimbIds
                                         Row(
@@ -595,6 +599,17 @@ fun CalendarAndToolsTab(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                if (tx.aaOwedPeople > 0) {
+                                                    val modeLbl = if (tx.aaIncludeSelf) "${tx.aaTotalPeople}人AA" else "${tx.aaTotalPeople}人代垫"
+                                                    val perStr = if (LocalPrivacyHideAmounts.current) MASKED_MONEY_YUAN else "¥${formatYuanInput(tx.aaPerPersonCents)}"
+                                                    Text(
+                                                        text = "$modeLbl · 已收 ${tx.aaSettledPeople}/${tx.aaOwedPeople} 人 · 每人 $perStr",
+                                                        style = PulseType.caption,
+                                                        color = sem.accent,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
                                                 if (tx.reimburseNote.isNotBlank()) {
                                                     Text(
                                                         text = tx.reimburseNote,
@@ -617,11 +632,21 @@ fun CalendarAndToolsTab(
                                                             .height(32.dp)
                                                             .clip(RoundedCornerShape(10.dp))
                                                             .background(sem.selectedBg)
-                                                            .clickable { onSettleReimburse(sid) }
+                                                            .clickable {
+                                                                if (tx.aaRemainingPeople > 1) {
+                                                                    settlingAaTx = tx
+                                                                } else {
+                                                                    onSettleReimburse(sid)
+                                                                }
+                                                            }
                                                             .padding(horizontal = 12.dp),
                                                         contentAlignment = Alignment.Center
                                                     ) {
-                                                        Text("标记已收", style = PulseType.tab, color = sem.onAccentContainer)
+                                                        Text(
+                                                            text = if (tx.aaRemainingPeople > 1) "核销人数" else "标记已收",
+                                                            style = PulseType.tab,
+                                                            color = sem.onAccentContainer
+                                                        )
                                                     }
                                                 }
                                             }
@@ -629,6 +654,23 @@ fun CalendarAndToolsTab(
                                     }
                                 }
                             }
+                        }
+                    }
+                    settlingAaTx?.let { targetTx ->
+                        val targetSid = targetTx.serverId
+                        if (targetSid != null) {
+                            AaPartialSettleDialog(
+                                tx = targetTx,
+                                onDismiss = { settlingAaTx = null },
+                                onSettlePeople = { people, cents ->
+                                    settlingAaTx = null
+                                    onSettleReimbursePartial(targetSid, people, cents)
+                                },
+                                onSettleAll = {
+                                    settlingAaTx = null
+                                    onSettleReimburse(targetSid)
+                                }
+                            )
                         }
                     }
                 }

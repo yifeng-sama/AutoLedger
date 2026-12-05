@@ -14,8 +14,8 @@ android {
         applicationId = "cn.personal.autoledger"
         minSdk = 29
         targetSdk = 36
-        versionCode = 59
-        versionName = "2.2.25"
+        versionCode = 60
+        versionName = "2.2.26"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

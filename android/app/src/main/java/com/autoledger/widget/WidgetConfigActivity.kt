@@ -390,10 +390,10 @@ private fun WidgetStyleBPreviewBox(
                                         .background(itemColor)
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
                                     Text(
                                         text = if (item.nodeLabel.isNotBlank()) "${item.nodeLabel} ${item.title}" else item.title,
-                                        fontSize = 13.5.sp,
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = primary,
                                         maxLines = 1,
@@ -402,8 +402,9 @@ private fun WidgetStyleBPreviewBox(
                                     Text(
                                         text = item.subLine,
                                         fontSize = 10.5.sp,
+                                        lineHeight = 13.5.sp,
                                         color = secondary,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }

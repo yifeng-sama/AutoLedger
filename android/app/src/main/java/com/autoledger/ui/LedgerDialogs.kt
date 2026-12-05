@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -38,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.autoledger.data.AaSplitCalculator
 import com.autoledger.data.BackendClient
 import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.MerchantMemoryItem
@@ -133,7 +136,9 @@ data class EditTransactionPatch(
     val reimburseNote: String,
     val amountCents: Long,
     val merchant: String,
-    val occurredAt: Long
+    val occurredAt: Long,
+    val aaTotalPeople: Int = 0,
+    val aaIncludeSelf: Boolean = true
 )
 
 data class ManualEntryResult(
@@ -149,8 +154,297 @@ data class ManualEntryResult(
     val reimburseNote: String,
     val occurredAtMs: Long = 0L,
     val channel: String = "manual",
-    val merchant: String = ""
+    val merchant: String = "",
+    val aaTotalPeople: Int = 0,
+    val aaIncludeSelf: Boolean = true
 )
+
+/**
+ * 复用型多人 AA 分摊算账面板：填写总人数与“含自己AA / 全额代垫”，自动算出人均金额、他人应收与自己承担额。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AaSplitCalculatorPanel(
+    totalCents: Long,
+    aaTotalPeople: Int,
+    aaIncludeSelf: Boolean,
+    onChangePeople: (Int) -> Unit,
+    onChangeIncludeSelf: (Boolean) -> Unit,
+    reimburseAmtText: String,
+    onChangeReimburseAmtText: (String, Boolean) -> Unit,
+    reimburseNote: String,
+    onChangeReimburseNote: (String) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val split = remember(totalCents, aaTotalPeople, aaIncludeSelf) {
+        AaSplitCalculator.computeSplit(totalCents, aaTotalPeople, aaIncludeSelf)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        PulseSegmentedToggle(
+            options = listOf("含自己 AA", "全额代垫"),
+            selected = if (aaIncludeSelf) 0 else 1,
+            onSelect = { idx ->
+                val nextIncSelf = (idx == 0)
+                onChangeIncludeSelf(nextIncSelf)
+                val nextPeople = if (nextIncSelf && aaTotalPeople == 1) 2 else aaTotalPeople
+                if (nextPeople != aaTotalPeople) onChangePeople(nextPeople)
+                val nextSplit = AaSplitCalculator.computeSplit(totalCents, nextPeople, nextIncSelf)
+                if (nextSplit.totalOwedCents > 0L) {
+                    onChangeReimburseAmtText(formatYuanInput(nextSplit.totalOwedCents), false)
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        val quickPeople = if (aaIncludeSelf) listOf(0, 2, 3, 4, 5, 6) else listOf(0, 1, 2, 3, 4, 5)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            quickPeople.forEach { n ->
+                FilterChip(
+                    selected = aaTotalPeople == n,
+                    onClick = {
+                        onChangePeople(n)
+                        if (n > 0) {
+                            val nextSplit = AaSplitCalculator.computeSplit(totalCents, n, aaIncludeSelf)
+                            if (nextSplit.totalOwedCents > 0L) {
+                                onChangeReimburseAmtText(formatYuanInput(nextSplit.totalOwedCents), false)
+                            }
+                        } else if (totalCents > 0L) {
+                            onChangeReimburseAmtText(formatYuanInput(totalCents), true)
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = if (n == 0) "自定义" else "${n}人",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                )
+            }
+        }
+
+        if (aaTotalPeople > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(sem.subCardBg)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (totalCents > 0L && split.owedPeople > 0) {
+                        Text(
+                            text = "每人 ¥${formatYuanInput(split.perPersonCents)} · 共 ${split.owedPeople} 人需 A 给我 ¥${formatYuanInput(split.totalOwedCents)}",
+                            style = PulseType.label,
+                            fontWeight = FontWeight.SemiBold,
+                            color = sem.accent
+                        )
+                        Text(
+                            text = if (aaIncludeSelf) "自己承担 ¥${formatYuanInput(split.selfCostCents)}" else "全额替他人垫付（不计自己份额）",
+                            style = PulseType.caption,
+                            color = sem.textMuted
+                        )
+                    } else {
+                        Text(
+                            text = "输入总金额后自动计算人均分摊",
+                            style = PulseType.caption,
+                            color = sem.textMuted
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val minP = if (aaIncludeSelf) 2 else 1
+                    OutlinedButton(
+                        onClick = {
+                            val next = (aaTotalPeople - 1).coerceAtLeast(minP)
+                            onChangePeople(next)
+                            val s = AaSplitCalculator.computeSplit(totalCents, next, aaIncludeSelf)
+                            if (s.totalOwedCents > 0L) onChangeReimburseAmtText(formatYuanInput(s.totalOwedCents), false)
+                        },
+                        enabled = aaTotalPeople > minP,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                        modifier = Modifier.size(28.dp)
+                    ) { Text("-", fontSize = 14.sp) }
+                    Text(
+                        text = "${aaTotalPeople}人",
+                        style = PulseType.label,
+                        fontWeight = FontWeight.Bold,
+                        color = sem.textPrimary,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val next = (aaTotalPeople + 1).coerceAtMost(99)
+                            onChangePeople(next)
+                            val s = AaSplitCalculator.computeSplit(totalCents, next, aaIncludeSelf)
+                            if (s.totalOwedCents > 0L) onChangeReimburseAmtText(formatYuanInput(s.totalOwedCents), false)
+                        },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                        modifier = Modifier.size(28.dp)
+                    ) { Text("+", fontSize = 14.sp) }
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = reimburseAmtText,
+            onValueChange = { onChangeReimburseAmtText(it, true) },
+            label = {
+                Text(
+                    if (aaTotalPeople > 0) "共需他人给我（可微调）" else "核销应收金额（元）",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = reimburseNote,
+            onValueChange = onChangeReimburseNote,
+            label = { Text("报销 / AA 备注", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+/**
+ * 多人 AA 按人数分批核销弹窗：支持选择本次核销几人或一键全额结清。
+ */
+@Composable
+fun AaPartialSettleDialog(
+    tx: ServerTransactionItem,
+    onDismiss: () -> Unit,
+    onSettlePeople: (peopleCount: Int, settleAmountCents: Long) -> Unit,
+    onSettleAll: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val owedPeople = tx.aaOwedPeople.coerceAtLeast(1)
+    val settledPeople = tx.aaSettledPeople.coerceIn(0, owedPeople)
+    val remainingPeople = (owedPeople - settledPeople).coerceAtLeast(1)
+    val targetTotal = if (tx.reimburseAmountCents > 0L) tx.reimburseAmountCents else tx.amountCents
+    val perPersonCents = if (tx.aaPerPersonCents > 0L) tx.aaPerPersonCents else (targetTotal / owedPeople)
+
+    var pickPeople by remember(tx.serverId, remainingPeople) { mutableIntStateOf(1) }
+    val (thisCents, willFinish) = AaSplitCalculator.computePartialSettleCents(
+        totalOwedCents = targetTotal,
+        owedPeople = owedPeople,
+        perPersonCents = perPersonCents,
+        alreadySettledPeople = settledPeople,
+        alreadySettledCents = tx.aaSettledCents,
+        settlePeopleCount = pickPeople
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "按人数核销 AA 款项",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "${tx.purpose.ifBlank { tx.merchant.ifBlank { tx.category } }} · 总花费 ¥${tx.formattedAmount()}",
+                    style = PulseType.rowTitle,
+                    color = sem.textPrimary
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(sem.subCardBg)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "已收 $settledPeople / $owedPeople 人 · 剩 $remainingPeople 人未给",
+                            style = PulseType.label,
+                            color = sem.textSecondary
+                        )
+                        Text(
+                            text = "每人 ¥${formatYuanInput(perPersonCents)} · 剩余待收 ¥${formatYuanInput(tx.pendingReimburseRemainingCents())}",
+                            style = PulseType.caption,
+                            color = sem.textMuted
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("本次核销人数", style = PulseType.rowTitle, color = sem.textPrimary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { pickPeople = (pickPeople - 1).coerceAtLeast(1) },
+                            enabled = pickPeople > 1,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                            modifier = Modifier.size(34.dp)
+                        ) { Text("-", fontSize = 16.sp) }
+                        Text(
+                            text = "$pickPeople 人",
+                            style = PulseType.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = sem.accent
+                        )
+                        OutlinedButton(
+                            onClick = { pickPeople = (pickPeople + 1).coerceAtMost(remainingPeople) },
+                            enabled = pickPeople < remainingPeople,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+                            modifier = Modifier.size(34.dp)
+                        ) { Text("+", fontSize = 16.sp) }
+                    }
+                }
+
+                Text(
+                    text = if (willFinish) {
+                        "本次实收 ¥${formatYuanInput(thisCents)}（核销后将全部结清并归档）"
+                    } else {
+                        "本次实收 ¥${formatYuanInput(thisCents)}（将立即冲抵本月净支出，余下 ${remainingPeople - pickPeople} 人继续待收）"
+                    },
+                    style = PulseType.meta,
+                    color = sem.accent
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onSettleAll) {
+                    Text("全部结清", maxLines = 1, softWrap = false)
+                }
+                Button(onClick = { onSettlePeople(pickPeople, thisCents) }) {
+                    Text("核销 $pickPeople 人", maxLines = 1, softWrap = false)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", maxLines = 1, softWrap = false) }
+        }
+    )
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -198,6 +492,8 @@ fun ManualAddDialog(
         )
     }
     var markReimburse by remember { mutableStateOf(false) }
+    var aaTotalPeople by remember { mutableIntStateOf(2) }
+    var aaIncludeSelf by remember { mutableStateOf(true) }
     var reimburseAmtText by remember { mutableStateOf("") }
     var reimburseAmtManuallyEdited by remember { mutableStateOf(false) }
     var reimburseNote by remember { mutableStateOf("") }
@@ -246,14 +542,6 @@ fun ManualAddDialog(
                     }.joinToString(" · ")
                     Text(infoLine, style = PulseType.caption, color = sem.textMuted)
                 }
-                if (onOpenHistoryImport != null) {
-                    OutlinedButton(
-                        onClick = onOpenHistoryImport,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("多截图导入历史账本 / 撤回导入", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     modes.forEach { (k, label) ->
                         FilterChip(
@@ -282,7 +570,12 @@ fun ManualAddDialog(
                         amountText = next
                         if (markReimburse && !reimburseAmtManuallyEdited) {
                             val c = next.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.let { (it * 100.0).roundToLong() } ?: 0L
-                            reimburseAmtText = formatYuanInput(halfCentsForAa(c))
+                            val computed = if (aaTotalPeople > 0) {
+                                AaSplitCalculator.computeSplit(c, aaTotalPeople, aaIncludeSelf).totalOwedCents
+                            } else {
+                                halfCentsForAa(c)
+                            }
+                            reimburseAmtText = formatYuanInput(computed)
                         }
                     },
                     label = { Text("金额（元）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -386,9 +679,11 @@ fun ManualAddDialog(
                                 markReimburse = checked
                                 if (checked) {
                                     reimburseAmtManuallyEdited = false
-                                    val half = halfCentsForAa(parsedTotalCents())
-                                    if (half > 0L) {
-                                        reimburseAmtText = formatYuanInput(half)
+                                    if (aaTotalPeople <= 0) aaTotalPeople = 2
+                                    val c = parsedTotalCents()
+                                    val owed = AaSplitCalculator.computeSplit(c, aaTotalPeople, aaIncludeSelf).totalOwedCents
+                                    if (owed > 0L) {
+                                        reimburseAmtText = formatYuanInput(owed)
                                     }
                                 } else {
                                     reimburseAmtManuallyEdited = false
@@ -404,60 +699,20 @@ fun ManualAddDialog(
                         )
                     }
                     PulseExpandableContent(visible = markReimburse) {
-                        val totalCentsNow = parsedTotalCents()
-                        val halfCentsNow = halfCentsForAa(totalCentsNow)
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = reimburseAmtText,
-                                onValueChange = {
-                                    reimburseAmtText = it
-                                    reimburseAmtManuallyEdited = true
-                                },
-                                label = {
-                                    Text(
-                                        "核销应收金额（AA 默认已 ÷2）",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            if (totalCentsNow > 0L) {
-                                val halfStr = formatYuanInput(halfCentsNow)
-                                val fullStr = formatYuanInput(totalCentsNow)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    FilterChip(
-                                        selected = reimburseAmtText.trim() == halfStr,
-                                        onClick = {
-                                            reimburseAmtText = halfStr
-                                            reimburseAmtManuallyEdited = false
-                                        },
-                                        label = {
-                                            Text("AA 一半 ¥$halfStr", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                                        }
-                                    )
-                                    FilterChip(
-                                        selected = reimburseAmtText.trim() == fullStr,
-                                        onClick = {
-                                            reimburseAmtText = fullStr
-                                            reimburseAmtManuallyEdited = true
-                                        },
-                                        label = {
-                                            Text("全额报销 ¥$fullStr", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                                        }
-                                    )
-                                }
-                            }
-                            OutlinedTextField(
-                                value = reimburseNote,
-                                onValueChange = { reimburseNote = it },
-                                label = { Text("报销/AA 备注", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
+                        AaSplitCalculatorPanel(
+                            totalCents = parsedTotalCents(),
+                            aaTotalPeople = aaTotalPeople,
+                            aaIncludeSelf = aaIncludeSelf,
+                            onChangePeople = { aaTotalPeople = it },
+                            onChangeIncludeSelf = { aaIncludeSelf = it },
+                            reimburseAmtText = reimburseAmtText,
+                            onChangeReimburseAmtText = { txt, manual ->
+                                reimburseAmtText = txt
+                                reimburseAmtManuallyEdited = manual
+                            },
+                            reimburseNote = reimburseNote,
+                            onChangeReimburseNote = { reimburseNote = it }
+                        )
                     }
                 }
             }
@@ -481,9 +736,14 @@ fun ManualAddDialog(
                     else -> prefill?.paymentMethod?.takeIf { it.isNotBlank() } ?: "手机手动记账"
                 }
                 val rStatus = if (mode == "me_expense" && markReimburse) "pending" else "none"
+                val splitCents = if (aaTotalPeople > 0) {
+                    AaSplitCalculator.computeSplit(cents, aaTotalPeople, aaIncludeSelf).totalOwedCents
+                } else {
+                    halfCentsForAa(cents)
+                }
                 val rCents = if (rStatus == "pending") {
                     reimburseAmtText.trim().toDoubleOrNull()?.takeIf { it > 0 }?.let { (it * 100.0).roundToLong() }
-                        ?: halfCentsForAa(cents)
+                        ?: splitCents
                 } else 0L
 
                 val finalCategory = when {
@@ -508,7 +768,9 @@ fun ManualAddDialog(
                         reimburseNote = reimburseNote.trim(),
                         occurredAtMs = if (customTimeMode == "now") (prefill?.occurredAtMs ?: 0L) else occurredAtMs,
                         channel = prefill?.channel?.takeIf { it.isNotBlank() } ?: "manual",
-                        merchant = prefill?.merchant?.takeIf { it.isNotBlank() } ?: finalPurpose
+                        merchant = prefill?.merchant?.takeIf { it.isNotBlank() } ?: finalPurpose,
+                        aaTotalPeople = if (rStatus == "pending") aaTotalPeople else 0,
+                        aaIncludeSelf = aaIncludeSelf
                     )
                 )
             }) { Text("保存", maxLines = 1, softWrap = false) }
@@ -527,10 +789,12 @@ fun EditTransactionFullDialog(
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
     onSettleReimburse: (() -> Unit)? = null,
+    onSettleReimbursePartial: ((peopleCount: Int, settleAmountCents: Long) -> Unit)? = null,
     onSave: (EditTransactionPatch) -> Unit
 ) {
     val sem = LocalLedgerColors.current
     val context = LocalContext.current
+    var showPartialSettleDialog by remember { mutableStateOf(false) }
     var amountText by remember(tx.clientEventId, tx.serverId) {
         mutableStateOf(formatYuanInput(tx.amountCents))
     }
@@ -544,6 +808,8 @@ fun EditTransactionFullDialog(
     var category by remember(tx.clientEventId, tx.serverId) { mutableStateOf(tx.category) }
     var owner by remember(tx.clientEventId, tx.serverId) { mutableStateOf(tx.owner) }
     var reimburseStatus by remember(tx.clientEventId, tx.serverId) { mutableStateOf(tx.reimburseStatus) }
+    var aaTotalPeople by remember(tx.clientEventId, tx.serverId) { mutableIntStateOf(tx.aaTotalPeople) }
+    var aaIncludeSelf by remember(tx.clientEventId, tx.serverId) { mutableStateOf(tx.aaIncludeSelf) }
     var reimburseAmtText by remember(tx.clientEventId, tx.serverId) {
         mutableStateOf(
             if (tx.reimburseAmountCents > 0L) String.format(Locale.US, "%.2f", tx.reimburseAmountCents / 100.0) else ""
@@ -721,9 +987,6 @@ fun EditTransactionFullDialog(
 
                     if (tx.direction == "expense" && owner == "me") {
                         val curAmtCents = resolvedAmountCents()
-                        val halfCents = halfCentsForAa(curAmtCents)
-                        val halfStr = formatYuanInput(halfCents)
-                        val fullStr = formatYuanInput(curAmtCents)
                         Text("报销 / AA 状态：", fontSize = 12.sp, color = sem.textMuted)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf("none" to "无", "pending" to "待报销/AA", "settled" to "已核销").forEach { (k, lbl) ->
@@ -732,8 +995,10 @@ fun EditTransactionFullDialog(
                                     onClick = {
                                         val wasNone = reimburseStatus == "none"
                                         reimburseStatus = k
-                                        if (k != "none" && (wasNone || reimburseAmtText.isBlank()) && halfCents > 0L) {
-                                            reimburseAmtText = halfStr
+                                        if (k != "none" && (wasNone || reimburseAmtText.isBlank())) {
+                                            if (aaTotalPeople <= 0) aaTotalPeople = 2
+                                            val owed = AaSplitCalculator.computeSplit(curAmtCents, aaTotalPeople, aaIncludeSelf).totalOwedCents
+                                            if (owed > 0L) reimburseAmtText = formatYuanInput(owed)
                                         }
                                     },
                                     label = { Text(lbl, fontSize = 11.sp, maxLines = 1, softWrap = false) }
@@ -742,44 +1007,23 @@ fun EditTransactionFullDialog(
                         }
                         PulseExpandableContent(visible = reimburseStatus != "none") {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = reimburseAmtText,
-                                    onValueChange = { reimburseAmtText = it },
-                                    label = {
-                                        Text(
-                                            "核销应收金额（AA 默认 ÷2，可微调）",
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                if (tx.amountCents > 0L) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        FilterChip(
-                                            selected = reimburseAmtText.trim() == halfStr,
-                                            onClick = { reimburseAmtText = halfStr },
-                                            label = {
-                                                Text("AA 一半 ¥$halfStr", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                                            }
-                                        )
-                                        FilterChip(
-                                            selected = reimburseAmtText.trim() == fullStr,
-                                            onClick = { reimburseAmtText = fullStr },
-                                            label = {
-                                                Text("全额报销 ¥$fullStr", fontSize = 11.sp, maxLines = 1, softWrap = false)
-                                            }
-                                        )
-                                    }
+                                if (tx.aaOwedPeople > 0 && tx.aaSettledPeople > 0) {
+                                    Text(
+                                        text = "已核销 ${tx.aaSettledPeople}/${tx.aaOwedPeople} 人（已收 ¥${formatYuanInput(tx.aaSettledCents)} · 剩余待收 ¥${formatYuanInput(tx.pendingReimburseRemainingCents())}）",
+                                        style = PulseType.caption,
+                                        color = sem.accent
+                                    )
                                 }
-                                OutlinedTextField(
-                                    value = reimburseNote,
-                                    onValueChange = { reimburseNote = it },
-                                    label = { Text("报销/AA 说明", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
+                                AaSplitCalculatorPanel(
+                                    totalCents = curAmtCents,
+                                    aaTotalPeople = aaTotalPeople,
+                                    aaIncludeSelf = aaIncludeSelf,
+                                    onChangePeople = { aaTotalPeople = it },
+                                    onChangeIncludeSelf = { aaIncludeSelf = it },
+                                    reimburseAmtText = reimburseAmtText,
+                                    onChangeReimburseAmtText = { txt, _ -> reimburseAmtText = txt },
+                                    reimburseNote = reimburseNote,
+                                    onChangeReimburseNote = { reimburseNote = it }
                                 )
                             }
                         }
@@ -790,15 +1034,31 @@ fun EditTransactionFullDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (tx.reimburseStatus == "pending" && onSettleReimburse != null) {
-                    TextButton(onClick = onSettleReimburse) {
-                        Text("核销", color = sem.successText, maxLines = 1, softWrap = false)
+                    TextButton(onClick = {
+                        if (tx.aaRemainingPeople > 1 && onSettleReimbursePartial != null) {
+                            showPartialSettleDialog = true
+                        } else {
+                            onSettleReimburse()
+                        }
+                    }) {
+                        Text(
+                            if (tx.aaRemainingPeople > 1) "按人核销" else "核销",
+                            color = sem.successText,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
                 Button(onClick = {
                     val finalAmtCents = resolvedAmountCents()
+                    val splitOwed = if (aaTotalPeople > 0) {
+                        AaSplitCalculator.computeSplit(finalAmtCents, aaTotalPeople, aaIncludeSelf).totalOwedCents
+                    } else {
+                        halfCentsForAa(finalAmtCents)
+                    }
                     val rCents = if (reimburseStatus == "none") 0L else {
                         reimburseAmtText.trim().toDoubleOrNull()?.takeIf { it > 0 }?.let { (it * 100.0).roundToLong() }
-                            ?: halfCentsForAa(finalAmtCents)
+                            ?: splitOwed
                     }
                     val saveCat = if (tx.direction == "income" && tx.txKind == "normal") "收入" else category
                     onSave(
@@ -811,7 +1071,9 @@ fun EditTransactionFullDialog(
                             reimburseNote = reimburseNote.trim(),
                             amountCents = finalAmtCents,
                             merchant = merchantText.trim(),
-                            occurredAt = occurredAtMs
+                            occurredAt = occurredAtMs,
+                            aaTotalPeople = if (reimburseStatus == "none") 0 else aaTotalPeople,
+                            aaIncludeSelf = aaIncludeSelf
                         )
                     )
                 }) { Text(if (isPendingConfirm) "确认入账" else "保存", maxLines = 1, softWrap = false) }
@@ -828,6 +1090,20 @@ fun EditTransactionFullDialog(
             }
         }
     )
+    if (showPartialSettleDialog && onSettleReimbursePartial != null) {
+        AaPartialSettleDialog(
+            tx = tx,
+            onDismiss = { showPartialSettleDialog = false },
+            onSettlePeople = { people, cents ->
+                showPartialSettleDialog = false
+                onSettleReimbursePartial(people, cents)
+            },
+            onSettleAll = {
+                showPartialSettleDialog = false
+                onSettleReimburse?.invoke()
+            }
+        )
+    }
 }
 
 @Composable

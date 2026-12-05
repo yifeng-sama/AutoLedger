@@ -324,7 +324,15 @@ data class ServerTransactionItem(
     val isMergedCrossDevice: Boolean,
     val confirmStatus: String = ConfirmStatus.CONFIRMED,
     val isLocalUnsynced: Boolean = false,
-    val localSyncState: String = SyncState.SYNCED
+    val localSyncState: String = SyncState.SYNCED,
+    val aaTotalPeople: Int = 0,
+    val aaIncludeSelf: Boolean = true,
+    val aaSettledPeople: Int = 0,
+    val aaSettledCents: Long = 0L,
+    val aaOwedPeople: Int = 0,
+    val aaPerPersonCents: Long = 0L,
+    val aaRemainingPeople: Int = 0,
+    val aaRemainingCents: Long = 0L
 ) {
     val isPendingConfirm: Boolean
         get() = confirmStatus == ConfirmStatus.PENDING
@@ -332,7 +340,17 @@ data class ServerTransactionItem(
     fun formattedAmount(): String = String.format(Locale.US, "%.2f", amountCents / 100.0)
     fun effectiveExpenseCents(): Long {
         if (txKind != "normal" || direction != "expense") return 0L
-        return if (reimburseStatus == "settled") (amountCents - reimburseAmountCents).coerceAtLeast(0L) else amountCents
+        if (reimburseStatus == "settled") return (amountCents - reimburseAmountCents).coerceAtLeast(0L)
+        if (reimburseStatus == "pending" && aaSettledCents > 0L) {
+            return (amountCents - aaSettledCents).coerceAtLeast(0L)
+        }
+        return amountCents
+    }
+    fun pendingReimburseRemainingCents(): Long {
+        if (reimburseStatus != "pending") return 0L
+        if (aaRemainingCents > 0L) return aaRemainingCents
+        val target = if (reimburseAmountCents > 0L) reimburseAmountCents else amountCents
+        return (target - aaSettledCents).coerceAtLeast(0L)
     }
 }
 
@@ -562,7 +580,15 @@ object OverviewParser {
             reimburseAmountCents = o.optLong("reimburse_amount_cents", 0L),
             reimburseNote = o.optString("reimburse_note", ""),
             isMergedCrossDevice = (sources?.length() ?: 0) > 1,
-            confirmStatus = o.optString("confirm_status", ConfirmStatus.CONFIRMED)
+            confirmStatus = o.optString("confirm_status", ConfirmStatus.CONFIRMED),
+            aaTotalPeople = o.optInt("aa_total_people", 0),
+            aaIncludeSelf = o.optBoolean("aa_include_self", true),
+            aaSettledPeople = o.optInt("aa_settled_people", 0),
+            aaSettledCents = o.optLong("aa_settled_cents", 0L),
+            aaOwedPeople = o.optInt("aa_owed_people", 0),
+            aaPerPersonCents = o.optLong("aa_per_person_cents", 0L),
+            aaRemainingPeople = o.optInt("aa_remaining_people", 0),
+            aaRemainingCents = o.optLong("aa_remaining_cents", 0L)
         )
     }
 

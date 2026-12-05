@@ -109,7 +109,7 @@ private class CourseRemoteViewsFactory(
     private fun renderItemBarBitmap(colorInt: Int): Bitmap {
         val dm = context.resources.displayMetrics
         val w = (3.5f * dm.density).roundToInt().coerceAtLeast(5)
-        val h = (32f * dm.density).roundToInt().coerceAtLeast(40)
+        val h = (42f * dm.density).roundToInt().coerceAtLeast(50)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colorInt }

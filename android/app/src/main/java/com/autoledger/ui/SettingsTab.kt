@@ -996,7 +996,7 @@ private fun SettingsHeroFirstScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         SettingsQuickChip(
-                            label = "历史账本导入",
+                            label = "导入记录 / 撤回",
                             modifier = Modifier.weight(1f),
                             onClick = onOpenHistoryImport
                         )
@@ -1199,8 +1199,8 @@ private fun SettingsAccountAndServicesSubTab(
             PulseInsetDivider(start = 16.dp)
 
             SettingsNavRow(
-                title = "多截图导入历史账本 / 撤回",
-                subtitle = "多图去重合并 · 冲突选版本 · 支持一键撤回已导入账本",
+                title = "历史导入批次 / 撤回",
+                subtitle = "按导入批次无损还原账本（截图识图已统一收拢至右下角 +）",
                 onClick = onOpenHistoryImport
             )
 
