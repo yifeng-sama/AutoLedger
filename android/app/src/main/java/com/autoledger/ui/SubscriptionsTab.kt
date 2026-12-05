@@ -50,6 +50,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +61,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,6 +80,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -196,6 +200,7 @@ fun SubscriptionsTab(
     var loadingMessage by remember { mutableStateOf<String?>(null) }
     var scanStepIndex by remember { mutableIntStateOf(0) }
     var scanJob by remember { mutableStateOf<Job?>(null) }
+    var batchScanUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var phoneDraftDialog by remember { mutableStateOf<PhonePlanDraft?>(null) }
     var rechargingPhonePlan by remember { mutableStateOf<PhonePlanItem?>(null) }
     var deletingPhonePlan by remember { mutableStateOf<PhonePlanItem?>(null) }
@@ -293,13 +298,21 @@ fun SubscriptionsTab(
     }
 
     val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            if (onScanSubscriptionImage != null) {
-                onScanSubscriptionImage(uri)
-            } else {
-                scanImageUri(uri)
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        val cleanUris = uris.distinct().take(10)
+        when {
+            cleanUris.isEmpty() -> Unit
+            cleanUris.size == 1 -> {
+                val uri = cleanUris.first()
+                if (onScanSubscriptionImage != null) {
+                    onScanSubscriptionImage(uri)
+                } else {
+                    scanImageUri(uri)
+                }
+            }
+            else -> {
+                batchScanUris = cleanUris
             }
         }
     }
@@ -908,8 +921,8 @@ fun SubscriptionsTab(
                                                             jumpToFilter(4)
                                                         }
                                                     }
-                                                    "recurring" -> onOpenCalendarSubTab(4)
-                                                    "planned" -> onOpenCalendarSubTab(2)
+                                                    "recurring" -> onOpenCalendarSubTab(5)
+                                                    "planned" -> onOpenCalendarSubTab(3)
                                                 }
                                             }
                                         )
@@ -1542,6 +1555,20 @@ fun SubscriptionsTab(
                 scanJob?.cancel()
                 scanJob = null
                 loadingMessage = null
+            }
+        )
+    }
+
+    if (batchScanUris.isNotEmpty()) {
+        BatchSubscriptionImportDialog(
+            prefs = prefs,
+            uris = batchScanUris,
+            selectedOwner = selectedOwner,
+            custodyName = custodyName,
+            onDismiss = { batchScanUris = emptyList() },
+            onImported = {
+                batchScanUris = emptyList()
+                onRefresh()
             }
         )
     }
@@ -2644,4 +2671,287 @@ private fun SubscriptionEditorDialog(
             }
         }
     )
+}
+
+@Composable
+private fun BatchSubscriptionImportDialog(
+    prefs: Prefs,
+    uris: List<Uri>,
+    selectedOwner: String,
+    custodyName: String,
+    onDismiss: () -> Unit,
+    onImported: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sem = LocalLedgerColors.current
+    val client = remember(prefs) { BackendClient(prefs) }
+
+    var isScanning by remember { mutableStateOf(true) }
+    var progressText by remember { mutableStateOf("准备批量识别 ${uris.size} 张会员截图...") }
+    var drafts by remember { mutableStateOf<List<SubscriptionDraft>>(emptyList()) }
+    var selectedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uris) {
+        isScanning = true
+        val parsedList = mutableListOf<SubscriptionDraft>()
+        uris.forEachIndexed { idx, uri ->
+            progressText = "正在批量识别第 ${idx + 1} / ${uris.size} 张会员截图..."
+            val ocrLines = withTimeoutOrNull(5000L) {
+                recognizeScreenshotVisualLines(context, uri)
+            }.orEmpty()
+            val b64 = withContext(Dispatchers.IO) {
+                encodeImageUriToCompressedBase64(context, uri)
+            }
+            val hybridRes = withContext(Dispatchers.IO) {
+                if (b64.isNotBlank() || ocrLines.isNotEmpty()) {
+                    runCatching {
+                        client.parseSubscriptionScreenshotHybrid(
+                            imageBase64 = b64,
+                            mimeType = "image/jpeg",
+                            ocrLines = ocrLines
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            }
+            val draft = if (hybridRes != null) {
+                val hintIsAuto = hybridRes.renewModeHint == "auto"
+                SubscriptionDraft(
+                    name = hybridRes.name.ifBlank { "会员订阅 #${idx + 1}" },
+                    amountCents = hybridRes.amountCents,
+                    priceEstimated = hybridRes.priceEstimated,
+                    priceSource = hybridRes.priceSource,
+                    billingCycle = hybridRes.billingCycle,
+                    expireDate = hybridRes.expireDate.ifBlank { defaultExpireDate() },
+                    renewMode = if (hintIsAuto) "auto" else "manual",
+                    renewModeNeedsChoice = hybridRes.renewModeHint == "unknown",
+                    planRenew = hintIsAuto,
+                    remindDaysBefore = 5,
+                    category = hybridRes.category,
+                    owner = selectedOwner,
+                    note = hybridRes.note,
+                    recognizedBy = hybridRes.recognizedBy,
+                    ocrPreview = ocrLines.take(6).joinToString(" | ").take(180)
+                )
+            } else {
+                val local = SubscriptionOcrParser.parse(ocrLines)
+                val hintIsAuto = local.renewModeHint == "auto"
+                SubscriptionDraft(
+                    name = local.name.ifBlank { "会员订阅 #${idx + 1}" },
+                    amountCents = local.amountCents,
+                    priceEstimated = local.priceEstimated,
+                    priceSource = local.priceSource,
+                    billingCycle = local.billingCycle,
+                    expireDate = local.expireDate.ifBlank { defaultExpireDate() },
+                    renewMode = if (hintIsAuto) "auto" else "manual",
+                    renewModeNeedsChoice = local.renewModeHint == "unknown",
+                    planRenew = hintIsAuto,
+                    remindDaysBefore = 5,
+                    category = local.category,
+                    owner = selectedOwner,
+                    note = local.note,
+                    recognizedBy = "本地离线 OCR",
+                    ocrPreview = local.rawPreview
+                )
+            }
+            parsedList.add(draft)
+            drafts = parsedList.toList()
+            selectedIndices = drafts.indices.toSet()
+        }
+        isScanning = false
+        progressText = ""
+    }
+
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp * 0.86f).dp.coerceAtLeast(400.dp)
+
+    Dialog(
+        onDismissRequest = { if (!isScanning && !isSaving) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = maxDialogHeight)
+                .clip(RoundedCornerShape(18.dp))
+                .background(sem.raisedBg)
+                .padding(16.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("批量识别会员截图", style = PulseType.titleSmall, color = sem.textPrimary)
+                        Text(
+                            text = "已选 ${uris.size} 张截图，点击任一项可微调后一键批量添加",
+                            style = PulseType.caption,
+                            color = sem.textMuted
+                        )
+                    }
+                    TextButton(enabled = !isScanning && !isSaving, onClick = onDismiss) {
+                        Text("关闭")
+                    }
+                }
+
+                if (isScanning) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(sem.subCardBg)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(progressText, style = PulseType.caption, color = sem.textSecondary)
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    drafts.forEachIndexed { idx, d ->
+                        val checked = idx in selectedIndices
+                        val cycleText = when (d.billingCycle) {
+                            "monthly" -> "月度"
+                            "quarterly" -> "季度"
+                            "yearly" -> "年度"
+                            else -> "一次性"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(sem.subCardBg)
+                                .clickable { editingIndex = idx }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    selectedIndices = if (it) selectedIndices + idx else selectedIndices - idx
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = d.name.ifBlank { "未命名会员" },
+                                    style = PulseType.label,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sem.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val modeStr = if (d.renewMode == "auto") "自动续费" else "手动续费"
+                                Text(
+                                    text = "$cycleText · $modeStr · ${d.expireDate}到期",
+                                    style = PulseType.caption,
+                                    color = sem.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (d.recognizedBy.isNotBlank()) {
+                                    Text(
+                                        text = "${d.recognizedBy} · 点击条目可修改",
+                                        style = PulseType.caption,
+                                        color = sem.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = formatMoneyYuan(d.amountCents),
+                                    style = PulseType.label,
+                                    fontWeight = FontWeight.Bold,
+                                    color = sem.textPrimary
+                                )
+                                if (d.priceEstimated) {
+                                    Text("预估", style = PulseType.caption, color = sem.warnText)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+                Button(
+                    enabled = !isScanning && !isSaving && selectedIndices.isNotEmpty(),
+                    onClick = {
+                        val toSubmit = drafts.filterIndexed { i, _ -> i in selectedIndices }
+                        if (toSubmit.isEmpty()) return@Button
+                        isSaving = true
+                        scope.launch(Dispatchers.IO) {
+                            var okCount = 0
+                            toSubmit.forEach { d ->
+                                val ok = client.createSubscription(
+                                    name = d.name.ifBlank { "会员订阅" },
+                                    amountCents = d.amountCents,
+                                    billingCycle = d.billingCycle,
+                                    expireDate = d.expireDate,
+                                    autoRenew = d.renewMode == "auto",
+                                    renewMode = d.renewMode,
+                                    planRenew = d.planRenew,
+                                    priceEstimated = d.priceEstimated,
+                                    priceSource = d.priceSource,
+                                    remindDaysBefore = d.remindDaysBefore,
+                                    category = d.category,
+                                    owner = d.owner,
+                                    note = d.note
+                                )
+                                if (ok) okCount++
+                            }
+                            withContext(Dispatchers.Main) {
+                                isSaving = false
+                                Toast.makeText(
+                                    context,
+                                    "已批量添加 $okCount / ${toSubmit.size} 项会员订阅",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                if (okCount > 0) {
+                                    onImported()
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (isSaving) "正在批量写入会员库..." else "批量添加已选（${selectedIndices.size} 项）"
+                    )
+                }
+            }
+        }
+    }
+
+    editingIndex?.let { idx ->
+        val targetDraft = drafts.getOrNull(idx)
+        if (targetDraft != null) {
+            SubscriptionEditorDialog(
+                prefs = prefs,
+                initial = targetDraft,
+                custodyName = custodyName,
+                onDismiss = { editingIndex = null },
+                onDelete = null,
+                onSave = { updated ->
+                    drafts = drafts.mapIndexed { i, item -> if (i == idx) updated else item }
+                    selectedIndices = selectedIndices + idx
+                    editingIndex = null
+                }
+            )
+        }
+    }
 }

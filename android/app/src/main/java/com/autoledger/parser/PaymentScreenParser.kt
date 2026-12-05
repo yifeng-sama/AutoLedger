@@ -320,8 +320,8 @@ object PaymentScreenParser {
         val text = "$cleanTitle $cleanContent".trim()
         if (text.length < 5) return null
 
-        if (packageName.contains("icbc", ignoreCase = true) || packageName.contains("cmb", ignoreCase = true)) {
-            val syntheticSender = if (packageName.contains("icbc", ignoreCase = true)) "95588" else "95555"
+        BankSmsParser.detectBankByPackage(packageName)?.let { bankSpec ->
+            val syntheticSender = bankSpec.hotlines.firstOrNull().orEmpty()
             return BankSmsParser.parse(syntheticSender, text)
         }
 
@@ -332,6 +332,10 @@ object PaymentScreenParser {
         }
 
         val isFamilyCard = listOf("亲属卡", "亲情卡", "亲密付", "家人卡").any { text.contains(it) }
+        val isRefundNotice = listOf(
+            "退款通知", "退款到账", "退款成功", "退款已到账", "已退回", "原路退回",
+            "退回零钱", "退回余额", "退回银行卡", "售后退款", "退货退款"
+        ).any { text.contains(it) }
 
         if (channel == "wechat") {
             val isOfficialWechatPay = cleanTitle == "微信支付" ||
@@ -339,14 +343,15 @@ object PaymentScreenParser {
                 cleanTitle == "服务通知" ||
                 cleanContent.startsWith("微信支付:") ||
                 cleanContent.startsWith("微信支付：") ||
-                isFamilyCard
+                isFamilyCard ||
+                isRefundNotice
             if (!isOfficialWechatPay) return null
         }
 
-        val isPaymentNotice = isFamilyCard || listOf(
+        val isPaymentNotice = isFamilyCard || isRefundNotice || listOf(
             "微信支付", "支付成功", "扣款成功", "付款成功", "已支付", "自动扣款", "免密支付",
             "动账通知", "交易提醒", "花呗", "余额宝", "一笔",
-            "付款", "支出", "消费", "已扣除", "收款到账", "退款到账", "成功支付"
+            "付款", "支出", "消费", "已扣除", "收款到账", "成功支付"
         ).any { text.contains(it) }
         if (!isPaymentNotice) return null
 
@@ -357,17 +362,34 @@ object PaymentScreenParser {
         val noBal = text.replace(Regex("余额[：:为]?\\s*[¥￥]?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"), "")
         val amountStr = INLINE_YUAN.find(noBal)?.groupValues?.get(1)
             ?: SUFFIX_YUAN.find(noBal)?.groupValues?.get(1)
-            ?: Regex("(?:支出|扣款|付款|消费|支付|到账|收款|扣除)\\s*([0-9,]+(?:\\.\\d{1,2})?)\\s*元?").find(noBal)?.groupValues?.get(1)
+            ?: Regex("(?:支出|扣款|付款|消费|支付|到账|收款|扣除|退款|退回)\\s*([0-9,]+(?:\\.\\d{1,2})?)\\s*元?").find(noBal)?.groupValues?.get(1)
             ?: return null
 
         val amountCents = BankSmsParser.parseYuanToCents(amountStr) ?: return null
-        val direction = if (text.contains("退款") || text.contains("收款") || text.contains("到账") || text.contains("收入")) "income" else "expense"
+        val direction = if (isRefundNotice || text.contains("退款") || text.contains("退回") || text.contains("收款") || text.contains("到账") || text.contains("收入")) "income" else "expense"
 
-        val merchant = Regex("(?:向|在|收款方[:：]?|商户[:：]?)\\s*([^，。,\\s支付扣款付款已]{2,24})").find(noBal)?.groupValues?.get(1)
+        val extractedMerchant = (Regex("(?:向|在|来自|退款商户[:：]?|收款方[:：]?|商户[:：]?)\\s*([^，。,\\s支付扣款付款已退]{2,24})").find(noBal)?.groupValues?.get(1)
+            ?.trim()
+            ?.removeSuffix("的")
+            ?.removeSuffix("订单")
+            ?.removeSuffix("售后")
+            ?.trim()
+            ?.takeIf { it.length >= 2 }
+            ?: listOf("淘宝", "天猫", "京东", "拼多多", "美团", "抖音", "饿了么", "携程", "12306", "滴滴").firstOrNull { noBal.contains(it) }
             ?: if (text.contains("乘车") || text.contains("地铁") || text.contains("公交")) "公共交通"
-            else if (isFamilyCard) "亲属卡消费" else ""
+            else if (isFamilyCard) "亲属卡消费" else "")
+
+        val merchant = when {
+            isRefundNotice && extractedMerchant.isNotBlank() && !extractedMerchant.contains("退款") -> "${extractedMerchant}退款"
+            isRefundNotice && extractedMerchant.isBlank() -> if (channel == "wechat") "微信退款" else "支付宝退款"
+            else -> extractedMerchant
+        }
 
         val defaultPm = when {
+            isRefundNotice && isFamilyCard && channel == "wechat" -> "微信 · 亲属卡退款"
+            isRefundNotice && isFamilyCard && channel == "alipay" -> "支付宝 · 亲情卡退款"
+            isRefundNotice && channel == "wechat" -> "微信退款(通知)"
+            isRefundNotice && channel == "alipay" -> "支付宝退款(通知)"
             isFamilyCard && channel == "wechat" -> "微信 · 亲属卡"
             isFamilyCard && channel == "alipay" -> "支付宝 · 亲情卡"
             channel == "wechat" -> "微信支付(通知)"

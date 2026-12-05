@@ -3,12 +3,17 @@ package com.autoledger.data
 import java.util.Locale
 
 object SyncState {
-    const val AWAITING_CONFIRM = "AWAITING_CONFIRM"
+    const val AWAITING_CONFIRM = "AWAITING_CONFIRM" // 兼容旧版数据库迁移字段
     const val PENDING = "PENDING"
     const val SYNCED = "SYNCED"
     const val MERGED = "MERGED"
     const val PENDING_UPDATE = "PENDING_UPDATE"
     const val PENDING_DELETE = "PENDING_DELETE"
+}
+
+object ConfirmStatus {
+    const val PENDING = "pending"
+    const val CONFIRMED = "confirmed"
 }
 
 data class LocalTransaction(
@@ -32,6 +37,7 @@ data class LocalTransaction(
     val reimburseStatus: String = "none", // none | pending | settled
     val reimburseAmountCents: Long = 0L,
     val reimburseNote: String = "",
+    val confirmStatus: String = ConfirmStatus.CONFIRMED, // pending | confirmed
     val syncState: String = SyncState.PENDING,
     val isDeleted: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis()

@@ -1,7 +1,10 @@
 package com.autoledger.ui
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,8 +54,11 @@ import com.autoledger.data.BudgetPlanData
 import com.autoledger.data.MonthlyOverviewData
 import com.autoledger.data.OverviewParser
 import com.autoledger.data.PlannedExpenseItem
+import com.autoledger.data.Prefs
 import com.autoledger.data.RecurringRuleItem
+import com.autoledger.data.ScheduleBundle
 import com.autoledger.data.ServerTransactionItem
+import com.autoledger.data.UpcomingPrechargeItem
 import java.util.Calendar
 import kotlin.math.roundToLong
 
@@ -64,6 +71,12 @@ fun CalendarAndToolsTab(
     budgetPlan: BudgetPlanData?,
     budgetPlanYm: String,
     plannedExpenses: List<PlannedExpenseItem>,
+    scheduleBundle: ScheduleBundle = ScheduleBundle(),
+    prefs: Prefs? = null,
+    onScheduleChanged: () -> Unit = {},
+    onOpenWidgetConfig: () -> Unit = {},
+    incomingScheduleImportUris: List<Uri> = emptyList(),
+    onConsumeIncomingScheduleImportUris: () -> Unit = {},
     requestedSubTab: Int?,
     onConsumeRequestedSubTab: () -> Unit,
     onShiftMonth: (Int) -> Unit,
@@ -77,13 +90,15 @@ fun CalendarAndToolsTab(
     onRolloverPlannedExpenseNext: (id: Long) -> Unit,
     onDeletePlannedExpense: (id: Long) -> Unit,
     onSettleReimburse: (Long) -> Unit,
+    onSettleReimburseBatch: (List<Long>) -> Unit = {},
     onAddRecurring: (name: String, amountCents: Long, dayOfMonth: Int, category: String, owner: String) -> Unit,
     onToggleRecurring: (Long, Boolean) -> Unit,
     onDeleteRecurring: (Long) -> Unit,
-    onTriggerRecurring: (Long) -> Unit
+    onTriggerRecurring: (Long) -> Unit,
+    onGoToSubscriptions: () -> Unit = {}
 ) {
     val sem = LocalLedgerColors.current
-    var subTab by remember { mutableIntStateOf(0) } // 0=日历, 1=预算, 2=预付, 3=报销, 4=固定
+    var subTab by remember { mutableIntStateOf(0) } // 0=日历, 1=课表, 2=预算, 3=预付, 4=报销, 5=固定
     var selectedDay by remember(selectedYm) {
         mutableStateOf<Int?>(Calendar.getInstance().get(Calendar.DAY_OF_MONTH))
     }
@@ -91,25 +106,33 @@ fun CalendarAndToolsTab(
 
     LaunchedEffect(requestedSubTab) {
         val target = requestedSubTab ?: return@LaunchedEffect
-        subTab = target.coerceIn(0, 4)
+        subTab = target.coerceIn(0, 5)
         onConsumeRequestedSubTab()
     }
 
     val pendingReimb = overview?.pendingReimburseItems.orEmpty()
     val pendingPlannedCnt = remember(plannedExpenses) { plannedExpenses.count { it.status == "pending" } }
+    val pendingExamCnt = remember(scheduleBundle.memos) { scheduleBundle.memos.count { !it.isDone } }
     val custodyName = overview?.custodySummary?.name ?: "亲属卡/代管"
-    val dueDays = remember(overview?.upcomingPrecharges, selectedYm) {
+    val dueItemsByDay = remember(overview?.upcomingPrecharges, selectedYm) {
         overview?.upcomingPrecharges.orEmpty()
             .filter { it.chargeDate.startsWith(selectedYm) && it.day > 0 }
-            .map { it.day }
+            .groupBy { it.day }
+    }
+    val dueDays = remember(dueItemsByDay) { dueItemsByDay.keys }
+    val examDays = remember(scheduleBundle.memos, selectedYm) {
+        scheduleBundle.memos
+            .filter { !it.isDone && it.examDate.startsWith(selectedYm) }
+            .mapNotNull { it.examDate.takeLast(2).toIntOrNull() }
             .toSet()
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部固定 44dp 单层五栏导航
+        // 顶部固定 44dp 单层六栏导航（日历 | 课表 | 预算 | 预付 | 报销 | 固定）
         PulseSubTabRow(
             tabs = listOf(
                 "日历" to null,
+                "课表" to (pendingExamCnt.takeIf { it > 0 }),
                 "预算" to null,
                 "预付" to (pendingPlannedCnt.takeIf { it > 0 }),
                 "报销" to (pendingReimb.size.takeIf { it > 0 }),
@@ -194,6 +217,7 @@ fun CalendarAndToolsTab(
                                         selectedDay = selectedDay,
                                         onSelectDay = { selectedDay = it },
                                         dueDays = dueDays,
+                                        examDays = examDays,
                                         monthlyBudgetCents = monthlyBudgetCents
                                     )
                                 }
@@ -219,63 +243,127 @@ fun CalendarAndToolsTab(
                                     }
                                 }
                                 val activeDayStat = overview?.byDay?.firstOrNull { it.day == activeDay }
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "${selectedYm.takeLast(2).toIntOrNull() ?: selectedYm}月${activeDay ?: 1}日 明细",
-                                            style = PulseType.section,
-                                            color = sem.textMuted
-                                        )
-                                        val expCents = activeDayStat?.expenseCents ?: 0L
-                                        val incCents = activeDayStat?.incomeCents ?: 0L
-                                        val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
-                                        val (_, _, daysInMonth) = OverviewParser.parseYmInfo(selectedYm)
-                                        val dailyBudgetCents = if (monthlyBudgetCents > 0L) {
-                                            (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
-                                        } else {
-                                            0L
-                                        }
-                                        val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
-                                        val expText = displayMoneyYuan(expCents)
-                                        val incText = displayMoneyYuan(incCents)
-                                        val summaryText = buildString {
-                                            append("支 $expText")
-                                            if (dailyBudgetCents > 0L && expCents > 0L) {
-                                                val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
-                                                append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
-                                            }
-                                            if (incCents > 0L) append(" · 收 $incText")
-                                            append(" · ${activeDayTxs.size} 笔")
-                                        }
-                                        Text(
-                                            text = summaryText,
-                                            style = PulseType.label,
-                                            color = if (isDayOverBudget) sem.dangerText else sem.textSecondary,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (activeDayTxs.isEmpty()) {
-                                        PulseGroupedSurface {
-                                            Box(
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(24.dp),
-                                                contentAlignment = Alignment.Center
+                                val activeDayDueItems = remember(dueItemsByDay, activeDay) {
+                                    activeDay?.let { dueItemsByDay[it].orEmpty() }.orEmpty()
+                                }
+                                val monthNumLabel = selectedYm.takeLast(2).toIntOrNull()?.toString() ?: selectedYm
+                                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    // 当日有红点（到期/待付款）时，优先在明细上方清晰提示具体需要付款的项目
+                                    if (activeDayDueItems.isNotEmpty()) {
+                                        val dayDueTotal = activeDayDueItems.sumOf { it.amountCents }
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Text("当日无消费记录", style = PulseType.meta, color = sem.textMuted)
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    SeverityGlyph(LedgerSeverity.Critical, glyphSize = 8.dp)
+                                                    Text(
+                                                        text = "${monthNumLabel}月${activeDay ?: 1}日 待付款提醒",
+                                                        style = PulseType.section,
+                                                        color = sem.dangerText,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                    PulseStatusPill(
+                                                        text = "${activeDayDueItems.size} 项",
+                                                        tone = PulsePillTone.Crit
+                                                    )
+                                                }
+                                                PulseAmountText(
+                                                    cents = dayDueTotal,
+                                                    style = PulseType.label,
+                                                    color = sem.dangerText
+                                                )
+                                            }
+                                            PulseGroupedSurface(borderColor = sem.dangerText.copy(alpha = 0.35f)) {
+                                                activeDayDueItems.forEachIndexed { idx, dueItem ->
+                                                    if (idx > 0) PulseInsetDivider(start = 40.dp)
+                                                    CalendarDuePaymentRow(
+                                                        item = dueItem,
+                                                        onClick = onGoToSubscriptions
+                                                    )
+                                                }
                                             }
                                         }
-                                    } else {
-                                        TransactionGroupCard(
-                                            transactions = activeDayTxs,
-                                            onClickTransaction = onClickTransaction
-                                        )
+                                    }
+
+                                    // 点击日期后，在下方直接呈现当日考试备忘与当日课表课程
+                                    val (calYr, calMo, _) = OverviewParser.parseYmInfo(selectedYm)
+                                    CalendarDayScheduleBlock(
+                                        bundle = scheduleBundle,
+                                        year = calYr,
+                                        month1to12 = calMo,
+                                        day = activeDay ?: 1,
+                                        onJumpToTimetable = { subTab = 1 }
+                                    )
+
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${monthNumLabel}月${activeDay ?: 1}日 明细",
+                                                style = PulseType.section,
+                                                color = sem.textMuted
+                                            )
+                                            val expCents = activeDayStat?.expenseCents ?: 0L
+                                            val incCents = activeDayStat?.incomeCents ?: 0L
+                                            val monthlyBudgetCents = overview?.summary?.monthlyBudgetCents ?: 0L
+                                            val (_, _, daysInMonth) = OverviewParser.parseYmInfo(selectedYm)
+                                            val dailyBudgetCents = if (monthlyBudgetCents > 0L) {
+                                                (monthlyBudgetCents.toDouble() / daysInMonth.coerceAtLeast(1)).roundToLong().coerceAtLeast(1L)
+                                            } else {
+                                                0L
+                                            }
+                                            val isDayOverBudget = dailyBudgetCents > 0L && expCents > dailyBudgetCents
+                                            val expText = displayMoneyYuan(expCents)
+                                            val incText = displayMoneyYuan(incCents)
+                                            val summaryText = buildString {
+                                                append("支 $expText")
+                                                if (dailyBudgetCents > 0L && expCents > 0L) {
+                                                    val pct = (expCents.toDouble() * 100.0 / dailyBudgetCents.toDouble()).roundToLong()
+                                                    append(if (isDayOverBudget) " (超日均 ${pct}%)" else " (日均 ${pct}%)")
+                                                }
+                                                if (incCents > 0L) append(" · 收 $incText")
+                                                append(" · ${activeDayTxs.size} 笔")
+                                            }
+                                            Text(
+                                                text = summaryText,
+                                                style = PulseType.label,
+                                                color = if (isDayOverBudget) sem.dangerText else sem.textSecondary,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (activeDayTxs.isEmpty()) {
+                                            PulseGroupedSurface {
+                                                Box(
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(24.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = if (activeDayDueItems.isNotEmpty()) "当日暂无已入账消费" else "当日无消费记录",
+                                                        style = PulseType.meta,
+                                                        color = sem.textMuted
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            TransactionGroupCard(
+                                                transactions = activeDayTxs,
+                                                onClickTransaction = onClickTransaction
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -283,7 +371,18 @@ fun CalendarAndToolsTab(
                     }
                 }
 
-                1 -> BudgetPlanSection(
+                1 -> if (prefs != null) {
+                    TimetableSubTabContent(
+                        bundle = scheduleBundle,
+                        prefs = prefs,
+                        onScheduleChanged = onScheduleChanged,
+                        onOpenWidgetConfig = onOpenWidgetConfig,
+                        incomingImportUris = incomingScheduleImportUris,
+                        onConsumeIncomingImportUris = onConsumeIncomingScheduleImportUris
+                    )
+                }
+
+                2 -> BudgetPlanSection(
                     budgetPlan = budgetPlan,
                     planYm = budgetPlanYm,
                     onSelectPlanYm = onSelectBudgetPlanYm,
@@ -291,7 +390,7 @@ fun CalendarAndToolsTab(
                     onSavePlan = onSaveBudgetPlan
                 )
 
-                2 -> PlannedExpensesSection(
+                3 -> PlannedExpensesSection(
                     items = plannedExpenses,
                     selectedYm = selectedYm,
                     owner = selectedOwner,
@@ -302,24 +401,143 @@ fun CalendarAndToolsTab(
                     onDelete = onDeletePlannedExpense
                 )
 
-                3 -> {
+                4 -> {
                     val totalPendingCents = pendingReimb.sumOf {
                         if (it.reimburseAmountCents > 0L) it.reimburseAmountCents else it.amountCents
+                    }
+                    val settleableTxs = remember(pendingReimb) { pendingReimb.filter { it.serverId != null } }
+                    val settleableIds = remember(settleableTxs) { settleableTxs.mapNotNull { it.serverId }.toSet() }
+                    var batchReimbMode by remember { mutableStateOf(false) }
+                    var selectedReimbIds by remember(pendingReimb) { mutableStateOf<Set<Long>>(emptySet()) }
+                    LaunchedEffect(settleableIds.size) {
+                        if (settleableIds.size < 2) {
+                            batchReimbMode = false
+                            selectedReimbIds = emptySet()
+                        } else {
+                            selectedReimbIds = selectedReimbIds.intersect(settleableIds)
+                        }
+                    }
+                    val selectedSumCents = remember(pendingReimb, selectedReimbIds) {
+                        pendingReimb.filter { it.serverId != null && it.serverId in selectedReimbIds }.sumOf {
+                            if (it.reimburseAmountCents > 0L) it.reimburseAmountCents else it.amountCents
+                        }
                     }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp),
-                        verticalArrangement = Arrangement.spacedBy(24.dp)
+                        verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
                         item {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("待报销 / AA 应收", style = PulseType.label, color = sem.textMuted)
-                                PulseAmountText(cents = totalPendingCents, style = PulseType.amountLarge)
-                                Text(
-                                    text = "共 ${pendingReimb.size} 笔待核销，收款后点击核销自动冲抵本月净支出",
-                                    style = PulseType.meta,
-                                    color = sem.textMuted
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text("待报销 / AA 应收", style = PulseType.label, color = sem.textMuted)
+                                    PulseAmountText(cents = totalPendingCents, style = PulseType.amountLarge)
+                                    Text(
+                                        text = if (batchReimbMode) {
+                                            "勾选多笔后一键批量核销并冲抵本月净支出"
+                                        } else {
+                                            "共 ${pendingReimb.size} 笔待核销，收款后点击核销自动冲抵本月净支出"
+                                        },
+                                        style = PulseType.meta,
+                                        color = sem.textMuted
+                                    )
+                                }
+                                if (settleableIds.size >= 2) {
+                                    Spacer(Modifier.width(10.dp))
+                                    val toggleShape = RoundedCornerShape(10.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .height(32.dp)
+                                            .clip(toggleShape)
+                                            .background(if (batchReimbMode) sem.cardBg else sem.selectedBg)
+                                            .border(
+                                                BorderStroke(
+                                                    0.75.dp,
+                                                    if (batchReimbMode) sem.border else sem.accent.copy(alpha = 0.35f)
+                                                ),
+                                                toggleShape
+                                            )
+                                            .clickable {
+                                                if (batchReimbMode) {
+                                                    batchReimbMode = false
+                                                    selectedReimbIds = emptySet()
+                                                } else {
+                                                    batchReimbMode = true
+                                                    selectedReimbIds = settleableIds
+                                                }
+                                            }
+                                            .padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (batchReimbMode) "取消多选" else "批量核销",
+                                            style = PulseType.tab,
+                                            color = if (batchReimbMode) sem.textSecondary else sem.onAccentContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (batchReimbMode && settleableIds.isNotEmpty()) {
+                            item {
+                                val allSelected = selectedReimbIds.size == settleableIds.size
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(sem.cardBg)
+                                        .border(BorderStroke(0.75.dp, sem.border), RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (allSelected) "取消全选" else "全选 (${settleableIds.size})",
+                                        style = PulseType.tab,
+                                        color = sem.accent,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                selectedReimbIds = if (allSelected) emptySet() else settleableIds
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    )
+                                    val canSubmit = selectedReimbIds.isNotEmpty()
+                                    Box(
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (canSubmit) sem.accent else sem.subCardBg)
+                                            .clickable(enabled = canSubmit) {
+                                                val ids = selectedReimbIds.toList()
+                                                batchReimbMode = false
+                                                selectedReimbIds = emptySet()
+                                                onSettleReimburseBatch(ids)
+                                            }
+                                            .padding(horizontal = 14.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (canSubmit) {
+                                                "核销已选 ${selectedReimbIds.size} 笔 · ${displayMoneyYuan(selectedSumCents)}"
+                                            } else {
+                                                "请选择要核销的账单"
+                                            },
+                                            style = PulseType.tab,
+                                            color = if (canSubmit) sem.onAccent else sem.textMuted,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -337,13 +555,30 @@ fun CalendarAndToolsTab(
                                     pendingReimb.forEachIndexed { idx, tx ->
                                         if (idx > 0) HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
                                         val recCents = if (tx.reimburseAmountCents > 0L) tx.reimburseAmountCents else tx.amountCents
+                                        val sid = tx.serverId
+                                        val isChecked = sid != null && sid in selectedReimbIds
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clickable { onClickTransaction(tx) }
+                                                .clickable {
+                                                    if (batchReimbMode && sid != null) {
+                                                        selectedReimbIds = if (isChecked) selectedReimbIds - sid else selectedReimbIds + sid
+                                                    } else {
+                                                        onClickTransaction(tx)
+                                                    }
+                                                }
                                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            if (batchReimbMode && sid != null) {
+                                                Checkbox(
+                                                    checked = isChecked,
+                                                    onCheckedChange = { checked ->
+                                                        selectedReimbIds = if (checked) selectedReimbIds + sid else selectedReimbIds - sid
+                                                    }
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                            }
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(
                                                     text = tx.purpose.ifBlank { tx.merchant.ifBlank { tx.category } },
@@ -376,13 +611,13 @@ fun CalendarAndToolsTab(
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 PulseAmountText(cents = recCents, style = PulseType.rowAmount)
-                                                if (tx.serverId != null) {
+                                                if (!batchReimbMode && sid != null) {
                                                     Box(
                                                         modifier = Modifier
                                                             .height(32.dp)
                                                             .clip(RoundedCornerShape(10.dp))
                                                             .background(sem.selectedBg)
-                                                            .clickable { onSettleReimburse(tx.serverId) }
+                                                            .clickable { onSettleReimburse(sid) }
                                                             .padding(horizontal = 12.dp),
                                                         contentAlignment = Alignment.Center
                                                     ) {
@@ -523,6 +758,90 @@ fun CalendarAndToolsTab(
                 showAddRecDialog = false
             }
         )
+    }
+}
+
+@Composable
+private fun CalendarDuePaymentRow(
+    item: UpcomingPrechargeItem,
+    onClick: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val isCredit = item.renewMode == "credit_bill" || item.billingCycle == "credit_bill"
+    val isFriendLoan = item.renewMode == "friend_loan" || item.billingCycle == "friend_loan"
+    val isPhone = item.renewMode == "phone_recharge" || item.billingCycle == "phone_recharge"
+
+    val kind = when {
+        isCredit || isFriendLoan -> LedgerKind.Owed
+        isPhone -> LedgerKind.Prepaid
+        else -> LedgerKind.Recurring
+    }
+    val typeLabel = when {
+        isCredit -> "白条/信用还款"
+        isFriendLoan -> "朋友借账归还"
+        isPhone -> "话费充值"
+        item.renewMode == "auto" -> "会员自动续费"
+        else -> "会员到期续费"
+    }
+    val dayDesc = when {
+        item.daysLeft < 0 -> "已逾期 ${-item.daysLeft} 天"
+        item.daysLeft == 0 -> "今天待付"
+        else -> "${item.daysLeft} 天后"
+    }
+    val subLine = buildString {
+        append(typeLabel)
+        append(" · ")
+        append(dayDesc)
+        val safeNote = maskMoneyInText(item.note.trim())
+        if (safeNote.isNotBlank()) {
+            append(" · ")
+            append(safeNote)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        KindGlyph(kind = kind, color = sem.dangerText, glyphSize = 12.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = item.name,
+                style = PulseType.rowTitle,
+                color = sem.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subLine,
+                style = PulseType.meta,
+                color = sem.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(horizontalAlignment = Alignment.End) {
+            PulseAmountText(
+                cents = item.amountCents,
+                style = PulseType.rowAmount,
+                color = sem.dangerText
+            )
+            Text(
+                text = "去处理 >",
+                style = PulseType.caption,
+                color = sem.accent,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 

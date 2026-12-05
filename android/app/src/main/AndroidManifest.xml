@@ -16,7 +16,7 @@
 
     <application
         android:name=".AutoLedgerApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:appCategory="productivity"
         android:icon="@mipmap/ic_launcher"
         android:isGame="false"
@@ -46,14 +46,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- 支持系统相册或截图浮窗直接「分享图片 -> AutoLedger 智能识别（账本 / 短信 / 会员）」 -->
-            <intent-filter android:label="智能识别（账本 / 短信 / 会员）">
+            <!-- 支持系统相册或截图浮窗直接「分享图片 -> AutoLedger 智能识别（账本 / 课表 / 短信 / 会员）」 -->
+            <intent-filter android:label="智能识别（账本 / 课表 / 短信 / 会员）">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>
-            <!-- 支持相册多选多张账单截图直接分享导入 -->
-            <intent-filter android:label="批量导入账本截图">
+            <!-- 支持相册多选多张截图直接分享导入（账本 / 课表 / 考试） -->
+            <intent-filter android:label="批量智能识别（账本 / 课表 / 考试）">
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
@@ -69,15 +69,6 @@
             android:taskAffinity=""
             android:theme="@style/Theme.AutoLedger.TransparentDialog"
             android:windowSoftInputMode="adjustResize|stateAlwaysVisible" />
-
-        <!-- 加密验证码通知点击「拉取解码并复制」时的透明轻浮窗（确保 Android 10~15 稳定写入剪贴板且不切离原页面） -->
-        <activity
-            android:name=".OtpQuickPullActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:taskAffinity=""
-            android:theme="@style/Theme.AutoLedger.TransparentDialog" />
 
         <!-- 无障碍服务：监控微信/支付宝支付成功页面，支持 Android 11+ 静默截屏离线 OCR 兜底 -->
         <service
@@ -118,6 +109,37 @@
         <receiver
             android:name=".notification.NotificationActionReceiver"
             android:exported="false" />
+
+        <!-- 2×2 透明桌面小组件（款式 B：课表 + 本月净支出，超过2节支持上下滑动） -->
+        <receiver
+            android:name=".widget.CourseLedgerWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_course_ledger_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.autoledger.action.WIDGET_SCHEDULE_TICK" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_course_ledger_info" />
+        </receiver>
+
+        <service
+            android:name=".widget.CourseLedgerWidgetService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
+        <activity
+            android:name=".widget.WidgetConfigActivity"
+            android:exported="true"
+            android:label="小组件透明度与外观设置">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
 
         <!-- 开机后自动触发 Root 无障碍拉活 & 离线队列补传 -->
         <receiver

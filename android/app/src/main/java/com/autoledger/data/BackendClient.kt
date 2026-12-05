@@ -24,6 +24,7 @@ data class IngestApiResult(
     val serverPurpose: String? = null,
     val serverPaymentMethod: String? = null,
     val serverMerchant: String? = null,
+    val serverConfirmStatus: String? = null,
     val subscriptionUpdated: SubCalibratedInfo? = null,
     val error: String? = null
 )
@@ -152,7 +153,8 @@ class BackendClient(private val prefs: Prefs) {
             val req2 = authBuilder("$base/api/auth/me").get().build()
             client.newCall(req2).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val encryptedOk = resp.header("X-AutoLedger-Encrypted") != null
+                val cipherHeader = resp.header("X-AutoLedger-Encrypted").orEmpty()
+                val encryptedOk = cipherHeader.isNotBlank()
                 when (resp.code) {
                     200 -> {
                         val uName = try {
@@ -161,7 +163,11 @@ class BackendClient(private val prefs: Prefs) {
                             ""
                         }.orEmpty()
                         val who = if (uName.isNotBlank()) "（当前账号：$uName）" else ""
-                        val encTag = if (encryptedOk) "🔒 AES-256-GCM 传输加密已生效 · " else ""
+                        val encTag = when {
+                            cipherHeader.contains("PQ-v2") -> "🔒 后量子混合加密 v2 (ML-KEM-768+X25519) 已生效 · "
+                            encryptedOk -> "🔒 AES-256-GCM 传输加密已生效 · "
+                            else -> ""
+                        }
                         true to "${encTag}连接与账号认证全部通过！$who\n地址：$base"
                     }
                     400 -> false to extractErrorDetail(raw, 400)
@@ -197,6 +203,7 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", tx.reimburseStatus)
             put("reimburse_amount_cents", tx.reimburseAmountCents)
             put("reimburse_note", tx.reimburseNote)
+            put("confirm_status", tx.confirmStatus)
         }
         val payloadStr = bodyObj.toString()
 
@@ -225,7 +232,7 @@ class BackendClient(private val prefs: Prefs) {
                             newExpireDate = it.optString("new_expire_date", "")
                         )
                     }
-                    CaptureDebugLog.add("同步", "上传成功 ¥${tx.formattedAmount()} -> $activeBase")
+                    CaptureDebugLog.add("同步", "上传成功 ¥${tx.formattedAmount()} (${tx.confirmStatus}) -> $activeBase")
                     IngestApiResult(
                         ok = true,
                         merged = merged,
@@ -234,6 +241,7 @@ class BackendClient(private val prefs: Prefs) {
                         serverPurpose = txJson?.optString("purpose"),
                         serverPaymentMethod = txJson?.optString("payment_method"),
                         serverMerchant = txJson?.optString("merchant"),
+                        serverConfirmStatus = txJson?.optString("confirm_status")?.takeIf { it.isNotBlank() },
                         subscriptionUpdated = subUpdated
                     )
                 }
@@ -256,7 +264,11 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", tx.reimburseStatus)
             put("reimburse_amount_cents", tx.reimburseAmountCents)
             put("reimburse_note", tx.reimburseNote)
+            put("confirm_status", tx.confirmStatus)
+            if (tx.amountCents > 0L) put("amount_cents", tx.amountCents)
+            if (tx.occurredAt > 0L) put("occurred_at", tx.occurredAt)
             if (tx.merchant.isNotBlank()) put("merchant", tx.merchant)
+            if (tx.paymentMethod.isNotBlank()) put("payment_method", tx.paymentMethod)
         }
         val payloadStr = bodyObj.toString()
         return try {
@@ -272,6 +284,155 @@ class BackendClient(private val prefs: Prefs) {
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /** 按 clientEventId 确认云端待确认账单并合并入正式账本（若云端尚未落库则自动回退直传确认） */
+    fun confirmByClient(tx: LocalTransaction): IngestApiResult {
+        if (baseUrl().isBlank()) return IngestApiResult(false, error = "未配置服务器地址")
+
+        val bodyObj = JSONObject().apply {
+            put("purpose", tx.purpose)
+            put("purpose_source", tx.purposeSource)
+            put("category", tx.category)
+            put("owner", tx.owner)
+            put("tx_kind", tx.txKind)
+            put("reimburse_status", tx.reimburseStatus)
+            put("reimburse_amount_cents", tx.reimburseAmountCents)
+            put("reimburse_note", tx.reimburseNote)
+            if (tx.amountCents > 0L) put("amount_cents", tx.amountCents)
+            if (tx.occurredAt > 0L) put("occurred_at", tx.occurredAt)
+            if (tx.merchant.isNotBlank()) put("merchant", tx.merchant)
+            if (tx.paymentMethod.isNotBlank()) put("payment_method", tx.paymentMethod)
+        }
+        val payloadStr = bodyObj.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/by-client/${tx.clientEventId}/confirm")
+                    .post(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 404) {
+                        return@executeWithAutoFailover ingest(tx.copy(confirmStatus = ConfirmStatus.CONFIRMED))
+                    }
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@executeWithAutoFailover IngestApiResult(false, error = "HTTP ${resp.code}: $raw")
+                    }
+                    val json = JSONObject(raw)
+                    val txJson = json.optJSONObject("transaction")
+                    val subUpdObj = json.optJSONObject("subscription_updated")
+                    val subUpdated = subUpdObj?.let {
+                        SubCalibratedInfo(
+                            subscriptionId = it.optLong("subscription_id"),
+                            name = it.optString("name"),
+                            oldAmountCents = it.optLong("old_amount_cents", 0L),
+                            newAmountCents = it.optLong("new_amount_cents", 0L),
+                            wasEstimated = it.optBoolean("was_estimated", false),
+                            newExpireDate = it.optString("new_expire_date", "")
+                        )
+                    }
+                    IngestApiResult(
+                        ok = true,
+                        serverId = txJson?.optLong("id"),
+                        serverCategory = txJson?.optString("category"),
+                        serverPurpose = txJson?.optString("purpose"),
+                        serverPaymentMethod = txJson?.optString("payment_method"),
+                        serverMerchant = txJson?.optString("merchant"),
+                        serverConfirmStatus = ConfirmStatus.CONFIRMED,
+                        subscriptionUpdated = subUpdated
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            IngestApiResult(false, error = e.message)
+        }
+    }
+
+    /** 按云端账单 ID 确认待确认账单入账（可同时附带修改后的金额/商户/时间/目的/分类/归属/报销信息） */
+    fun confirmServerTransaction(
+        txId: Long,
+        purpose: String? = null,
+        category: String? = null,
+        owner: String? = null,
+        reimburseStatus: String? = null,
+        reimburseAmountCents: Long? = null,
+        reimburseNote: String? = null,
+        amountCents: Long? = null,
+        merchant: String? = null,
+        occurredAt: Long? = null
+    ): Pair<Boolean, SubCalibratedInfo?> {
+        if (baseUrl().isBlank()) return false to null
+        val body = JSONObject().apply {
+            if (purpose != null) {
+                put("purpose", purpose)
+                put("purpose_source", "user")
+            }
+            if (!category.isNullOrBlank()) put("category", category)
+            if (!owner.isNullOrBlank()) put("owner", owner)
+            if (!reimburseStatus.isNullOrBlank()) put("reimburse_status", reimburseStatus)
+            if (reimburseAmountCents != null) put("reimburse_amount_cents", reimburseAmountCents)
+            if (reimburseNote != null) put("reimburse_note", reimburseNote)
+            if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
+            if (merchant != null) put("merchant", merchant)
+            if (occurredAt != null && occurredAt > 0L) put("occurred_at", occurredAt)
+        }
+        val payloadStr = body.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/$txId/confirm")
+                    .post(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover false to null
+                    val raw = resp.body?.string().orEmpty()
+                    val subUpd = runCatching {
+                        JSONObject(raw).optJSONObject("subscription_updated")?.let {
+                            SubCalibratedInfo(
+                                subscriptionId = it.optLong("subscription_id"),
+                                name = it.optString("name"),
+                                oldAmountCents = it.optLong("old_amount_cents", 0L),
+                                newAmountCents = it.optLong("new_amount_cents", 0L),
+                                wasEstimated = it.optBoolean("was_estimated", false),
+                                newExpireDate = it.optString("new_expire_date", "")
+                            )
+                        }
+                    }.getOrNull()
+                    true to subUpd
+                }
+            }
+        } catch (_: Exception) {
+            false to null
+        }
+    }
+
+    /** 批量确认云端待确认账单并合并入正式账本 */
+    fun confirmBatchTransactions(txIds: List<Long>? = null, owner: String? = null): Pair<Boolean, Int> {
+        if (baseUrl().isBlank()) return false to 0
+        val body = JSONObject().apply {
+            if (txIds != null) {
+                val arr = JSONArray()
+                txIds.forEach { arr.put(it) }
+                put("tx_ids", arr)
+            }
+            if (!owner.isNullOrBlank()) put("owner", owner)
+        }
+        val payloadStr = body.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/confirm-batch")
+                    .post(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover false to 0
+                    val cnt = runCatching {
+                        JSONObject(resp.body?.string().orEmpty()).optInt("confirmed_count", 0)
+                    }.getOrDefault(0)
+                    true to cnt
+                }
+            }
+        } catch (_: Exception) {
+            false to 0
         }
     }
 
@@ -305,6 +466,87 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    /** 跨月全局搜索已确认账单（商户/目的/支付方式/备注，支持按账本与渠道筛选） */
+    fun searchTransactions(
+        keyword: String,
+        owner: String? = null,
+        channel: String? = null,
+        limit: Int = 120
+    ): Triple<List<ServerTransactionItem>?, Int, String?> {
+        if (baseUrl().isBlank()) return Triple(null, 0, "未配置服务器地址")
+        val qParts = mutableListOf("limit=$limit", "confirm_status=confirmed")
+        val kw = keyword.trim()
+        if (kw.isNotEmpty()) {
+            qParts.add("keyword=${java.net.URLEncoder.encode(kw, "UTF-8")}")
+        }
+        if (owner == "me" || owner == "custody") {
+            qParts.add("owner=$owner")
+        }
+        if (!channel.isNullOrBlank()) {
+            qParts.add("channel=${java.net.URLEncoder.encode(channel, "UTF-8")}")
+        }
+        val queryStr = qParts.joinToString("&")
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions?$queryStr").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover Triple(null, 0, "HTTP ${resp.code}")
+                    val obj = JSONObject(raw)
+                    val total = obj.optInt("total", 0)
+                    val arr = obj.optJSONArray("items")
+                    val list = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                add(OverviewParser.parseServerTransactionJson(arr.getJSONObject(i)))
+                            }
+                        }
+                    }
+                    Triple(list, total, null)
+                }
+            }
+        } catch (e: Exception) {
+            Triple(null, 0, e.message ?: "搜索失败")
+        }
+    }
+
+    /** 查询云端待确认入账数量与金额（用于晚间防积压轻提醒） */
+    fun fetchPendingConfirmSummary(): Triple<Int, Long, String?> {
+        if (baseUrl().isBlank()) return Triple(0, 0L, "未配置服务器地址")
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/pending-confirm").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover Triple(0, 0L, "HTTP ${resp.code}")
+                    val obj = JSONObject(raw)
+                    Triple(obj.optInt("count", 0), obj.optLong("total_cents", 0L), null)
+                }
+            }
+        } catch (e: Exception) {
+            Triple(0, 0L, e.message)
+        }
+    }
+
+    /** 拉取近半年 / 近一年多月收支趋势与累计排行 */
+    fun fetchMultiMonthTrend(months: Int = 6, endYm: String, owner: String = "me"): Pair<MultiMonthTrendData?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/multi-month-trend?months=$months&end_ym=$endYm&owner=$owner")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to "HTTP ${resp.code}"
+                    OverviewParser.parseMultiMonthTrendJson(JSONObject(raw)) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "加载趋势失败")
+        }
+    }
+
     fun updateServerTransaction(
         txId: Long,
         purpose: String,
@@ -312,10 +554,12 @@ class BackendClient(private val prefs: Prefs) {
         owner: String,
         reimburseStatus: String,
         reimburseAmountCents: Long,
-        reimburseNote: String = ""
+        reimburseNote: String = "",
+        amountCents: Long? = null,
+        merchant: String? = null,
+        occurredAt: Long? = null
     ): Boolean {
-        val base = baseUrl()
-        if (base.isBlank()) return false
+        if (baseUrl().isBlank()) return false
         val body = JSONObject().apply {
             put("purpose", purpose)
             put("purpose_source", "user")
@@ -324,53 +568,157 @@ class BackendClient(private val prefs: Prefs) {
             put("reimburse_status", reimburseStatus)
             put("reimburse_amount_cents", reimburseAmountCents)
             put("reimburse_note", reimburseNote)
+            if (amountCents != null && amountCents > 0L) put("amount_cents", amountCents)
+            if (merchant != null) put("merchant", merchant)
+            if (occurredAt != null && occurredAt > 0L) put("occurred_at", occurredAt)
         }
+        val payloadStr = body.toString()
         return try {
-            val req = authBuilder("$base/api/transactions/$txId")
-                .patch(body.toString().toRequestBody(jsonType))
-                .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/$txId")
+                    .patch(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
         } catch (_: Exception) {
             false
         }
     }
 
     fun deleteServerTransaction(txId: Long): Boolean {
-        val base = baseUrl()
-        if (base.isBlank()) return false
+        if (baseUrl().isBlank()) return false
         return try {
-            val req = authBuilder("$base/api/transactions/$txId").delete().build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/$txId").delete().build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
         } catch (_: Exception) {
             false
         }
     }
 
     fun settleReimburse(txId: Long): Boolean {
-        val base = baseUrl()
-        if (base.isBlank()) return false
+        if (baseUrl().isBlank()) return false
         return try {
-            val req = authBuilder("$base/api/transactions/$txId/reimburse/settle")
-                .post("{}".toRequestBody(jsonType))
-                .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/transactions/$txId/reimburse/settle")
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 批量核销报销 / AA 待收款账单，返回 (ok, settledCount, totalSettledCents) */
+    fun settleReimburseBatch(txIds: List<Long>): Triple<Boolean, Int, Long> {
+        if (baseUrl().isBlank() || txIds.isEmpty()) return Triple(false, 0, 0L)
+        val arr = JSONArray()
+        txIds.distinct().forEach { arr.put(it) }
+        val payloadStr = JSONObject().put("tx_ids", arr).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/reimburse/settle-batch")
+                    .post(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover Triple(false, 0, 0L)
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    Triple(
+                        true,
+                        obj.optInt("settled_count", 0),
+                        obj.optLong("total_settled_cents", 0L)
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            Triple(false, 0, 0L)
+        }
+    }
+
+    /** 拉取云端商户自动分类记忆列表 */
+    fun fetchMerchantMemories(): Pair<List<MerchantMemoryItem>?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/memories").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to "HTTP ${resp.code}"
+                    val arr = JSONObject(raw).optJSONArray("items")
+                    val list = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                add(
+                                    MerchantMemoryItem(
+                                        merchantKey = o.optString("merchant_key"),
+                                        category = o.optString("category", "其他"),
+                                        purpose = o.optString("purpose", ""),
+                                        hitCount = o.optInt("hit_count", 1),
+                                        updatedAt = o.optLong("updated_at", 0L)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    list to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "加载失败")
+        }
+    }
+
+    /** 新增或修改单条云端商户自动分类记忆 */
+    fun upsertMerchantMemory(merchantKey: String, category: String, purpose: String): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = JSONObject().apply {
+            put("merchant_key", merchantKey.trim())
+            put("category", category.trim().ifEmpty { "其他" })
+            put("purpose", purpose.trim())
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/memories")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 删除单条云端商户自动分类记忆 */
+    fun deleteMerchantMemory(merchantKey: String): Boolean {
+        if (baseUrl().isBlank()) return false
+        val encoded = java.net.URLEncoder.encode(merchantKey.trim().lowercase(), "UTF-8").replace("+", "%20")
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/memories/$encoded").delete().build()
+                client.newCall(req).execute().use { it.isSuccessful || it.code == 404 }
+            }
         } catch (_: Exception) {
             false
         }
     }
 
     fun updateBudgetAndCustody(monthlyBudgetCents: Long? = null, custodyName: String? = null): Boolean {
-        val base = baseUrl()
-        if (base.isBlank()) return false
+        if (baseUrl().isBlank()) return false
         val body = JSONObject().apply {
             if (monthlyBudgetCents != null) put("monthly_budget_cents", monthlyBudgetCents)
             if (!custodyName.isNullOrBlank()) put("custody_name", custodyName.trim())
         }
+        val payloadStr = body.toString()
         return try {
-            val req = authBuilder("$base/api/settings")
-                .put(body.toString().toRequestBody(jsonType))
-                .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/settings")
+                    .put(payloadStr.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
         } catch (_: Exception) {
             false
         }
@@ -2578,6 +2926,77 @@ class BackendClient(private val prefs: Prefs) {
         }
     }
 
+    fun fetchAuthSessions(): Pair<List<AuthSessionItem>?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/auth/sessions").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    }
+                    val arr = JSONObject(raw).optJSONArray("sessions")
+                    val list = mutableListOf<AuthSessionItem>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            list.add(
+                                AuthSessionItem(
+                                    id = o.optLong("id", 0L),
+                                    deviceName = o.optString("device_name", "未命名设备"),
+                                    createdAt = o.optLong("created_at", 0L),
+                                    lastUsedAt = o.optLong("last_used_at", 0L),
+                                    isCurrent = o.optBoolean("is_current", false)
+                                )
+                            )
+                        }
+                    }
+                    list to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "连接失败")
+        }
+    }
+
+    fun revokeAuthSession(sessionId: Long): Pair<Boolean, String> {
+        if (baseUrl().isBlank()) return false to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/auth/sessions/$sessionId").delete().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) true to "已下线该设备"
+                    else false to extractErrorDetail(raw, resp.code)
+                }
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: "操作失败")
+        }
+    }
+
+    fun revokeOtherSessions(): Pair<Int?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/auth/sessions/revoke-others")
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        JSONObject(raw).optInt("revoked", 0) to null
+                    } else {
+                        null to extractErrorDetail(raw, resp.code)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "操作失败")
+        }
+    }
+
     // --- 加密短信验证码中继 API（云端纯内存存 ChaCha20-Poly1305 密文、仅下发到达信号） ---
     fun pushEncryptedOtp(blob: EncryptedOtpBlob, ttlSeconds: Int = 300): Pair<Boolean, String> {
         if (baseUrl().isBlank()) return false to "未配置服务器地址"
@@ -2737,6 +3156,276 @@ class BackendClient(private val prefs: Prefs) {
         } catch (e: Exception) {
             null to (e.message ?: "连接中断")
         }
+    }
+
+    // --- 课程表与考试/学习备忘接口 ---
+
+    fun fetchScheduleBundle(): Pair<ScheduleBundle?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/bundle").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val parsed = ScheduleParser.parseBundleJson(raw)
+                    if (parsed != null) parsed to null else null to "课表数据解析失败"
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "加载课表失败")
+        }
+    }
+
+    fun updateScheduleSettings(
+        termName: String? = null,
+        termStartDate: String? = null,
+        totalWeeks: Int? = null,
+        timeSlots: List<TimeSlotItem>? = null
+    ): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = JSONObject().apply {
+            if (termName != null) put("term_name", termName.trim())
+            if (termStartDate != null) put("term_start_date", termStartDate.trim())
+            if (totalWeeks != null) put("total_weeks", totalWeeks.coerceIn(1, 30))
+            if (timeSlots != null && timeSlots.isNotEmpty()) {
+                put("time_slots", JSONArray().apply {
+                    timeSlots.forEach { slot ->
+                        put(JSONObject().apply {
+                            put("node", slot.node)
+                            put("start", slot.start)
+                            put("end", slot.end)
+                        })
+                    }
+                })
+            }
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/settings")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun createCourse(course: CourseItem): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = courseJsonBody(course).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/courses")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun updateCourse(courseId: Long, course: CourseItem): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = courseJsonBody(course).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/courses/$courseId")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun deleteCourse(courseId: Long): Boolean {
+        if (baseUrl().isBlank()) return false
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/courses/$courseId").delete().build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun importCoursesBatch(
+        courses: List<CourseItem>,
+        replaceAll: Boolean = false,
+        termName: String? = null
+    ): Pair<Boolean, Int> {
+        if (baseUrl().isBlank()) return false to 0
+        val arr = JSONArray().apply {
+            courses.forEach { put(courseJsonBody(it)) }
+        }
+        val body = JSONObject().apply {
+            put("replace_all", replaceAll)
+            if (!termName.isNullOrBlank()) put("term_name", termName.trim())
+            put("courses", arr)
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/courses/import-batch")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover false to 0
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    true to obj.optInt("inserted_count", 0)
+                }
+            }
+        } catch (_: Exception) {
+            false to 0
+        }
+    }
+
+    fun createStudyMemo(memo: StudyMemoItem): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = memoJsonBody(memo).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/memos")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun updateStudyMemo(memoId: Long, memo: StudyMemoItem): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = memoJsonBody(memo).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/memos/$memoId")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun toggleStudyMemoDone(memoId: Long, isDone: Boolean): Boolean {
+        if (baseUrl().isBlank()) return false
+        val body = JSONObject().put("is_done", isDone).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/memos/$memoId")
+                    .put(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun deleteStudyMemo(memoId: Long): Boolean {
+        if (baseUrl().isBlank()) return false
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/memos/$memoId").delete().build()
+                client.newCall(req).execute().use { it.isSuccessful }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun importStudyMemosBatch(memos: List<StudyMemoItem>): Pair<Boolean, Int> {
+        if (baseUrl().isBlank()) return false to 0
+        val arr = JSONArray().apply {
+            memos.forEach { put(memoJsonBody(it)) }
+        }
+        val body = JSONObject().put("memos", arr).toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/memos/import-batch")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@executeWithAutoFailover false to 0
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    true to obj.optInt("inserted_count", 0)
+                }
+            }
+        } catch (_: Exception) {
+            false to 0
+        }
+    }
+
+    fun parseScheduleScreenshot(
+        imageBase64: String,
+        mimeType: String = "image/jpeg",
+        ocrLines: List<String> = emptyList(),
+        hint: String = "auto"
+    ): Pair<ScheduleScreenshotParseResult?, String?> {
+        if (baseUrl().isBlank()) return null to "未配置服务器地址"
+        val body = JSONObject().apply {
+            put("image_base64", imageBase64)
+            put("mime_type", mimeType)
+            put("ocr_lines", JSONArray().apply { ocrLines.forEach { put(it) } })
+            put("hint", hint)
+            if (prefs.llmEnabled && prefs.llmApiKey.isNotBlank()) {
+                put("client_llm_api_key", prefs.llmApiKey)
+                put("client_llm_base_url", prefs.llmBaseUrl)
+                put("client_llm_model", prefs.llmVisionModel.ifBlank { prefs.llmModel })
+            }
+        }.toString()
+        return try {
+            executeWithAutoFailover { activeBase ->
+                val req = authBuilder("$activeBase/api/schedule/parse-screenshot")
+                    .post(body.toRequestBody(jsonType))
+                    .build()
+                visionClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@executeWithAutoFailover null to extractErrorDetail(raw, resp.code)
+                    val resObj = JSONObject(raw).optJSONObject("result")
+                        ?: return@executeWithAutoFailover null to "未返回有效识别结果"
+                    ScheduleParser.parseScreenshotResultJson(resObj) to null
+                }
+            }
+        } catch (e: Exception) {
+            null to (e.message ?: "截图解析失败")
+        }
+    }
+
+    private fun courseJsonBody(c: CourseItem): JSONObject = JSONObject().apply {
+        put("name", c.name.trim())
+        put("room", c.room.trim())
+        put("teacher", c.teacher.trim())
+        put("day_of_week", c.dayOfWeek.coerceIn(1, 7))
+        put("start_node", c.startNode.coerceIn(1, 14))
+        put("step", c.step.coerceIn(1, 6))
+        put("start_week", c.startWeek.coerceIn(1, 30))
+        put("end_week", c.endWeek.coerceAtLeast(c.startWeek).coerceIn(1, 30))
+        put("week_type", c.weekType.ifBlank { "all" })
+        put("color_hex", c.colorHex)
+        put("note", c.note.trim())
+    }
+
+    private fun memoJsonBody(m: StudyMemoItem): JSONObject = JSONObject().apply {
+        put("kind", m.kind.ifBlank { "exam" })
+        put("course_name", m.courseName.trim())
+        put("title", m.title.trim())
+        put("exam_date", m.examDate.trim())
+        put("start_time", m.startTime.trim())
+        put("end_time", m.endTime.trim())
+        put("location", m.location.trim())
+        put("seat", m.seat.trim())
+        put("remind_days_before", m.remindDaysBefore.coerceIn(0, 30))
+        put("is_done", m.isDone)
+        put("color_hex", m.colorHex)
+        put("note", m.note.trim())
     }
 
     companion object {

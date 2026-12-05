@@ -4,4 +4,6 @@
     <string name="accessibility_label">AutoLedger 支付自动识别</string>
     <string name="accessibility_description">仅在微信或支付宝出现“支付成功”页面时读取金额与商户，用于自动弹出记账通知，数据仅保存在你的手机与自建服务器，绝不上传截图。</string>
     <string name="notification_listener_label">AutoLedger 支付通知补齐</string>
+    <string name="widget_course_ledger_label">课表与账单 (2×2 透明)</string>
+    <string name="widget_course_ledger_desc" formatted="false">极简呼吸 2×2 桌面小组件：下节课提醒、本月净支出与 0%~100% 透明背景自由调节</string>
 </resources>

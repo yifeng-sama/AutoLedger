@@ -43,6 +43,7 @@ class LedgerDbHelper private constructor(context: Context) :
                 reimburse_status TEXT NOT NULL DEFAULT 'none',
                 reimburse_amount_cents INTEGER NOT NULL DEFAULT 0,
                 reimburse_note TEXT NOT NULL DEFAULT '',
+                confirm_status TEXT NOT NULL DEFAULT 'confirmed',
                 sync_state TEXT NOT NULL DEFAULT 'PENDING',
                 is_deleted INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
@@ -117,6 +118,22 @@ class LedgerDbHelper private constructor(context: Context) :
         }
         if (oldVersion < 3) {
             createPickupCodesTable(db)
+        }
+        if (oldVersion < 4) {
+            val existing = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(local_transactions)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existing.add(c.getString(nameIdx))
+                }
+            }
+            if ("confirm_status" !in existing) {
+                db.execSQL("ALTER TABLE local_transactions ADD COLUMN confirm_status TEXT NOT NULL DEFAULT 'confirmed'")
+            }
+            // 无损升级：把旧版仍在 3 分钟缓冲态的本地记录转为云端待确认 + 立刻可上传
+            db.execSQL(
+                "UPDATE local_transactions SET confirm_status = 'pending', sync_state = 'PENDING' WHERE sync_state = 'AWAITING_CONFIRM' AND is_deleted = 0"
+            )
         }
     }
 
@@ -200,17 +217,18 @@ class LedgerDbHelper private constructor(context: Context) :
             """
             SELECT * FROM local_transactions
             WHERE is_deleted = 0
+              AND confirm_status = ?
               AND owner = ?
               AND occurred_at >= ?
               AND occurred_at < ?
-              AND sync_state IN (?, ?, ?)
+              AND sync_state IN (?, ?)
             ORDER BY occurred_at DESC
             """.trimIndent(),
             arrayOf(
+                ConfirmStatus.CONFIRMED,
                 owner,
                 startMs.toString(),
                 endMsExcl.toString(),
-                SyncState.AWAITING_CONFIRM,
                 SyncState.PENDING,
                 SyncState.PENDING_UPDATE
             )
@@ -222,27 +240,42 @@ class LedgerDbHelper private constructor(context: Context) :
         return list
     }
 
+    /** 列出本机尚未上传成功的「待确认」记录（跨月/跨账本统一呈现，绝不混入正式账本统计） */
     @Synchronized
-    fun listNeedingSync(limit: Int = 100, includeAllAwaiting: Boolean = false): List<LocalTransaction> {
+    fun listAllUnsyncedPendingConfirm(): List<LocalTransaction> {
         val list = mutableListOf<LocalTransaction>()
-        val autoConfirmCutoff = System.currentTimeMillis() - 180_000L
-        val sql = if (includeAllAwaiting) {
+        readableDatabase.rawQuery(
+            """
+            SELECT * FROM local_transactions
+            WHERE is_deleted = 0
+              AND confirm_status = ?
+              AND sync_state IN (?, ?, ?)
+            ORDER BY occurred_at DESC
+            """.trimIndent(),
+            arrayOf(
+                ConfirmStatus.PENDING,
+                SyncState.PENDING,
+                SyncState.PENDING_UPDATE,
+                SyncState.AWAITING_CONFIRM
+            )
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(fromCursor(c))
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun listNeedingSync(limit: Int = 100): List<LocalTransaction> {
+        val list = mutableListOf<LocalTransaction>()
+        readableDatabase.rawQuery(
             """
             SELECT * FROM local_transactions
             WHERE sync_state IN (?, ?, ?, ?)
             ORDER BY occurred_at ASC
             LIMIT ?
-            """.trimIndent()
-        } else {
-            """
-            SELECT * FROM local_transactions
-            WHERE sync_state IN (?, ?, ?)
-               OR (sync_state = ? AND updated_at <= ?)
-            ORDER BY occurred_at ASC
-            LIMIT ?
-            """.trimIndent()
-        }
-        val args = if (includeAllAwaiting) {
+            """.trimIndent(),
             arrayOf(
                 SyncState.PENDING,
                 SyncState.PENDING_UPDATE,
@@ -250,17 +283,7 @@ class LedgerDbHelper private constructor(context: Context) :
                 SyncState.AWAITING_CONFIRM,
                 limit.toString()
             )
-        } else {
-            arrayOf(
-                SyncState.PENDING,
-                SyncState.PENDING_UPDATE,
-                SyncState.PENDING_DELETE,
-                SyncState.AWAITING_CONFIRM,
-                autoConfirmCutoff.toString(),
-                limit.toString()
-            )
-        }
-        readableDatabase.rawQuery(sql, args).use { c ->
+        ).use { c ->
             while (c.moveToNext()) {
                 list.add(fromCursor(c))
             }
@@ -282,13 +305,30 @@ class LedgerDbHelper private constructor(context: Context) :
     fun confirmTransaction(clientEventId: String): LocalTransaction? {
         val existing = findByClientEventId(clientEventId) ?: return null
         if (existing.isDeleted) return null
-        val nextSyncState = when (existing.syncState) {
-            SyncState.AWAITING_CONFIRM, SyncState.PENDING -> SyncState.PENDING
-            SyncState.SYNCED, SyncState.MERGED -> existing.syncState
+        val neverUploaded = existing.serverId == null &&
+            (existing.syncState == SyncState.PENDING || existing.syncState == SyncState.AWAITING_CONFIRM)
+        val nextSyncState = when {
+            neverUploaded -> SyncState.PENDING
+            existing.confirmStatus == ConfirmStatus.PENDING -> SyncState.PENDING_UPDATE
+            existing.syncState == SyncState.SYNCED || existing.syncState == SyncState.MERGED -> existing.syncState
             else -> SyncState.PENDING_UPDATE
         }
         val updated = existing.copy(
+            confirmStatus = ConfirmStatus.CONFIRMED,
             syncState = nextSyncState,
+            updatedAt = System.currentTimeMillis()
+        )
+        update(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun markConfirmedFromServer(clientEventId: String, serverId: Long? = null): LocalTransaction? {
+        val existing = findByClientEventId(clientEventId) ?: return null
+        val updated = existing.copy(
+            serverId = serverId ?: existing.serverId,
+            confirmStatus = ConfirmStatus.CONFIRMED,
+            syncState = SyncState.SYNCED,
             updatedAt = System.currentTimeMillis()
         )
         update(updated)
@@ -302,13 +342,15 @@ class LedgerDbHelper private constructor(context: Context) :
         newCategory: String? = null,
         newOwner: String? = null,
         newReimburseStatus: String? = null,
-        newReimburseAmountCents: Long? = null
+        newReimburseAmountCents: Long? = null,
+        newAmountCents: Long? = null,
+        newMerchant: String? = null,
+        newOccurredAt: Long? = null
     ): LocalTransaction? {
         val existing = findByClientEventId(clientEventId) ?: return null
-        val nextSyncState = when (existing.syncState) {
-            SyncState.AWAITING_CONFIRM, SyncState.PENDING -> SyncState.PENDING
-            else -> SyncState.PENDING_UPDATE
-        }
+        val neverUploaded = existing.serverId == null &&
+            (existing.syncState == SyncState.PENDING || existing.syncState == SyncState.AWAITING_CONFIRM)
+        val nextSyncState = if (neverUploaded) SyncState.PENDING else SyncState.PENDING_UPDATE
         var cleanedPurpose = newPurpose.trim()
         var resolvedOwner = newOwner ?: existing.owner
         // 快捷口令：在通知栏回复以 @ 开头（如 "@买奶茶"）即可直接归入亲属卡/代管
@@ -322,7 +364,11 @@ class LedgerDbHelper private constructor(context: Context) :
             owner = resolvedOwner,
             reimburseStatus = newReimburseStatus ?: existing.reimburseStatus,
             reimburseAmountCents = newReimburseAmountCents ?: existing.reimburseAmountCents,
+            amountCents = newAmountCents?.takeIf { it > 0L } ?: existing.amountCents,
+            merchant = newMerchant?.trim() ?: existing.merchant,
+            occurredAt = newOccurredAt?.takeIf { it > 0L } ?: existing.occurredAt,
             purposeSource = "user",
+            confirmStatus = ConfirmStatus.CONFIRMED,
             syncState = nextSyncState,
             updatedAt = System.currentTimeMillis()
         )
@@ -334,15 +380,9 @@ class LedgerDbHelper private constructor(context: Context) :
     }
 
     @Synchronized
-    fun markDeleted(clientEventId: String): LocalTransaction? {
+    fun markDeleted(clientEventId: String, serverAlreadyDeleted: Boolean = false): LocalTransaction? {
         val existing = findByClientEventId(clientEventId) ?: return null
-        val neverUploaded = existing.serverId == null &&
-            (existing.syncState == SyncState.PENDING || existing.syncState == SyncState.AWAITING_CONFIRM)
-        val nextSyncState = if (neverUploaded) {
-            SyncState.SYNCED
-        } else {
-            SyncState.PENDING_DELETE
-        }
+        val nextSyncState = if (serverAlreadyDeleted) SyncState.SYNCED else SyncState.PENDING_DELETE
         val updated = existing.copy(
             isDeleted = true,
             syncState = nextSyncState,
@@ -384,6 +424,28 @@ class LedgerDbHelper private constructor(context: Context) :
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.insertWithOnConflict("merchant_memory", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun setMerchantMemory(merchantKey: String, category: String, purpose: String) {
+        val key = merchantKey.trim().lowercase()
+        if (key.length < 2) return
+        val existing = getMerchantMemory(key)
+        val cv = ContentValues().apply {
+            put("merchant_key", key)
+            put("category", category.trim().ifEmpty { "其他" })
+            put("purpose", purpose.trim())
+            put("hit_count", (existing?.hitCount ?: 1).coerceAtLeast(1))
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("merchant_memory", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun deleteMerchantMemory(merchantKey: String) {
+        val key = merchantKey.trim().lowercase()
+        if (key.isEmpty()) return
+        writableDatabase.delete("merchant_memory", "merchant_key = ?", arrayOf(key))
     }
 
     // --- 本地取件码离线表（收短信秒级落盘，立即可见于首页，联网自动同步云端） ---
@@ -634,6 +696,7 @@ class LedgerDbHelper private constructor(context: Context) :
         put("reimburse_status", tx.reimburseStatus)
         put("reimburse_amount_cents", tx.reimburseAmountCents)
         put("reimburse_note", tx.reimburseNote)
+        put("confirm_status", tx.confirmStatus)
         put("sync_state", tx.syncState)
         put("is_deleted", if (tx.isDeleted) 1 else 0)
         put("updated_at", tx.updatedAt)
@@ -660,6 +723,9 @@ class LedgerDbHelper private constructor(context: Context) :
         reimburseStatus = c.getString(c.getColumnIndexOrThrow("reimburse_status")) ?: "none",
         reimburseAmountCents = c.getLong(c.getColumnIndexOrThrow("reimburse_amount_cents")),
         reimburseNote = c.getString(c.getColumnIndexOrThrow("reimburse_note")) ?: "",
+        confirmStatus = c.getColumnIndex("confirm_status").let { idx ->
+            if (idx >= 0) c.getString(idx) ?: ConfirmStatus.CONFIRMED else ConfirmStatus.CONFIRMED
+        },
         syncState = c.getString(c.getColumnIndexOrThrow("sync_state")),
         isDeleted = c.getInt(c.getColumnIndexOrThrow("is_deleted")) == 1,
         updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at"))
@@ -667,7 +733,7 @@ class LedgerDbHelper private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "auto_ledger_local.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         @Volatile
         private var instance: LedgerDbHelper? = null

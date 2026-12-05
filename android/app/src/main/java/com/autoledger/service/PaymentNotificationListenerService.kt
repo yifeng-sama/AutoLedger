@@ -5,6 +5,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.autoledger.data.CaptureDebugLog
 import com.autoledger.data.Prefs
+import com.autoledger.parser.BankSmsParser
 import com.autoledger.parser.PaymentScreenParser
 
 class PaymentNotificationListenerService : NotificationListenerService() {
@@ -68,7 +69,7 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         val allowed = when {
             pkg == PaymentScreenParser.PKG_WECHAT -> prefs.watchWechat
             pkg == PaymentScreenParser.PKG_ALIPAY -> prefs.watchAlipay
-            pkg.contains("icbc", ignoreCase = true) || pkg.contains("cmb", ignoreCase = true) -> prefs.watchBankSms
+            BankSmsParser.detectBankByPackage(pkg) != null -> prefs.watchBankSms
             else -> false
         }
         if (!allowed) return

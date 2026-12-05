@@ -111,9 +111,28 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUTO_DISCOVER_LAN, true)
         set(value) = sp.edit().putBoolean(KEY_AUTO_DISCOVER_LAN, value).apply()
 
+    private fun getSensitiveString(key: String, default: String = ""): String {
+        val raw = sp.getString(key, null) ?: return default
+        if (raw.isEmpty()) return ""
+        val (plain, needsMigration) = SecurePrefsCrypto.decrypt(raw)
+        if (needsMigration && plain.isNotEmpty()) {
+            sp.edit().putString(key, SecurePrefsCrypto.encrypt(plain)).apply()
+        }
+        return plain
+    }
+
+    private fun putSensitiveString(key: String, value: String) {
+        val clean = value.trim()
+        if (clean.isEmpty()) {
+            sp.edit().putString(key, "").apply()
+        } else {
+            sp.edit().putString(key, SecurePrefsCrypto.encrypt(clean)).apply()
+        }
+    }
+
     var apiToken: String
-        get() = sp.getString(KEY_API_TOKEN, "") ?: ""
-        set(value) = sp.edit().putString(KEY_API_TOKEN, value.trim()).apply()
+        get() = getSensitiveString(KEY_API_TOKEN, "")
+        set(value) = putSensitiveString(KEY_API_TOKEN, value)
 
     /** 是否开启 AES-256-GCM 账单通道全链路加密（公网 IP 直连免备案加密核心） */
     var transportEncryptionEnabled: Boolean
@@ -122,8 +141,8 @@ class Prefs(context: Context) {
 
     /** 与云服务器 .env 中一致的 TRANSPORT_SECRET（用于派生 AES-256-GCM 传输密钥） */
     var transportSecret: String
-        get() = sp.getString(KEY_TRANSPORT_SECRET, "") ?: ""
-        set(value) = sp.edit().putString(KEY_TRANSPORT_SECRET, value.trim()).apply()
+        get() = getSensitiveString(KEY_TRANSPORT_SECRET, "")
+        set(value) = putSensitiveString(KEY_TRANSPORT_SECRET, value)
 
     /** 是否在首页顶部自动弹出新版本更新通知条（关闭后仍可在设置里手动检查更新） */
     var notifyAppUpdate: Boolean
@@ -152,8 +171,8 @@ class Prefs(context: Context) {
 
     /** 可选额外本地加盐口令（留空则自动复用 TRANSPORT_SECRET 经 PBKDF2-SHA512 派生独立密钥；填写后绝不上传服务器，防云端 root 窥探） */
     var otpExtraPassphrase: String
-        get() = sp.getString(KEY_OTP_EXTRA_PASSPHRASE, "") ?: ""
-        set(value) = sp.edit().putString(KEY_OTP_EXTRA_PASSPHRASE, value.trim()).apply()
+        get() = getSensitiveString(KEY_OTP_EXTRA_PASSPHRASE, "")
+        set(value) = putSensitiveString(KEY_OTP_EXTRA_PASSPHRASE, value)
 
     /** 已弹过通知或已处理的最新验证码 ID，防止重复弹系统通知 */
     var lastHandledOtpId: String
@@ -164,8 +183,8 @@ class Prefs(context: Context) {
 
     /** 多账号独立会话令牌（`alu_...`），优先于旧版全局 API_TOKEN 使用 */
     var authToken: String
-        get() = sp.getString(KEY_AUTH_TOKEN, "") ?: ""
-        set(value) = sp.edit().putString(KEY_AUTH_TOKEN, value.trim()).apply()
+        get() = getSensitiveString(KEY_AUTH_TOKEN, "")
+        set(value) = putSensitiveString(KEY_AUTH_TOKEN, value)
 
     var currentUserId: Long
         get() = sp.getLong(KEY_CURRENT_USER_ID, 1L)
@@ -192,8 +211,10 @@ class Prefs(context: Context) {
         displayName: String,
         isAdmin: Boolean
     ) {
+        val cleanTok = token.trim()
+        val storedTok = if (cleanTok.isEmpty()) "" else SecurePrefsCrypto.encrypt(cleanTok)
         sp.edit()
-            .putString(KEY_AUTH_TOKEN, token.trim())
+            .putString(KEY_AUTH_TOKEN, storedTok)
             .putLong(KEY_CURRENT_USER_ID, userId)
             .putString(KEY_CURRENT_USERNAME, username.trim().ifBlank { "admin" })
             .putString(KEY_CURRENT_DISPLAY_NAME, displayName.trim().ifBlank { username.trim().ifBlank { "admin" } })
@@ -223,8 +244,8 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putString(KEY_LLM_BASE_URL, value.trim().trimEnd('/')).apply()
 
     var llmApiKey: String
-        get() = sp.getString(KEY_LLM_API_KEY, "") ?: ""
-        set(value) = sp.edit().putString(KEY_LLM_API_KEY, value.trim()).apply()
+        get() = getSensitiveString(KEY_LLM_API_KEY, "")
+        set(value) = putSensitiveString(KEY_LLM_API_KEY, value)
 
     var llmModel: String
         get() = sp.getString(KEY_LLM_MODEL, "deepseek-flash") ?: "deepseek-flash"
@@ -258,6 +279,17 @@ class Prefs(context: Context) {
     var hotRulesVersion: Int
         get() = sp.getInt(KEY_HOT_RULES_VERSION, 0)
         set(value) = sp.edit().putInt(KEY_HOT_RULES_VERSION, value).apply()
+
+    var lastPendingRemindDate: String
+        get() = sp.getString(KEY_LAST_PENDING_REMIND_DATE, "") ?: ""
+        set(value) = sp.edit().putString(KEY_LAST_PENDING_REMIND_DATE, value).apply()
+
+    fun getLastReminderDate(key: String): String =
+        sp.getString("reminded_$key", "") ?: ""
+
+    fun markRemindedToday(key: String, dateStr: String) {
+        sp.edit().putString("reminded_$key", dateStr).apply()
+    }
 
     fun getLastSubRemindDate(subId: Long): String =
         sp.getString("sub_reminded_$subId", "") ?: ""
@@ -304,6 +336,7 @@ class Prefs(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_ACCENT_THEME = "accent_theme"
         private const val KEY_HIDE_AMOUNTS = "hide_amounts"
+        private const val KEY_LAST_PENDING_REMIND_DATE = "last_pending_remind_date"
         private const val KEY_HOT_RULES_JSON = "hot_rules_json"
         private const val KEY_HOT_RULES_VERSION = "hot_rules_version"
     }

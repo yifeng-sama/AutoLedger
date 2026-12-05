@@ -15,11 +15,13 @@ _draft/
 *.db
 *.db-shm
 *.db-wal
+*.enc
 *.sqlite
 *.sqlite3
 
 # Android / Gradle / IDE 缓存与构建目录
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties

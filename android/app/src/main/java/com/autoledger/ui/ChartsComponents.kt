@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.autoledger.data.CategoryStatItem
 import com.autoledger.data.DayStatItem
+import com.autoledger.data.MultiMonthTrendData
 import com.autoledger.data.OverviewParser
 import java.util.Calendar
 import java.util.Locale
@@ -398,6 +400,7 @@ fun MonthlyCalendarGrid(
     selectedDay: Int?,
     onSelectDay: (Int) -> Unit,
     dueDays: Set<Int> = emptySet(),
+    examDays: Set<Int> = emptySet(),
     monthlyBudgetCents: Long = 0L
 ) {
     val sem = LocalLedgerColors.current
@@ -473,6 +476,7 @@ fun MonthlyCalendarGrid(
                         val isSel = selectedDay == dayNum
                         val isToday = dayNum == todayDay
                         val hasDue = dayNum in dueDays
+                        val hasExam = dayNum in examDays
                         val rawRatio = when {
                             exp <= 0L -> 0f
                             hasBudget -> exp.toFloat() / dailyBudgetCents.toFloat()
@@ -596,16 +600,32 @@ fun MonthlyCalendarGrid(
                                     }
                                 }
                             }
-                            if (hasDue) {
-                                Box(
+                            if (hasDue || hasExam) {
+                                Row(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(top = 4.dp, end = 4.dp)
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isOverBudget) sem.warnText else sem.dangerText)
-                                        .border(1.dp, sem.cardBg, CircleShape)
-                                )
+                                        .padding(top = 4.dp, end = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    if (hasDue) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isOverBudget) sem.warnText else sem.dangerText)
+                                                .border(1.dp, sem.cardBg, CircleShape)
+                                        )
+                                    }
+                                    if (hasExam) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(sem.accent)
+                                                .border(1.dp, sem.cardBg, CircleShape)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -723,18 +743,39 @@ fun MonthlyCalendarGrid(
                     )
                 }
             }
-            if (dueDays.isNotEmpty()) {
+            if (dueDays.isNotEmpty() || examDays.isNotEmpty()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(sem.dangerText)
-                    )
-                    Text("到期", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
+                    if (dueDays.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(sem.dangerText)
+                            )
+                            Text("到期", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    if (examDays.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(sem.accent)
+                            )
+                            Text("考试", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
         }
@@ -766,5 +807,353 @@ fun compactYuan(cents: Long): String {
         yuan >= 1_000 -> String.format(Locale.US, "%.1fk", yuan / 1_000.0)
         cents % 100L == 0L -> "${cents / 100L}"
         else -> String.format(Locale.US, "%.0f", yuan)
+    }
+}
+
+/**
+ * 近半年 / 近一年多月收支趋势视图：
+ * 顶部三列核心指标（累计净支出 / 月均净支 / 峰值月）+ 交互月柱状趋势图（叠加月均虚线，点击切月）+ 累计分类/商户 Top 排行。
+ */
+@Composable
+fun MultiMonthTrendSection(
+    trend: MultiMonthTrendData?,
+    monthsWindow: Int,
+    isLoading: Boolean,
+    selectedYm: String,
+    onChangeMonthsWindow: (Int) -> Unit,
+    onJumpToYm: (String) -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val hideAmounts = LocalPrivacyHideAmounts.current
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (trend != null) "${trend.startYm} ~ ${trend.endYm}" else "跨月消费复盘",
+                style = PulseType.caption,
+                color = sem.textMuted,
+                maxLines = 1,
+                softWrap = false
+            )
+            PulseSegmentedToggle(
+                options = listOf("近 6 个月", "近 12 个月"),
+                selected = if (monthsWindow >= 12) 1 else 0,
+                onSelect = { idx -> onChangeMonthsWindow(if (idx == 1) 12 else 6) }
+            )
+        }
+
+        if (isLoading && trend == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("正在统计多月趋势...", style = PulseType.meta, color = sem.textMuted)
+            }
+            return
+        }
+
+        if (trend == null || trend.months.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("暂无多月趋势数据（联网刷新后展示）", style = PulseType.meta, color = sem.textMuted)
+            }
+            return
+        }
+
+        // 顶部三列核心指标
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(sem.subCardBg)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("累计净支出", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
+                PulseAmountText(cents = trend.totalExpenseCents, style = PulseType.rowAmount, color = sem.textPrimary)
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = if (trend.activeMonthsCount > 0) "月均（${trend.activeMonthsCount}月）" else "月均净支出",
+                    style = PulseType.caption,
+                    color = sem.textMuted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                PulseAmountText(cents = trend.avgMonthlyExpenseCents, style = PulseType.rowAmount, color = sem.accent)
+            }
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = if (trend.maxMonthYm.isNotBlank()) "峰值 ${trend.maxMonthYm.takeLast(2).trimStart('0')}月" else "峰值月",
+                    style = PulseType.caption,
+                    color = sem.textMuted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                PulseAmountText(cents = trend.maxMonthCents, style = PulseType.rowAmount, color = sem.textPrimary)
+            }
+        }
+
+        // 交互月柱状图 + 月均参考虚线
+        val maxVal = trend.months.maxOfOrNull { it.netExpenseCents }?.coerceAtLeast(1L) ?: 1L
+        val avgRatio = if (trend.avgMonthlyExpenseCents > 0L) {
+            (trend.avgMonthlyExpenseCents.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+        var inspectedYm by androidx.compose.runtime.remember(trend.endYm, trend.monthsRequested) {
+            androidx.compose.runtime.mutableStateOf(
+                trend.months.firstOrNull { it.ym == selectedYm }?.ym ?: trend.months.lastOrNull()?.ym.orEmpty()
+            )
+        }
+        val inspectedPoint = trend.months.firstOrNull { it.ym == inspectedYm }
+
+        if (inspectedPoint != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${formatYmLabel(inspectedPoint.ym)} · 净支 ${displayMoneyYuan(inspectedPoint.netExpenseCents)}（${inspectedPoint.expenseCount} 笔）",
+                    style = PulseType.caption,
+                    fontWeight = FontWeight.Medium,
+                    color = sem.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (inspectedPoint.ym != selectedYm) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "切到此月 >",
+                        style = PulseType.caption,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sem.accent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onJumpToYm(inspectedPoint.ym) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+
+        val barAreaHeight = 112.dp
+        val avgLineColor = sem.accent.copy(alpha = 0.55f)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barAreaHeight + 38.dp)
+        ) {
+            if (avgRatio > 0.02f) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(barAreaHeight)
+                        .padding(top = 18.dp)
+                ) {
+                    val y = size.height * (1f - avgRatio)
+                    drawLine(
+                        color = avgLineColor,
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (trend.months.size > 6) 4.dp else 8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                trend.months.forEach { pt ->
+                    val isSel = pt.ym == inspectedYm
+                    val frac = if (pt.netExpenseCents > 0L) {
+                        (pt.netExpenseCents.toFloat() / maxVal.toFloat()).coerceIn(0.06f, 1f)
+                    } else 0.03f
+                    val animatedFrac by animateFloatAsState(
+                        targetValue = frac,
+                        animationSpec = PulseMotion.interactiveSpring(),
+                        label = "mm_bar_${pt.ym}"
+                    )
+                    val barColor by animateColorAsState(
+                        targetValue = when {
+                            pt.netExpenseCents <= 0L -> sem.border
+                            isSel -> sem.accent
+                            else -> sem.accent.copy(alpha = 0.42f)
+                        },
+                        animationSpec = tween(160),
+                        label = "mm_col_${pt.ym}"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { inspectedYm = pt.ym },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        Text(
+                            text = when {
+                                pt.netExpenseCents <= 0L -> ""
+                                hideAmounts -> "••"
+                                else -> compactYuan(pt.netExpenseCents)
+                            },
+                            style = TextStyle(
+                                fontSize = if (trend.months.size > 6) 9.sp else 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
+                            color = if (isSel) sem.accent else sem.textMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(barAreaHeight - 18.dp),
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(if (trend.months.size > 6) 0.72f else 0.56f)
+                                    .height(((barAreaHeight.value - 18f) * animatedFrac).coerceAtLeast(3f).dp)
+                                    .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp))
+                                    .background(barColor)
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (trend.months.size > 6) pt.shortLabel.removeSuffix("月") else pt.shortLabel,
+                            style = PulseType.caption,
+                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSel) sem.textPrimary else sem.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        // 累计分类排行 Top 6
+        if (trend.topCategories.isNotEmpty()) {
+            HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("区间累计分类占比", style = PulseType.label, color = sem.textMuted)
+                val leaderCat = trend.topCategories.first().amountCents.coerceAtLeast(1L)
+                trend.topCategories.forEach { c ->
+                    val frac = (c.amountCents.toFloat() / leaderCat.toFloat()).coerceIn(0.05f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(categoryDotColor(c.category, sem.isDark))
+                                )
+                                Text(c.category, style = PulseType.label, color = sem.textPrimary, maxLines = 1, softWrap = false)
+                                Text("${c.count} 笔", style = PulseType.caption, color = sem.textMuted, maxLines = 1, softWrap = false)
+                            }
+                            Text(
+                                text = "${displayMoneyYuan(c.amountCents)} · ${String.format(Locale.US, "%.0f%%", c.percent)}",
+                                style = PulseType.caption,
+                                fontWeight = FontWeight.SemiBold,
+                                color = sem.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                                .background(sem.subCardBg)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(frac)
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(categoryDotColor(c.category, sem.isDark))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 常去商户 Top 5
+        if (trend.topMerchants.isNotEmpty()) {
+            HorizontalDivider(thickness = 0.75.dp, color = sem.divider)
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text("区间高频商户 Top 5", style = PulseType.label, color = sem.textMuted)
+                trend.topMerchants.forEachIndexed { idx, m ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "${idx + 1}",
+                                style = PulseType.caption,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (idx == 0) sem.accent else sem.textMuted
+                            )
+                            Text(
+                                text = m.merchant,
+                                style = PulseType.label,
+                                color = sem.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Text(
+                                text = "${m.count} 次",
+                                style = PulseType.caption,
+                                color = sem.textMuted,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        PulseAmountText(cents = m.amountCents, style = PulseType.label, color = sem.textPrimary)
+                    }
+                }
+            }
+        }
     }
 }

@@ -19,12 +19,16 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.autoledger.MainActivity
-import com.autoledger.OtpQuickPullActivity
 import com.autoledger.QuickPurposeActivity
 import com.autoledger.R
+import com.autoledger.data.CreditBillItem
+import com.autoledger.data.FriendLoanItem
 import com.autoledger.data.LocalTransaction
+import com.autoledger.data.PhonePlanItem
 import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.Prefs
+import com.autoledger.data.StudyMemoItem
+import com.autoledger.parser.BankSmsParser
 import com.autoledger.service.PickupLiveService
 
 object LedgerNotificationHelper {
@@ -34,6 +38,7 @@ object LedgerNotificationHelper {
     const val CHANNEL_ID_OTP = "auto_ledger_otp_v1"
     const val CHANNEL_ID_PICKUP_LIVE = "auto_ledger_pickup_live_v2"
     const val PICKUP_LIVE_NOTIF_ID = 95_001
+    const val PENDING_REMIND_NOTIF_ID = 94_001
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
     private const val SAMSUNG_NOWBAR_GATE_KEY = "enable_notification_nowbar_test"
 
@@ -45,21 +50,26 @@ object LedgerNotificationHelper {
     }
     const val KEY_TEXT_REPLY = "key_purpose_reply"
     const val ACTION_CONFIRM_TX = "cn.personal.autoledger.ACTION_CONFIRM_TX"
+    const val ACTION_CONFIRM_ALL_PENDING = "cn.personal.autoledger.ACTION_CONFIRM_ALL_PENDING"
     const val ACTION_REPLY_PURPOSE = "cn.personal.autoledger.ACTION_REPLY_PURPOSE"
     const val ACTION_UNDO_TX = "cn.personal.autoledger.ACTION_UNDO_TX"
     const val ACTION_SUB_PLAN_RENEW = "cn.personal.autoledger.ACTION_SUB_PLAN_RENEW"
     const val ACTION_SUB_SKIP_RENEW = "cn.personal.autoledger.ACTION_SUB_SKIP_RENEW"
     const val ACTION_SUB_TO_MANUAL_SKIP = "cn.personal.autoledger.ACTION_SUB_TO_MANUAL_SKIP"
+    const val ACTION_OTP_PULL = "cn.personal.autoledger.ACTION_OTP_PULL"
+    const val ACTION_OTP_COPY = "cn.personal.autoledger.ACTION_OTP_COPY"
     const val ACTION_OTP_DISMISS = "cn.personal.autoledger.ACTION_OTP_DISMISS"
     const val ACTION_PICKUP_MARK_PICKED = "cn.personal.autoledger.ACTION_PICKUP_MARK_PICKED"
     const val EXTRA_CLIENT_EVENT_ID = "extra_client_event_id"
     const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
     const val EXTRA_OPEN_TAB = "extra_open_tab"
+    const val EXTRA_OPEN_CALENDAR_SUBTAB = "extra_open_calendar_subtab"
     const val EXTRA_OPEN_OTP_VAULT = "extra_open_otp_vault"
     const val EXTRA_SUB_ID = "extra_sub_id"
     const val EXTRA_SUB_NAME = "extra_sub_name"
     const val EXTRA_OTP_ID = "extra_otp_id"
     const val EXTRA_OTP_SOURCE = "extra_otp_source"
+    const val EXTRA_OTP_CODE = "extra_otp_code"
     const val EXTRA_PICKUP_SERVER_ID = "extra_pickup_server_id"
     const val EXTRA_PICKUP_LOCAL_ID = "extra_pickup_local_id"
     const val EXTRA_PICKUP_CODE = "extra_pickup_code"
@@ -670,14 +680,14 @@ object LedgerNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Action 1: 拉取解码并复制到剪贴板（通过透明轻 Activity 确保 Android 10~15 剪贴板 100% 可写）
-        val pullIntent = Intent(context, OtpQuickPullActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        // Action 1: 纯后台广播静默拉取并本机解密写入剪贴板（零弹窗、不抢焦点、不收起输入法键盘！）
+        val pullIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_OTP_PULL
             putExtra(EXTRA_OTP_ID, otpId)
             putExtra(EXTRA_OTP_SOURCE, sourceDevice)
             putExtra(EXTRA_NOTIFICATION_ID, notifId)
         }
-        val pullPi = PendingIntent.getActivity(
+        val pullPi = PendingIntent.getBroadcast(
             context,
             notifId + 1,
             pullIntent,
@@ -733,6 +743,156 @@ object LedgerNotificationHelper {
             .build()
 
         NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /**
+     * 后台静默解码成功后的原地静音通知更新：
+     * - 零弹窗、不抢焦点、不收键盘；
+     * - 明码短暂展示 25 秒后自动清除，作为后台写剪贴板（少数 ROM 拦截）时的零打断双保险；
+     * - 提供「再复制」纯广播按钮，随时一键重写剪贴板。
+     */
+    fun showOtpDecodedResultNotification(
+        context: Context,
+        notifId: Int,
+        code: String,
+        appName: String,
+        bodyPreview: String
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val targetChannel = if (HyperFocusHelper.isXiaomiFamily()) CHANNEL_ID_CAPTURE else CHANNEL_ID_OTP
+        val srcSuffix = if (appName.isNotBlank()) "（$appName）" else ""
+        val title = if (code.isNotBlank()) "验证码：$code$srcSuffix" else "短信已解码并复制$srcSuffix"
+        val copyPayload = code.ifBlank { bodyPreview }
+        val subtitle = buildString {
+            append("已复制到剪贴板 · 25 秒后自动清除")
+            val snippet = bodyPreview.trim().replace("\n", " ").take(48)
+            if (snippet.isNotBlank() && code.isNotBlank()) {
+                append("\n")
+                append(snippet)
+            }
+        }
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_OTP_VAULT, true)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val copyIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_OTP_COPY
+            putExtra(EXTRA_OTP_CODE, copyPayload)
+            putExtra(EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val copyPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 3,
+            copyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, targetChannel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText("已复制到剪贴板 · 25 秒后自动清除")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(25_000L)
+            .setContentIntent(openPi)
+            .addAction(0, "再复制一次", copyPi)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /** 后台拉取或解密失败时的静音提示通知（点击可打开收件箱排查密钥或重试） */
+    fun showOtpPullErrorNotification(
+        context: Context,
+        notifId: Int,
+        errorMsg: String
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val targetChannel = if (HyperFocusHelper.isXiaomiFamily()) CHANNEL_ID_CAPTURE else CHANNEL_ID_OTP
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_OTP_VAULT, true)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, targetChannel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("验证码拉取失败（点此打开收件箱）")
+            .setContentText(errorMsg)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(15_000L)
+            .setContentIntent(openPi)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /** 晚间轻提醒：若云端仍有待确认账单，每日最多提示一次并支持一键全部入账 */
+    fun showEveningPendingConfirmReminder(
+        context: Context,
+        count: Int,
+        totalCents: Long
+    ) {
+        if (count <= 0 || !canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val yuan = String.format(java.util.Locale.US, "%.2f", totalCents / 100.0)
+        val title = "还有 $count 笔待确认账单未入账"
+        val body = "云端待确认共 ¥$yuan。点击打开首页逐笔核对，或点下方「一键全部入账」合并入正式账本。"
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 0)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            PENDING_REMIND_NOTIF_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val confirmAllIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_CONFIRM_ALL_PENDING
+        }
+        val confirmAllPi = PendingIntent.getBroadcast(
+            context,
+            PENDING_REMIND_NOTIF_ID + 1,
+            confirmAllIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(0, "一键全部入账", confirmAllPi)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(PENDING_REMIND_NOTIF_ID, notification)
     }
 
     fun showSubscriptionReminderNotification(
@@ -814,6 +974,169 @@ object LedgerNotificationHelper {
         NotificationManagerCompat.from(context).notify(notifId, builder.build())
     }
 
+    /** 信用账单（京东白条 / 抖音月付 / 信用卡）临近还款日或已逾期主动提醒 */
+    fun showCreditBillReminderNotification(context: Context, bill: CreditBillItem) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val dayDesc = when {
+            bill.daysUntilRepay < 0 -> "已逾期 ${-bill.daysUntilRepay} 天"
+            bill.daysUntilRepay == 0 -> "今天是还款日"
+            else -> "还剩 ${bill.daysUntilRepay} 天还款"
+        }
+        val yuan = String.format(java.util.Locale.US, "%.2f", bill.nextBillAmountCents / 100.0)
+        val autoTag = if (bill.autoRepay) "已开自动扣款，请确认余额充足" else "需手动还款，避免逾期"
+        val title = "信用账单提醒：${bill.name}（$dayDesc）"
+        val body = "还款日 ${bill.nextRepayDate} · 应还 ¥$yuan · $autoTag。"
+
+        val notifId = 86_000 + (bill.id.toInt() and 0x03FF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /** 朋友借款临近到期或逾期主动提醒 */
+    fun showFriendLoanReminderNotification(context: Context, loan: FriendLoanItem) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val dayDesc = when {
+            loan.daysUntilDue < 0 -> "已逾期 ${-loan.daysUntilDue} 天"
+            loan.daysUntilDue == 0 -> "今天到期"
+            else -> "还剩 ${loan.daysUntilDue} 天到期"
+        }
+        val yuan = String.format(java.util.Locale.US, "%.2f", loan.amountCents / 100.0)
+        val titlePart = loan.title.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""
+        val title = "朋友借款提醒：还 ${loan.friendName}（$dayDesc）"
+        val body = "应付 ¥$yuan$titlePart · 约定日期 ${loan.dueDate.ifBlank { loan.dueYm }}，点击打开账单页处理。"
+
+        val notifId = 87_000 + (loan.id.toInt() and 0x03FF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /** 话费余额不足或临近扣费主动提醒 */
+    fun showPhonePlanReminderNotification(context: Context, plan: PhonePlanItem) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val balYuan = String.format(java.util.Locale.US, "%.2f", plan.balanceCents / 100.0)
+        val feeYuan = String.format(java.util.Locale.US, "%.2f", plan.monthlyFeeCents / 100.0)
+        val reason = when {
+            plan.isOverdue -> "余额已欠费/需立即充值"
+            plan.isLowBalance -> "当前余额低于预警线"
+            plan.daysUntilRecharge <= 0 -> "今日需充值"
+            else -> "${plan.daysUntilRecharge} 天后需充值"
+        }
+        val title = "话费预警：${plan.name}（$reason）"
+        val body = "当前余额 ¥$balYuan · 月租 ¥$feeYuan，建议提前充值防停机。"
+
+        val notifId = 88_000 + (plan.id.toInt() and 0x03FF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 2)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
+    /** 考试 / 课程作业截止临期提醒（点击直达课表页） */
+    fun showExamReminderNotification(context: Context, memo: StudyMemoItem) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+
+        val dayDesc = when {
+            memo.daysLeft < 0 -> "已过期 ${-memo.daysLeft} 天"
+            memo.daysLeft == 0 -> "今天就是考试/截止日"
+            memo.daysLeft == 1 -> "明天"
+            else -> "还剩 ${memo.daysLeft} 天"
+        }
+        val kindLabel = if (memo.kind == "exam") "考试提醒" else "课程备忘"
+        val title = "$kindLabel：${memo.title}（$dayDesc）"
+        val locPart = buildString {
+            if (memo.startTime.isNotBlank()) {
+                append(memo.startTime)
+                if (memo.endTime.isNotBlank()) append("-${memo.endTime}")
+                append(" ")
+            }
+            if (memo.location.isNotBlank()) append("· ${memo.location} ")
+            if (memo.seat.isNotBlank()) append("座位${memo.seat}")
+        }.trim()
+        val body = "${memo.examDate}${if (locPart.isNotBlank()) " · $locPart" else ""}"
+
+        val notifId = 89_000 + (memo.id.toInt() and 0x03FF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, 1)
+            putExtra(EXTRA_OPEN_CALENDAR_SUBTAB, 1)
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_SUB_REMIND)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+    }
+
     fun showSubscriptionCalibratedNotification(
         context: Context,
         name: String,
@@ -879,16 +1202,14 @@ object LedgerNotificationHelper {
         val body = buildString {
             append(merchantPart)
             append(purposePart)
-            if (!statusHint.isNullOrBlank()) {
-                append("\n")
-                append(statusHint)
-            }
+            append("\n")
+            append(statusHint?.takeIf { it.isNotBlank() } ?: "已同步云端待确认 · 确认后合并入账本")
         }
 
-        // 点击通知本体打开 App
+        // 点击通知本体打开 App 首页待确认卡片
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_OPEN_TAB, 2)
+            putExtra(EXTRA_OPEN_TAB, 0)
         }
         val openPi = PendingIntent.getActivity(
             context,
@@ -1010,11 +1331,10 @@ object LedgerNotificationHelper {
         NotificationManagerCompat.from(context).cancel(notifId)
     }
 
-    private fun channelShortName(channel: String): String = when (channel) {
-        "wechat" -> "微信"
-        "alipay" -> "支付宝"
-        "sms_icbc" -> "工行短信"
-        "sms_cmb" -> "招行短信"
+    private fun channelShortName(channel: String): String = when {
+        channel == "wechat" -> "微信"
+        channel == "alipay" -> "支付宝"
+        BankSmsParser.isSmsChannel(channel) -> "${BankSmsParser.bankShortLabel(channel)}短信"
         else -> "记账"
     }
 

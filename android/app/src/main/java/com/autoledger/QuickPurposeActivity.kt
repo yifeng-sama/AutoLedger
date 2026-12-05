@@ -106,7 +106,7 @@ class QuickPurposeActivity : ComponentActivity() {
                         if (notifId > 0) {
                             LedgerNotificationHelper.cancelNotificationById(applicationContext, notifId)
                         }
-                        SyncWorker.enqueueNow(applicationContext)
+                        SyncWorker.syncImmediateOrEnqueue(applicationContext, clientEventId)
                         finish()
                     },
                     onDismiss = { finish() }
@@ -221,13 +221,13 @@ private fun QuickPurposeSheet(
                         onClick = onConfirmDirect,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("确认原目的", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        Text("确认原目的入账", fontSize = 13.sp, maxLines = 1, softWrap = false)
                     }
                     Button(
                         onClick = { onSave(text.trim()) },
                         modifier = Modifier.weight(1.2f)
                     ) {
-                        Text("保存并上传", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        Text("保存并入账", fontSize = 13.sp, maxLines = 1, softWrap = false)
                     }
                 }
                 Spacer(Modifier.height(4.dp))

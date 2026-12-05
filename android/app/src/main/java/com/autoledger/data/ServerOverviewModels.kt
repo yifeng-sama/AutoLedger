@@ -26,6 +26,8 @@ data class MonthSummaryData(
     val isOverBudget: Boolean = false,
     val pendingReimburseCount: Int = 0,
     val pendingReimburseCents: Long = 0L,
+    val pendingConfirmCount: Int = 0,
+    val pendingConfirmCents: Long = 0L,
     val myBalanceConfigured: Boolean = false,
     val myBalanceCents: Long = 0L,
     val myBalanceBaseAt: Long = 0L
@@ -256,6 +258,14 @@ data class SubCalibratedInfo(
     val newExpireDate: String
 )
 
+data class MerchantMemoryItem(
+    val merchantKey: String,
+    val category: String,
+    val purpose: String,
+    val hitCount: Int = 1,
+    val updatedAt: Long = 0L
+)
+
 data class ParsedScreenshotResult(
     val name: String,
     val expireDate: String,
@@ -312,9 +322,13 @@ data class ServerTransactionItem(
     val reimburseAmountCents: Long,
     val reimburseNote: String,
     val isMergedCrossDevice: Boolean,
+    val confirmStatus: String = ConfirmStatus.CONFIRMED,
     val isLocalUnsynced: Boolean = false,
     val localSyncState: String = SyncState.SYNCED
 ) {
+    val isPendingConfirm: Boolean
+        get() = confirmStatus == ConfirmStatus.PENDING
+
     fun formattedAmount(): String = String.format(Locale.US, "%.2f", amountCents / 100.0)
     fun effectiveExpenseCents(): Long {
         if (txKind != "normal" || direction != "expense") return 0L
@@ -346,6 +360,7 @@ data class MonthlyOverviewData(
     val byDay: List<DayStatItem>,
     val topExpenses: List<ServerTransactionItem>,
     val transactions: List<ServerTransactionItem>,
+    val pendingConfirmItems: List<ServerTransactionItem> = emptyList(),
     val pendingReimburseItems: List<ServerTransactionItem>,
     val upcomingPrecharges: List<UpcomingPrechargeItem> = emptyList(),
     val plannedExpenses: List<PlannedExpenseItem> = emptyList(),
@@ -353,6 +368,37 @@ data class MonthlyOverviewData(
     val hasCategoryBudgetPlan: Boolean = false,
     val isFromCache: Boolean = false,
     val overlaidLocalCount: Int = 0
+)
+
+data class MultiMonthPoint(
+    val ym: String,
+    val shortLabel: String,
+    val netExpenseCents: Long,
+    val incomeCents: Long,
+    val expenseCount: Int
+)
+
+data class MerchantStatItem(
+    val merchant: String,
+    val amountCents: Long,
+    val count: Int
+)
+
+data class MultiMonthTrendData(
+    val owner: String,
+    val monthsRequested: Int,
+    val startYm: String,
+    val endYm: String,
+    val totalExpenseCents: Long,
+    val totalIncomeCents: Long,
+    val avgMonthlyExpenseCents: Long,
+    val activeMonthsCount: Int,
+    val totalCount: Int,
+    val maxMonthYm: String,
+    val maxMonthCents: Long,
+    val months: List<MultiMonthPoint>,
+    val topCategories: List<CategoryStatItem>,
+    val topMerchants: List<MerchantStatItem>
 )
 
 object OverviewParser {
@@ -386,6 +432,8 @@ object OverviewParser {
             isOverBudget = s.optBoolean("is_over_budget", false),
             pendingReimburseCount = s.optInt("pending_reimburse_count", 0),
             pendingReimburseCents = s.optLong("pending_reimburse_cents", 0L),
+            pendingConfirmCount = s.optInt("pending_confirm_count", 0),
+            pendingConfirmCents = s.optLong("pending_confirm_cents", 0L),
             myBalanceConfigured = s.optBoolean("my_balance_configured", false),
             myBalanceCents = s.optLong("my_balance_cents", 0L),
             myBalanceBaseAt = s.optLong("my_balance_base_at", 0L)
@@ -437,30 +485,7 @@ object OverviewParser {
             val out = mutableListOf<ServerTransactionItem>()
             val arr = root.optJSONArray(key) ?: return out
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val sources = o.optJSONArray("merged_sources")
-                out.add(
-                    ServerTransactionItem(
-                        serverId = o.optLong("id").takeIf { it > 0L },
-                        clientEventId = o.optString("client_event_id", ""),
-                        occurredAt = o.optLong("occurred_at", 0L),
-                        amountCents = o.optLong("amount_cents", 0L),
-                        direction = o.optString("direction", "expense"),
-                        channel = o.optString("channel", "manual"),
-                        paymentMethod = o.optString("payment_method", ""),
-                        merchant = o.optString("merchant", ""),
-                        category = o.optString("category", "其他"),
-                        purpose = o.optString("purpose", ""),
-                        purposeSource = o.optString("purpose_source", "auto"),
-                        deviceName = o.optString("device_name", ""),
-                        owner = o.optString("owner", "me"),
-                        txKind = o.optString("tx_kind", "normal"),
-                        reimburseStatus = o.optString("reimburse_status", "none"),
-                        reimburseAmountCents = o.optLong("reimburse_amount_cents", 0L),
-                        reimburseNote = o.optString("reimburse_note", ""),
-                        isMergedCrossDevice = (sources?.length() ?: 0) > 1
-                    )
-                )
+                out.add(parseServerTransactionJson(arr.getJSONObject(i)))
             }
             return out
         }
@@ -506,12 +531,106 @@ object OverviewParser {
             byDay = days,
             topExpenses = parseTxList("top_expenses"),
             transactions = parseTxList("transactions"),
+            pendingConfirmItems = parseTxList("pending_confirm_items"),
             pendingReimburseItems = parseTxList("pending_reimburse_items"),
             upcomingPrecharges = precharges,
             plannedExpenses = plannedExpenses,
             budgetGroups = budgetGroups,
             hasCategoryBudgetPlan = root.optBoolean("has_category_budget_plan", false),
             isFromCache = fromCache
+        )
+    }
+
+    fun parseServerTransactionJson(o: JSONObject): ServerTransactionItem {
+        val sources = o.optJSONArray("merged_sources")
+        return ServerTransactionItem(
+            serverId = o.optLong("id").takeIf { it > 0L },
+            clientEventId = o.optString("client_event_id", ""),
+            occurredAt = o.optLong("occurred_at", 0L),
+            amountCents = o.optLong("amount_cents", 0L),
+            direction = o.optString("direction", "expense"),
+            channel = o.optString("channel", "manual"),
+            paymentMethod = o.optString("payment_method", ""),
+            merchant = o.optString("merchant", ""),
+            category = o.optString("category", "其他"),
+            purpose = o.optString("purpose", ""),
+            purposeSource = o.optString("purpose_source", "auto"),
+            deviceName = o.optString("device_name", ""),
+            owner = o.optString("owner", "me"),
+            txKind = o.optString("tx_kind", "normal"),
+            reimburseStatus = o.optString("reimburse_status", "none"),
+            reimburseAmountCents = o.optLong("reimburse_amount_cents", 0L),
+            reimburseNote = o.optString("reimburse_note", ""),
+            isMergedCrossDevice = (sources?.length() ?: 0) > 1,
+            confirmStatus = o.optString("confirm_status", ConfirmStatus.CONFIRMED)
+        )
+    }
+
+    fun parseMultiMonthTrendJson(root: JSONObject): MultiMonthTrendData {
+        val mArr = root.optJSONArray("months")
+        val months = buildList {
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    val o = mArr.optJSONObject(i) ?: continue
+                    val ym = o.optString("ym", "")
+                    add(
+                        MultiMonthPoint(
+                            ym = ym,
+                            shortLabel = o.optString("short_label", ym.takeLast(2).trimStart('0') + "月"),
+                            netExpenseCents = o.optLong("net_expense_cents", 0L),
+                            incomeCents = o.optLong("income_cents", 0L),
+                            expenseCount = o.optInt("expense_count", 0)
+                        )
+                    )
+                }
+            }
+        }
+        val cArr = root.optJSONArray("top_categories")
+        val cats = buildList {
+            if (cArr != null) {
+                for (i in 0 until cArr.length()) {
+                    val o = cArr.optJSONObject(i) ?: continue
+                    add(
+                        CategoryStatItem(
+                            category = o.optString("category", "其他"),
+                            amountCents = o.optLong("amount_cents", 0L),
+                            percent = o.optDouble("percent", 0.0),
+                            count = o.optInt("count", 0)
+                        )
+                    )
+                }
+            }
+        }
+        val merArr = root.optJSONArray("top_merchants")
+        val merchants = buildList {
+            if (merArr != null) {
+                for (i in 0 until merArr.length()) {
+                    val o = merArr.optJSONObject(i) ?: continue
+                    add(
+                        MerchantStatItem(
+                            merchant = o.optString("merchant", ""),
+                            amountCents = o.optLong("amount_cents", 0L),
+                            count = o.optInt("count", 0)
+                        )
+                    )
+                }
+            }
+        }
+        return MultiMonthTrendData(
+            owner = root.optString("owner", "me"),
+            monthsRequested = root.optInt("months_requested", months.size),
+            startYm = root.optString("start_ym", ""),
+            endYm = root.optString("end_ym", ""),
+            totalExpenseCents = root.optLong("total_expense_cents", 0L),
+            totalIncomeCents = root.optLong("total_income_cents", 0L),
+            avgMonthlyExpenseCents = root.optLong("avg_monthly_expense_cents", 0L),
+            activeMonthsCount = root.optInt("active_months_count", 0),
+            totalCount = root.optInt("total_count", 0),
+            maxMonthYm = root.optString("max_month_ym", ""),
+            maxMonthCents = root.optLong("max_month_cents", 0L),
+            months = months,
+            topCategories = cats,
+            topMerchants = merchants
         )
     }
 
@@ -659,13 +778,16 @@ object OverviewParser {
     }
 
     /**
-     * 核心离线增强：把手机本地尚未上传的新支出自动叠加到月账单汇总、分类饼图、每日柱状图/日历与明细列表中！
+     * 核心离线增强：
+     * 1. 已确认但尚未联网同步的新支出，临时叠加到月账单汇总与明细列表；
+     * 2. 处于「待确认」状态的离线记录仅归入 pendingConfirmItems，绝不提前计入正式账本统计！
      */
     fun overlayLocalUnsynced(
         base: MonthlyOverviewData?,
         ym: String,
         owner: String,
-        unsyncedLocals: List<LocalTransaction>
+        unsyncedLocals: List<LocalTransaction>,
+        unsyncedPendingConfirm: List<LocalTransaction> = emptyList()
     ): MonthlyOverviewData {
         val (year, month, daysInMonth) = parseYmInfo(ym)
         val existing = base ?: MonthlyOverviewData(
@@ -681,13 +803,69 @@ object OverviewParser {
             },
             topExpenses = emptyList(),
             transactions = emptyList(),
+            pendingConfirmItems = emptyList(),
             pendingReimburseItems = emptyList(),
             isFromCache = true
         )
 
-        val serverIds = existing.transactions.map { it.clientEventId }.toSet()
-        val extraLocals = unsyncedLocals.filter { it.clientEventId !in serverIds }
-        if (extraLocals.isEmpty()) return existing
+        val serverConfirmedIds = existing.transactions.map { it.clientEventId }.toSet()
+        val serverPendingIds = existing.pendingConfirmItems.map { it.clientEventId }.toSet()
+
+        // 仅叠加「已确认」的本机离线记录到正式账本统计；待确认记录单独进入待确认队列
+        val extraConfirmedLocals = unsyncedLocals.filter {
+            it.confirmStatus == ConfirmStatus.CONFIRMED && it.clientEventId !in serverConfirmedIds
+        }
+        val extraPendingLocals = (unsyncedPendingConfirm + unsyncedLocals.filter { it.confirmStatus == ConfirmStatus.PENDING })
+            .distinctBy { it.clientEventId }
+            .filter { it.clientEventId !in serverPendingIds && it.clientEventId !in serverConfirmedIds }
+
+        val mergedPendingConfirm = if (extraPendingLocals.isEmpty()) {
+            existing.pendingConfirmItems
+        } else {
+            val mapped = extraPendingLocals.map { loc ->
+                ServerTransactionItem(
+                    serverId = loc.serverId,
+                    clientEventId = loc.clientEventId,
+                    occurredAt = loc.occurredAt,
+                    amountCents = loc.amountCents,
+                    direction = loc.direction,
+                    channel = loc.channel,
+                    paymentMethod = loc.paymentMethod,
+                    merchant = loc.merchant,
+                    category = loc.category,
+                    purpose = loc.purpose,
+                    purposeSource = loc.purposeSource,
+                    deviceName = loc.deviceName,
+                    owner = loc.owner,
+                    txKind = loc.txKind,
+                    reimburseStatus = loc.reimburseStatus,
+                    reimburseAmountCents = loc.reimburseAmountCents,
+                    reimburseNote = loc.reimburseNote,
+                    isMergedCrossDevice = false,
+                    confirmStatus = ConfirmStatus.PENDING,
+                    isLocalUnsynced = true,
+                    localSyncState = loc.syncState
+                )
+            }
+            (mapped + existing.pendingConfirmItems).sortedByDescending { it.occurredAt }
+        }
+        val mergedPendingCents = mergedPendingConfirm
+            .filter { it.direction == "expense" }
+            .sumOf { it.amountCents }
+
+        if (extraConfirmedLocals.isEmpty() && extraPendingLocals.isEmpty()) return existing
+        if (extraConfirmedLocals.isEmpty()) {
+            return existing.copy(
+                summary = existing.summary.copy(
+                    pendingConfirmCount = mergedPendingConfirm.size,
+                    pendingConfirmCents = mergedPendingCents
+                ),
+                pendingConfirmItems = mergedPendingConfirm,
+                overlaidLocalCount = extraPendingLocals.size
+            )
+        }
+
+        val extraLocals = extraConfirmedLocals
 
         val catMap = existing.byCategory.associate { it.category to (it.amountCents to it.count) }.toMutableMap()
         val dayMap = existing.byDay.associateBy { it.day }.toMutableMap()
@@ -778,7 +956,9 @@ object OverviewParser {
                 totalCount = mergedTxs.size,
                 budgetRemainingCents = budgetRem,
                 budgetRatio = budgetRatio,
-                isOverBudget = budget > 0L && netExp > budget
+                isOverBudget = budget > 0L && netExp > budget,
+                pendingConfirmCount = mergedPendingConfirm.size,
+                pendingConfirmCents = mergedPendingCents
             ),
             custodySummary = existing.custodySummary.copy(
                 balanceCents = custodyBal,
@@ -789,7 +969,8 @@ object OverviewParser {
             byDay = mergedDays,
             topExpenses = top5,
             transactions = mergedTxs,
-            overlaidLocalCount = extraLocals.size
+            pendingConfirmItems = mergedPendingConfirm,
+            overlaidLocalCount = extraLocals.size + extraPendingLocals.size
         )
     }
 
@@ -883,6 +1064,14 @@ data class AuthLoginResult(
     val token: String = "",
     val user: AuthUserInfo? = null,
     val error: String = ""
+)
+
+data class AuthSessionItem(
+    val id: Long,
+    val deviceName: String,
+    val createdAt: Long,
+    val lastUsedAt: Long,
+    val isCurrent: Boolean
 )
 
 data class PickupCodeItem(

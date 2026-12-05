@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,11 +50,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.autoledger.data.AuthLoginResult
 import com.autoledger.data.AuthMeData
+import com.autoledger.data.AuthSessionItem
 import com.autoledger.data.BackendClient
 import com.autoledger.data.Prefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun AccountCard(
@@ -101,6 +106,7 @@ fun AccountSettingsContent(
     var showAuthDialog by remember { mutableStateOf(false) }
     var showChangePwdDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
+    var showSessionsDialog by remember { mutableStateOf(false) }
 
     val avatarChar = currentDisplayName.trim().firstOrNull()?.toString() ?: "高"
     val authModeLabel = when {
@@ -190,6 +196,17 @@ fun AccountSettingsContent(
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text("修改密码", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                }
+            }
+
+            if (prefs.authToken.isNotBlank() || authMe != null) {
+                OutlinedButton(
+                    onClick = { showSessionsDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("已登录设备管理（查看 / 一键下线）", fontSize = 12.sp, maxLines = 1, softWrap = false)
                 }
             }
 
@@ -316,6 +333,13 @@ fun AccountSettingsContent(
                     }
                 }
             }
+        )
+    }
+
+    if (showSessionsDialog) {
+        ActiveSessionsDialog(
+            prefs = prefs,
+            onDismiss = { showSessionsDialog = false }
         )
     }
 }
@@ -622,6 +646,155 @@ private fun EditInviteCodeDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消", maxLines = 1, softWrap = false)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ActiveSessionsDialog(
+    prefs: Prefs,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sem = LocalLedgerColors.current
+
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var sessions by remember { mutableStateOf<List<AuthSessionItem>>(emptyList()) }
+    var errorMsg by remember { mutableStateOf("") }
+
+    fun reload() {
+        loading = true
+        errorMsg = ""
+        scope.launch(Dispatchers.IO) {
+            val (items, err) = BackendClient(prefs).fetchAuthSessions()
+            withContext(Dispatchers.Main) {
+                loading = false
+                if (items != null) {
+                    sessions = items
+                } else {
+                    errorMsg = err ?: "获取设备列表失败"
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.CHINA) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("已登录设备会话", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    loading -> Text("正在加载在线设备...", fontSize = 12.sp, color = sem.textMuted)
+                    errorMsg.isNotBlank() -> Text(errorMsg, fontSize = 12.sp, color = sem.dangerText)
+                    sessions.isEmpty() -> Text("当前无账号登录会话记录（或正在使用旧全局密钥直连）", fontSize = 12.sp, color = sem.textMuted)
+                    else -> {
+                        sessions.forEach { s ->
+                            val lastSeen = if (s.lastUsedAt > 0L) fmt.format(Date(s.lastUsedAt)) else "未知"
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(sem.cardBg)
+                                    .border(0.75.dp, sem.border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = s.deviceName.ifBlank { "未命名设备" },
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = sem.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (s.isCurrent) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(sem.selectedBg)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text("本机", fontSize = 9.sp, color = sem.accent, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "最近活跃：$lastSeen",
+                                        fontSize = 11.sp,
+                                        color = sem.textMuted
+                                    )
+                                }
+                                if (!s.isCurrent) {
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            busy = true
+                                            scope.launch(Dispatchers.IO) {
+                                                val (ok, msg) = BackendClient(prefs).revokeAuthSession(s.id)
+                                                withContext(Dispatchers.Main) {
+                                                    busy = false
+                                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                    if (ok) reload()
+                                                }
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("下线", fontSize = 12.sp, color = sem.dangerText)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (sessions.any { !it.isCurrent }) {
+                Button(
+                    enabled = !busy && !loading,
+                    onClick = {
+                        busy = true
+                        scope.launch(Dispatchers.IO) {
+                            val (count, err) = BackendClient(prefs).revokeOtherSessions()
+                            withContext(Dispatchers.Main) {
+                                busy = false
+                                if (count != null) {
+                                    Toast.makeText(context, "已下线其他 $count 台设备", Toast.LENGTH_SHORT).show()
+                                    reload()
+                                } else {
+                                    Toast.makeText(context, err ?: "操作失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (busy) "处理中..." else "下线其他全部设备", maxLines = 1, softWrap = false)
+                }
+            } else {
+                Button(onClick = onDismiss) {
+                    Text("关闭", maxLines = 1, softWrap = false)
+                }
+            }
+        },
+        dismissButton = {
+            if (sessions.any { !it.isCurrent }) {
+                TextButton(enabled = !busy, onClick = onDismiss) {
+                    Text("关闭", maxLines = 1, softWrap = false)
+                }
             }
         }
     )

@@ -8,7 +8,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,13 +34,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autoledger.data.MonthlyOverviewData
+import com.autoledger.data.MultiMonthTrendData
 import com.autoledger.data.OverviewParser
 import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.PlannedExpenseItem
@@ -92,6 +100,15 @@ fun MonthlyHomeTab(
     onQuickDepositCustody: () -> Unit,
     onGoToSubscriptions: () -> Unit,
     onClickTransaction: (ServerTransactionItem) -> Unit,
+    onConfirmPendingTx: (ServerTransactionItem) -> Unit = {},
+    onDismissPendingTx: (ServerTransactionItem) -> Unit = {},
+    onConfirmAllPending: () -> Unit = {},
+    onOpenGlobalSearch: () -> Unit = {},
+    multiMonthTrend: MultiMonthTrendData? = null,
+    multiMonthMonths: Int = 6,
+    isLoadingMultiMonth: Boolean = false,
+    onChangeMultiMonthWindow: (Int) -> Unit = {},
+    onJumpToYm: (String) -> Unit = {},
     onTogglePickupPicked: (PickupCodeItem, Boolean) -> Unit,
     onAddPickupCode: () -> Unit,
     onClickPickupDetail: (PickupCodeItem) -> Unit,
@@ -100,6 +117,8 @@ fun MonthlyHomeTab(
     val sem = LocalLedgerColors.current
     var homeView by remember { mutableIntStateOf(0) } // 0=账单明细, 1=分类与趋势, 2=大类预算
     var selectedCategory by remember(selectedYm, selectedOwner) { mutableStateOf<String?>(null) }
+    var detailTypeFilter by remember(selectedYm, selectedOwner) { mutableStateOf("all") } // all | expense | income | reimburse
+    var detailSortByAmount by remember(selectedYm, selectedOwner) { mutableStateOf(false) }
     var chartSubTab by remember { mutableIntStateOf(0) } // 0=每日趋势, 1=大额 Top 5
     var selectedChartDay by remember(selectedYm, selectedOwner) { mutableStateOf<Int?>(null) }
     var prechargeExpanded by remember { mutableStateOf(false) }
@@ -110,16 +129,31 @@ fun MonthlyHomeTab(
     val plannedList = overview?.plannedExpenses.orEmpty()
     val budgetGroups = overview?.budgetGroups.orEmpty()
     val allTxs = overview?.transactions.orEmpty()
+    val pendingConfirmItems = overview?.pendingConfirmItems.orEmpty()
 
-    val filteredTxs = remember(allTxs, selectedCategory, selectedChartDay) {
+    val filteredTxs = remember(allTxs, selectedCategory, selectedChartDay, detailTypeFilter) {
         allTxs.filter { tx ->
             val catOk = selectedCategory == null || tx.category == selectedCategory
             val dayOk = if (selectedChartDay == null) true else {
                 val cal = Calendar.getInstance().apply { timeInMillis = tx.occurredAt }
                 cal.get(Calendar.DAY_OF_MONTH) == selectedChartDay
             }
-            catOk && dayOk
+            val typeOk = when (detailTypeFilter) {
+                "expense" -> tx.txKind == "normal" && tx.direction == "expense"
+                "income" -> tx.txKind == "custody_deposit" || tx.direction == "income"
+                "reimburse" -> tx.reimburseStatus == "pending" || tx.reimburseStatus == "settled"
+                else -> true
+            }
+            catOk && dayOk && typeOk
         }
+    }
+
+    val amountSortedTxs = remember(filteredTxs, detailSortByAmount) {
+        if (!detailSortByAmount) emptyList()
+        else filteredTxs.sortedWith(
+            compareByDescending<ServerTransactionItem> { it.amountCents }
+                .thenByDescending { it.occurredAt }
+        )
     }
 
     val groupedTxs = remember(filteredTxs) {
@@ -159,6 +193,7 @@ fun MonthlyHomeTab(
     val scope = rememberCoroutineScope()
     val showStatusLine = isLoading || overview?.isFromCache == true || (overview?.overlaidLocalCount ?: 0) > 0 || !errorHint.isNullOrBlank()
     val hasUnpickedPickup = remember(pickupCodes) { pickupCodes.any { !it.isPicked } }
+    val hasPendingConfirm = pendingConfirmItems.isNotEmpty()
 
     PullToRefreshBox(
         isRefreshing = isLoading,
@@ -176,12 +211,13 @@ fun MonthlyHomeTab(
             ) {
                 // 0~2. 首屏全屏仪表盘（大呼吸感留白）：顶部多条通知紧凑堆叠，本月支出与待扣预付舒展占满首屏
                 item(key = "home_first_screen") {
+                    val topBannerCount = (if (showStatusLine) 1 else 0) + (if (hasUnpickedPickup) 1 else 0) + (if (hasPendingConfirm) 1 else 0)
                     val topToHeroGap = when {
-                        showStatusLine && hasUnpickedPickup -> 24.dp
-                        showStatusLine || hasUnpickedPickup -> 30.dp
+                        topBannerCount >= 2 -> 22.dp
+                        topBannerCount == 1 -> 28.dp
                         else -> 38.dp
                     }
-                    val heroToCardGap = if (showStatusLine && hasUnpickedPickup) 28.dp else 38.dp
+                    val heroToCardGap = if (topBannerCount >= 2) 26.dp else 38.dp
 
                     Column(
                         modifier = Modifier
@@ -191,7 +227,7 @@ fun MonthlyHomeTab(
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            // 顶部通知区（同步消息与快递取件码紧邻排列，无需额外空行）
+                            // 顶部通知区（同步消息、云端待确认入账、快递取件码紧邻排列）
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -201,10 +237,10 @@ fun MonthlyHomeTab(
                                         isLoading -> "正在同步最新月账单..."
                                         overview?.isFromCache == true -> buildString {
                                             append("离线缓存")
-                                            if (overview.overlaidLocalCount > 0) append(" · 含本机新记 ${overview.overlaidLocalCount} 笔")
+                                            if (overview.overlaidLocalCount > 0) append(" · 含本机待传 ${overview.overlaidLocalCount} 笔")
                                             if (!errorHint.isNullOrBlank()) append(" · 联网自动刷新")
                                         }
-                                        (overview?.overlaidLocalCount ?: 0) > 0 -> "本机待同步 ${overview!!.overlaidLocalCount} 笔"
+                                        (overview?.overlaidLocalCount ?: 0) > 0 -> "本机待联网上传 ${overview!!.overlaidLocalCount} 笔"
                                         else -> errorHint.orEmpty()
                                     }
                                     Row(
@@ -225,6 +261,16 @@ fun MonthlyHomeTab(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+
+                                PulseExpandableContent(visible = hasPendingConfirm) {
+                                    HomePendingConfirmCard(
+                                        items = pendingConfirmItems,
+                                        onConfirm = onConfirmPendingTx,
+                                        onEdit = onClickTransaction,
+                                        onDismiss = onDismissPendingTx,
+                                        onConfirmAll = onConfirmAllPending
+                                    )
                                 }
 
                                 HomePickupCodesCard(
@@ -701,7 +747,7 @@ fun MonthlyHomeTab(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "上滑查看账单明细（${filteredTxs.size} 笔）· 分类与预算",
+                                    text = "上滑查看账单明细（${allTxs.size} 笔）· 分类与预算",
                                     style = PulseType.label,
                                     color = sem.textMuted,
                                     maxLines = 1,
@@ -767,10 +813,115 @@ fun MonthlyHomeTab(
             }
         }
 
-        // 4. 按当前页内视图展示内容（含视口托底防切 Tab 跳变 + 趋势/Top5 方向滑切）
+        // 4. 按当前页内视图展示内容（含视口托底防切 Tab 跳变 + 趋势/Top5/多月方向滑切）
         when (homeView) {
             0 -> {
-                if (groupedTxs.isEmpty()) {
+                // 跨月全局搜索入口条（克制单行细描边，点击即刻检索全历史云端账单）
+                item(key = "home_global_search_bar") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(sem.cardBg)
+                            .border(BorderStroke(0.75.dp, sem.border), RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenGlobalSearch)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "全局搜索账单",
+                            tint = sem.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "搜索跨月全部账单（商户 / 目的 / 渠道）",
+                            style = PulseType.meta,
+                            color = sem.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                // 快捷筛选与排序单行条（全部 / 支出 / 收入 / 报销 + 按时间 / 按金额切换）
+                item(key = "home_detail_filter_bar") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(
+                                "all" to "全部",
+                                "expense" to "支出",
+                                "income" to "收入",
+                                "reimburse" to "报销"
+                            ).forEach { (key, label) ->
+                                val active = detailTypeFilter == key
+                                val shape = RoundedCornerShape(9.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .clip(shape)
+                                        .background(if (active) sem.selectedBg else sem.cardBg)
+                                        .border(
+                                            BorderStroke(
+                                                0.75.dp,
+                                                if (active) sem.accent.copy(alpha = 0.35f) else sem.border
+                                            ),
+                                            shape
+                                        )
+                                        .clickable { detailTypeFilter = key }
+                                        .padding(horizontal = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = PulseType.caption,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) sem.onAccentContainer else sem.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+
+                        val sortShape = RoundedCornerShape(9.dp)
+                        Box(
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(sortShape)
+                                .background(if (detailSortByAmount) sem.selectedBg else sem.cardBg)
+                                .border(
+                                    BorderStroke(
+                                        0.75.dp,
+                                        if (detailSortByAmount) sem.accent.copy(alpha = 0.35f) else sem.border
+                                    ),
+                                    sortShape
+                                )
+                                .clickable { detailSortByAmount = !detailSortByAmount }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (detailSortByAmount) "按金额 ▾" else "按时间 ▾",
+                                style = PulseType.caption,
+                                fontWeight = if (detailSortByAmount) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (detailSortByAmount) sem.onAccentContainer else sem.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                if (filteredTxs.isEmpty()) {
                     item(key = "empty_txs") {
                         Box(
                             modifier = Modifier
@@ -788,6 +939,42 @@ fun MonthlyHomeTab(
                                     Text("当前条件下暂无账单记录", style = PulseType.meta, color = sem.textMuted)
                                 }
                             }
+                        }
+                    }
+                } else if (detailSortByAmount) {
+                    item(key = "amount_sorted_txs") {
+                        val totalFilteredCents = amountSortedTxs.sumOf { it.amountCents }
+                        Column(
+                            modifier = Modifier.animateItem(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "按金额从高到低 · ${amountSortedTxs.size} 笔",
+                                    style = PulseType.label,
+                                    color = sem.textMuted
+                                )
+                                Text(
+                                    text = "合计 ${displayMoneyYuan(totalFilteredCents)}",
+                                    style = PulseType.label,
+                                    color = sem.textMuted,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            TransactionGroupCard(
+                                transactions = amountSortedTxs,
+                                onClickTransaction = onClickTransaction
+                            )
+                        }
+                    }
+                    if (amountSortedTxs.size <= 5) {
+                        item(key = "home_tx_floor_amt") {
+                            Spacer(Modifier.height((viewportHeight - 300.dp).coerceAtLeast(0.dp)))
                         }
                     }
                 } else {
@@ -890,12 +1077,18 @@ fun MonthlyHomeTab(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = if (chartSubTab == 0) "每日消费趋势" else "大额消费 Top 5",
+                                                text = when (chartSubTab) {
+                                                    0 -> "每日消费趋势"
+                                                    1 -> "大额消费 Top 5"
+                                                    else -> "多月趋势复盘"
+                                                },
                                                 style = PulseType.titleSmall,
-                                                color = sem.textPrimary
+                                                color = sem.textPrimary,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                             PulseSegmentedToggle(
-                                                options = listOf("每日", "Top 5"),
+                                                options = listOf("每日", "Top 5", "多月"),
                                                 selected = chartSubTab,
                                                 onSelect = { chartSubTab = it }
                                             )
@@ -908,73 +1101,89 @@ fun MonthlyHomeTab(
                                             },
                                             label = "home_trend_top5_switch"
                                         ) { sub ->
-                                            if (sub == 0) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                    if (selectedChartDay != null) {
-                                                        Text(
-                                                            text = "点击查看 ${selectedChartDay} 日明细 >",
-                                                            style = PulseType.tab,
-                                                            color = sem.accent,
-                                                            modifier = Modifier.clickable { homeView = 0 }
+                                            when (sub) {
+                                                0 -> {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                        if (selectedChartDay != null) {
+                                                            Text(
+                                                                text = "点击查看 ${selectedChartDay} 日明细 >",
+                                                                style = PulseType.tab,
+                                                                color = sem.accent,
+                                                                modifier = Modifier.clickable { homeView = 0 }
+                                                            )
+                                                        }
+                                                        DailyBarChart(
+                                                            days = overview?.byDay.orEmpty(),
+                                                            selectedDay = selectedChartDay,
+                                                            onSelectDay = { d -> selectedChartDay = if (selectedChartDay == d) null else d }
                                                         )
                                                     }
-                                                    DailyBarChart(
-                                                        days = overview?.byDay.orEmpty(),
-                                                        selectedDay = selectedChartDay,
-                                                        onSelectDay = { d -> selectedChartDay = if (selectedChartDay == d) null else d }
-                                                    )
                                                 }
-                                            } else {
-                                                val top5 = overview?.topExpenses.orEmpty()
-                                                val leader = top5.firstOrNull()?.effectiveExpenseCents()?.coerceAtLeast(1L) ?: 1L
-                                                if (top5.isEmpty()) {
-                                                    Text("当月暂无消费排行", style = PulseType.meta, color = sem.textMuted)
-                                                } else {
-                                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                                        top5.forEach { item ->
-                                                            val eff = item.effectiveExpenseCents()
-                                                            val frac = (eff.toFloat() / leader.toFloat()).coerceIn(0.05f, 1f)
-                                                            Column(
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .clickable { onClickTransaction(item) },
-                                                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                                                            ) {
-                                                                Row(
-                                                                    modifier = Modifier.fillMaxWidth(),
-                                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                                    verticalAlignment = Alignment.CenterVertically
-                                                                ) {
-                                                                    Text(
-                                                                        text = "${item.purpose.ifBlank { item.merchant.ifBlank { item.category } }} · ${item.category}",
-                                                                        style = PulseType.body,
-                                                                        fontWeight = FontWeight.Medium,
-                                                                        color = sem.textPrimary,
-                                                                        maxLines = 1,
-                                                                        overflow = TextOverflow.Ellipsis,
-                                                                        modifier = Modifier.weight(1f)
-                                                                    )
-                                                                    Spacer(Modifier.width(8.dp))
-                                                                    PulseAmountText(cents = eff, style = PulseType.rowAmount)
-                                                                }
-                                                                Box(
+                                                1 -> {
+                                                    val top5 = overview?.topExpenses.orEmpty()
+                                                    val leader = top5.firstOrNull()?.effectiveExpenseCents()?.coerceAtLeast(1L) ?: 1L
+                                                    if (top5.isEmpty()) {
+                                                        Text("当月暂无消费排行", style = PulseType.meta, color = sem.textMuted)
+                                                    } else {
+                                                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                            top5.forEach { item ->
+                                                                val eff = item.effectiveExpenseCents()
+                                                                val frac = (eff.toFloat() / leader.toFloat()).coerceIn(0.05f, 1f)
+                                                                Column(
                                                                     modifier = Modifier
                                                                         .fillMaxWidth()
-                                                                        .height(6.dp)
-                                                                        .clip(CircleShape)
-                                                                        .background(sem.subCardBg)
+                                                                        .clickable { onClickTransaction(item) },
+                                                                    verticalArrangement = Arrangement.spacedBy(5.dp)
                                                                 ) {
+                                                                    Row(
+                                                                        modifier = Modifier.fillMaxWidth(),
+                                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                                        verticalAlignment = Alignment.CenterVertically
+                                                                    ) {
+                                                                        Text(
+                                                                            text = "${item.purpose.ifBlank { item.merchant.ifBlank { item.category } }} · ${item.category}",
+                                                                            style = PulseType.body,
+                                                                            fontWeight = FontWeight.Medium,
+                                                                            color = sem.textPrimary,
+                                                                            maxLines = 1,
+                                                                            overflow = TextOverflow.Ellipsis,
+                                                                            modifier = Modifier.weight(1f)
+                                                                        )
+                                                                        Spacer(Modifier.width(8.dp))
+                                                                        PulseAmountText(cents = eff, style = PulseType.rowAmount)
+                                                                    }
                                                                     Box(
                                                                         modifier = Modifier
-                                                                            .fillMaxWidth(frac)
+                                                                            .fillMaxWidth()
                                                                             .height(6.dp)
                                                                             .clip(CircleShape)
-                                                                            .background(categoryDotColor(item.category, sem.isDark))
-                                                                    )
+                                                                            .background(sem.subCardBg)
+                                                                    ) {
+                                                                        Box(
+                                                                            modifier = Modifier
+                                                                                .fillMaxWidth(frac)
+                                                                                .height(6.dp)
+                                                                                .clip(CircleShape)
+                                                                                .background(categoryDotColor(item.category, sem.isDark))
+                                                                        )
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     }
+                                                }
+                                                else -> {
+                                                    MultiMonthTrendSection(
+                                                        trend = multiMonthTrend,
+                                                        monthsWindow = multiMonthMonths,
+                                                        isLoading = isLoadingMultiMonth,
+                                                        selectedYm = selectedYm,
+                                                        onChangeMonthsWindow = onChangeMultiMonthWindow,
+                                                        onJumpToYm = { ym ->
+                                                            onJumpToYm(ym)
+                                                            homeView = 0
+                                                        }
+                                                    )
                                                 }
                                             }
                                         }
@@ -1204,7 +1413,8 @@ fun CompactTransactionRow(
     val amtColor = if (isIncome) sem.successText else sem.textPrimary
 
     val statusHint: Pair<String, Color>? = when {
-        tx.isLocalUnsynced -> (if (tx.localSyncState == SyncState.AWAITING_CONFIRM) "待确认" else "待同步") to sem.warnText
+        tx.isPendingConfirm -> "待确认" to sem.warnText
+        tx.isLocalUnsynced -> "待同步" to sem.warnText
         tx.reimburseStatus == "pending" -> "待报销" to sem.warnText
         tx.reimburseStatus == "settled" -> (if (tx.reimburseAmountCents > 0L) "净 ${displayMoneyYuan(tx.effectiveExpenseCents())}" else "已核销") to sem.successText
         else -> null
@@ -1279,6 +1489,310 @@ fun ServerTransactionCard(
 ) {
     PulseGroupedSurface {
         CompactTransactionRow(tx = tx, onClick = onClick)
+    }
+}
+
+/**
+ * 首页云端「待确认入账」卡片（PulseLedger 细线分组容器 + 苹果阻尼弹簧折叠）：
+ * 捕获的消费已直接上传云端暂存，未计入本月支出与余额，确认完毕后才合并入正式账本。
+ */
+@Composable
+private fun HomePendingConfirmCard(
+    items: List<ServerTransactionItem>,
+    onConfirm: (ServerTransactionItem) -> Unit,
+    onEdit: (ServerTransactionItem) -> Unit,
+    onDismiss: (ServerTransactionItem) -> Unit,
+    onConfirmAll: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    var expanded by remember { mutableStateOf(true) }
+    var showAll by remember { mutableStateOf(false) }
+    val visibleItems = if (showAll || items.size <= 4) items else items.take(4)
+
+    PulseGroupedSurface {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                SeverityGlyph(LedgerSeverity.Watch, glyphSize = 8.dp)
+                Text(
+                    text = "待确认入账",
+                    style = PulseType.rowTitle,
+                    color = sem.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                PulseStatusPill("${items.size} 笔", PulsePillTone.Warn)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (items.size > 1) {
+                    Text(
+                        text = "全部入账",
+                        style = PulseType.tab,
+                        color = sem.accent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onConfirmAll)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+                PulseRotatingChevron(expanded = expanded, tint = sem.textMuted, size = 18.dp)
+            }
+        }
+
+        PulseExpandableContent(visible = expanded) {
+            visibleItems.forEach { tx ->
+                key(tx.serverId ?: tx.clientEventId) {
+                    PulseInsetDivider(start = 16.dp)
+                    SwipeablePendingConfirmItemRow(
+                        tx = tx,
+                        onConfirm = { onConfirm(tx) },
+                        onEdit = { onEdit(tx) },
+                        onDismiss = { onDismiss(tx) }
+                    )
+                }
+            }
+            if (!showAll && items.size > 4) {
+                PulseInsetDivider(start = 16.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAll = true }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "展开其余 ${items.size - 4} 笔待确认",
+                        style = PulseType.label,
+                        color = sem.accent,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 支持右滑确认入账、左滑忽略撤销的待确认行（同时保留点击编辑与直点按钮） */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeablePendingConfirmItemRow(
+    tx: ServerTransactionItem,
+    onConfirm: () -> Unit,
+    onEdit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { target ->
+            when (target) {
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    onConfirm()
+                    true
+                }
+                SwipeToDismissBoxValue.EndToStart -> {
+                    onDismiss()
+                    true
+                }
+                SwipeToDismissBoxValue.Settled -> false
+            }
+        }
+    )
+
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = true,
+        enableDismissFromEndToStart = true,
+        backgroundContent = {
+            val dir = dismissState.dismissDirection
+            val bg = when (dir) {
+                SwipeToDismissBoxValue.StartToEnd -> sem.successBg
+                SwipeToDismissBoxValue.EndToStart -> sem.dangerBg
+                else -> sem.cardBg
+            }
+            val align = if (dir == SwipeToDismissBoxValue.EndToStart) Alignment.CenterEnd else Alignment.CenterStart
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bg)
+                    .padding(horizontal = 20.dp),
+                contentAlignment = align
+            ) {
+                when (dir) {
+                    SwipeToDismissBoxValue.StartToEnd -> Text(
+                        text = "松手确认入账",
+                        style = PulseType.tab,
+                        color = sem.successText,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    SwipeToDismissBoxValue.EndToStart -> Text(
+                        text = "松手忽略撤销",
+                        style = PulseType.tab,
+                        color = sem.dangerText,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    else -> {}
+                }
+            }
+        }
+    ) {
+        Box(modifier = Modifier.background(sem.cardBg)) {
+            PendingConfirmItemRow(
+                tx = tx,
+                onConfirm = onConfirm,
+                onEdit = onEdit,
+                onDismiss = onDismiss
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingConfirmItemRow(
+    tx: ServerTransactionItem,
+    onConfirm: () -> Unit,
+    onEdit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sem = LocalLedgerColors.current
+    val shortTime = remember(tx.occurredAt) { fmtShortDate(tx.occurredAt) }
+    val isDeposit = tx.txKind == "custody_deposit"
+    val isIncome = isDeposit || tx.direction == "income"
+    val signedCents = if (isIncome) tx.amountCents else -tx.amountCents
+    val amtColor = if (isIncome) sem.successText else sem.textPrimary
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onEdit)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PulseCategoryTile(category = tx.category, isIncome = isIncome)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = tx.purpose.ifBlank { tx.merchant.ifBlank { tx.category } },
+                        style = PulseType.rowTitle,
+                        color = sem.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (tx.owner == "custody") {
+                        KindGlyph(LedgerKind.Shared, color = sem.custodyText, glyphSize = 11.dp)
+                    }
+                }
+                Text(
+                    text = buildString {
+                        if (!isIncome) append("${tx.category} · ")
+                        append(tx.paymentMethod.ifBlank { tx.channel })
+                        append(" · ")
+                        append(shortTime)
+                        if (tx.isMergedCrossDevice) append(" · 合并")
+                    },
+                    style = PulseType.meta,
+                    color = sem.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            PulseAmountText(
+                cents = signedCents,
+                style = PulseType.rowAmount,
+                color = amtColor,
+                signed = true
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 44.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (tx.isLocalUnsynced) "待联网上云" else "云端待确认",
+                style = PulseType.caption,
+                color = sem.warnText,
+                maxLines = 1,
+                softWrap = false
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(sem.subCardBg)
+                        .clickable(onClick = onEdit)
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("编辑", style = PulseType.caption, color = sem.textSecondary, maxLines = 1, softWrap = false)
+                }
+                Box(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(sem.dangerBg)
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("忽略", style = PulseType.caption, color = sem.dangerText, maxLines = 1, softWrap = false)
+                }
+                Box(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(sem.selectedBg)
+                        .clickable(onClick = onConfirm)
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "确认入账",
+                        style = PulseType.caption,
+                        fontWeight = FontWeight.SemiBold,
+                        color = sem.onAccentContainer,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
     }
 }
 

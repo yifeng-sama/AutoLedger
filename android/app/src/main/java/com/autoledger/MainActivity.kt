@@ -67,14 +67,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,6 +101,7 @@ import com.autoledger.data.LedgerDbHelper
 import com.autoledger.data.LocalTransaction
 import com.autoledger.data.MonthlyCommitmentSummary
 import com.autoledger.data.MonthlyOverviewData
+import com.autoledger.data.MultiMonthTrendData
 import com.autoledger.data.OtpStatusData
 import com.autoledger.data.OverviewCache
 import com.autoledger.data.OverviewParser
@@ -104,10 +110,14 @@ import com.autoledger.data.PickupCodeItem
 import com.autoledger.data.PlannedExpenseItem
 import com.autoledger.data.Prefs
 import com.autoledger.data.RecurringRuleItem
+import com.autoledger.data.ScheduleBundle
+import com.autoledger.data.ScheduleCache
 import com.autoledger.data.ServerTransactionItem
 import com.autoledger.data.SubscriptionItem
 import com.autoledger.data.SyncState
 import com.autoledger.notification.LedgerNotificationHelper
+import com.autoledger.widget.CourseLedgerWidgetProvider
+import com.autoledger.widget.WidgetConfigActivity
 import com.autoledger.parser.PickupCodeParser
 import com.autoledger.parser.SmartPickupDraft
 import com.autoledger.parser.SmartScreenshotClassifier
@@ -124,8 +134,10 @@ import com.autoledger.ui.AutoLedgerTheme
 import com.autoledger.ui.BudgetAndCustodyDialog
 import com.autoledger.ui.CalendarAndToolsTab
 import com.autoledger.ui.EditTransactionFullDialog
+import com.autoledger.ui.GlobalTransactionSearchDialog
 import com.autoledger.ui.HistoryImportDialog
 import com.autoledger.ui.LedgerIcons
+import com.autoledger.ui.MerchantMemoryManagerDialog
 import com.autoledger.ui.LocalLedgerColors
 import com.autoledger.ui.ManualAddDialog
 import com.autoledger.ui.MonthlyHomeTab
@@ -173,6 +185,7 @@ class MainActivity : ComponentActivity() {
 
     private var incomingSharedImageUris by mutableStateOf<List<Uri>>(emptyList())
     private var requestedTabIndex by mutableStateOf<Int?>(null)
+    private var requestedCalendarSubTabFromIntent by mutableStateOf<Int?>(null)
     private var requestedOpenOtpVault by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -211,6 +224,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeSharedImages = { incomingSharedImageUris = emptyList() },
                     requestedTabIndex = requestedTabIndex,
                     onConsumeRequestedTab = { requestedTabIndex = null },
+                    requestedCalendarSubTabFromIntent = requestedCalendarSubTabFromIntent,
+                    onConsumeRequestedCalendarSubTabFromIntent = { requestedCalendarSubTabFromIntent = null },
                     requestedOpenOtpVault = requestedOpenOtpVault,
                     onConsumeRequestedOtpVault = { requestedOpenOtpVault = false }
                 )
@@ -253,6 +268,9 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(LedgerNotificationHelper.EXTRA_OPEN_OTP_VAULT, false)) {
             requestedOpenOtpVault = true
         }
+        if (intent.hasExtra(LedgerNotificationHelper.EXTRA_OPEN_CALENDAR_SUBTAB)) {
+            requestedCalendarSubTabFromIntent = intent.getIntExtra(LedgerNotificationHelper.EXTRA_OPEN_CALENDAR_SUBTAB, 0).coerceIn(0, 5)
+        }
         if (intent.hasExtra(LedgerNotificationHelper.EXTRA_OPEN_TAB)) {
             requestedTabIndex = intent.getIntExtra(LedgerNotificationHelper.EXTRA_OPEN_TAB, 0).coerceIn(0, 3)
         }
@@ -273,6 +291,8 @@ fun AutoLedgerMainScreen(
     onConsumeSharedImages: () -> Unit,
     requestedTabIndex: Int?,
     onConsumeRequestedTab: () -> Unit,
+    requestedCalendarSubTabFromIntent: Int? = null,
+    onConsumeRequestedCalendarSubTabFromIntent: () -> Unit = {},
     requestedOpenOtpVault: Boolean,
     onConsumeRequestedOtpVault: () -> Unit
 ) {
@@ -280,6 +300,7 @@ fun AutoLedgerMainScreen(
     val sem = LocalLedgerColors.current
     val db = remember { LedgerDbHelper.getInstance(context) }
     val cache = remember { OverviewCache(context) }
+    val scheduleCache = remember { ScheduleCache(context) }
     val backendClient = remember(prefs) { BackendClient(prefs) }
     val scope = rememberCoroutineScope()
 
@@ -317,7 +338,16 @@ fun AutoLedgerMainScreen(
     var smartManualBanner by remember { mutableStateOf<(@Composable () -> Unit)?>(null) }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showMyBalanceDialog by remember { mutableStateOf(false) }
+    var showGlobalSearchDialog by remember { mutableStateOf(false) }
+    var multiMonthMonths by remember { mutableIntStateOf(6) }
+    var multiMonthTrend by remember { mutableStateOf<MultiMonthTrendData?>(null) }
+    var isLoadingMultiMonth by remember { mutableStateOf(false) }
+    var lastResumeRefreshMs by remember { mutableLongStateOf(0L) }
+    var hasPassedInitialResume by remember { mutableStateOf(false) }
     var showHistoryImportDialog by remember { mutableStateOf(false) }
+    var showMerchantMemoryDialog by remember { mutableStateOf(false) }
+    var scheduleBundle by remember { mutableStateOf(scheduleCache.loadBundle(prefs.currentUserId)) }
+    var incomingScheduleImportUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var historyImportInitialUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var historyImportAutoStart by remember { mutableStateOf(false) }
     var historyImportPreOcr by remember { mutableStateOf<Map<Int, List<String>>>(emptyMap()) }
@@ -655,19 +685,58 @@ fun AutoLedgerMainScreen(
         }
     }
 
+    fun isLikelyScheduleOcr(ocrLines: List<String>): Boolean {
+        if (ocrLines.isEmpty()) return false
+        val ocrFull = ocrLines.joinToString("\n")
+        val hasStrongScheduleHints = (ocrFull.contains("课表") ||
+            (Regex("第\\s*\\d{1,2}\\s*周").containsMatchIn(ocrFull) && (ocrFull.contains("周一") || ocrFull.contains("星期一") || ocrFull.contains("节"))) ||
+            ocrFull.contains("教务") ||
+            (ocrFull.contains("考场") && (ocrFull.contains("座位") || ocrFull.contains("考试"))))
+        val hasStrongPaymentHints = ocrFull.contains("支付成功") ||
+            ocrFull.contains("微信支付") ||
+            ocrFull.contains("支付宝") ||
+            ocrFull.contains("账户余额") ||
+            ocrFull.contains("￥") ||
+            ocrFull.contains("¥")
+        return hasStrongScheduleHints && !hasStrongPaymentHints
+    }
+
     LaunchedEffect(incomingSharedImageUris) {
         if (incomingSharedImageUris.isEmpty()) return@LaunchedEffect
         val uris = incomingSharedImageUris
         onConsumeSharedImages()
 
-        // 一次分享 2 张及以上截图：直接视为多图账本批量导入并自动启动识别与去重
+        // 一次分享 2 张及以上截图：快速探测前 2 张 OCR，课表/考试批量进入智能排版，其余进入多图账单批量识别
         if (uris.size >= 2) {
             clearAllSmartResultDialogs()
-            historyImportInitialUris = uris
-            historyImportAutoStart = true
-            historyImportPreOcr = emptyMap()
-            historyImportBanner = null
-            showHistoryImportDialog = true
+            smartScanJob?.cancel()
+            smartScanJob = scope.launch {
+                val probedOcr = mutableMapOf<Int, List<String>>()
+                var looksLikeSchedule = false
+                val probeCount = minOf(2, uris.size)
+                for (i in 0 until probeCount) {
+                    val lines = withTimeoutOrNull(4500L) {
+                        recognizeScreenshotVisualLines(context, uris[i])
+                    }.orEmpty()
+                    if (lines.isNotEmpty()) {
+                        probedOcr[i] = lines
+                        if (isLikelyScheduleOcr(lines)) {
+                            looksLikeSchedule = true
+                        }
+                    }
+                }
+                if (looksLikeSchedule) {
+                    requestedCalendarSubTab = 1
+                    incomingScheduleImportUris = uris.take(12)
+                    pagerState.animateScrollToPage(1)
+                } else {
+                    historyImportInitialUris = uris
+                    historyImportAutoStart = true
+                    historyImportPreOcr = probedOcr
+                    historyImportBanner = null
+                    showHistoryImportDialog = true
+                }
+            }
             return@LaunchedEffect
         }
 
@@ -698,6 +767,20 @@ fun AutoLedgerMainScreen(
                 val ocrLines = withTimeoutOrNull(6000L) {
                     recognizeScreenshotVisualLines(context, uri)
                 }.orEmpty()
+
+                if (isLikelyScheduleOcr(ocrLines)) {
+                    morphTimer.cancel()
+                    completeMorphAndReveal(
+                        scanId = scanId,
+                        doneTitle = "识别到教务课表 / 考试截图",
+                        doneSubtitle = "即将自动排版并导入课表"
+                    ) {
+                        requestedCalendarSubTab = 1
+                        incomingScheduleImportUris = listOf(uri)
+                        scope.launch { pagerState.animateScrollToPage(1) }
+                    }
+                    return@launch
+                }
 
                 if (morphState.id == scanId && morphState.stage == ScreenshotMorphStage.BAR_SCANNING) {
                     morphState = morphState.copy(
@@ -775,6 +858,12 @@ fun AutoLedgerMainScreen(
         onConsumeRequestedTab()
     }
 
+    LaunchedEffect(requestedCalendarSubTabFromIntent) {
+        val sub = requestedCalendarSubTabFromIntent ?: return@LaunchedEffect
+        requestedCalendarSubTab = sub
+        onConsumeRequestedCalendarSubTabFromIntent()
+    }
+
     LaunchedEffect(Unit) {
         OtpArrivalWatcher.ensureRunning(context)
         SmsInboxObserver.ensureRegistered(context)
@@ -799,6 +888,43 @@ fun AutoLedgerMainScreen(
         }
     }
 
+    // 切回前台自动静默刷新（8 秒防抖），发件机刚上云的待确认账单无需手动下拉立刻可见
+    DisposableEffect(context) {
+        val lifecycleOwner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowMs = System.currentTimeMillis()
+                if (!hasPassedInitialResume) {
+                    hasPassedInitialResume = true
+                    lastResumeRefreshMs = nowMs
+                } else if (nowMs - lastResumeRefreshMs >= 8_000L) {
+                    lastResumeRefreshMs = nowMs
+                    refreshTrigger++
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+        }
+    }
+
+    // 多月收支趋势懒加载（近 6 个月 / 近 12 个月）
+    LaunchedEffect(selectedYm, selectedOwner, multiMonthMonths, refreshTrigger) {
+        isLoadingMultiMonth = true
+        val (trend, _) = withContext(Dispatchers.IO) {
+            backendClient.fetchMultiMonthTrend(
+                months = multiMonthMonths,
+                endYm = selectedYm,
+                owner = selectedOwner
+            )
+        }
+        if (trend != null) {
+            multiMonthTrend = trend
+        }
+        isLoadingMultiMonth = false
+    }
+
     // 轻量检查云端是否有新的加密验证码到达（只拉取到达信号，绝不自动拉取/解密密文）
     LaunchedEffect(refreshTrigger, otpRefreshTrigger) {
         withContext(Dispatchers.IO) {
@@ -819,7 +945,8 @@ fun AutoLedgerMainScreen(
         val cachedOverlay = withContext(Dispatchers.IO) {
             val cached = cache.load(selectedYm, selectedOwner, userId = cachedUid)
             val unsynced = db.listUnsyncedForMonth(startMs, endMs, selectedOwner)
-            OverviewParser.overlayLocalUnsynced(cached, selectedYm, selectedOwner, unsynced)
+            val unsyncedPending = db.listAllUnsyncedPendingConfirm()
+            OverviewParser.overlayLocalUnsynced(cached, selectedYm, selectedOwner, unsynced, unsyncedPending)
         }
         overview = cachedOverlay
         pickupCodes = withContext(Dispatchers.IO) { db.listLocalPickupCodes() }
@@ -849,8 +976,15 @@ fun AutoLedgerMainScreen(
                 launch {
                     val (fresh, rawJson, err) = backendClient.fetchMonthlyOverview(selectedYm, selectedOwner)
                     val unsynced = db.listUnsyncedForMonth(startMs, endMs, selectedOwner)
+                    val unsyncedPending = db.listAllUnsyncedPendingConfirm()
                     if (fresh != null && rawJson != null) {
-                        val merged = OverviewParser.overlayLocalUnsynced(fresh, selectedYm, selectedOwner, unsynced)
+                        // 若他机已确认某笔账单，顺手清掉本机可能残留的待确认通知
+                        fresh.transactions.forEach { t ->
+                            if (t.clientEventId.isNotBlank()) {
+                                LedgerNotificationHelper.cancelNotification(context, t.clientEventId)
+                            }
+                        }
+                        val merged = OverviewParser.overlayLocalUnsynced(fresh, selectedYm, selectedOwner, unsynced, unsyncedPending)
                         withContext(Dispatchers.Main) {
                             overview = merged
                             overviewError = null
@@ -918,9 +1052,33 @@ fun AutoLedgerMainScreen(
                         withContext(Dispatchers.Main) { plannedExpenses = planned }
                     }
                 }
+
+                launch {
+                    val (sb, _) = backendClient.fetchScheduleBundle()
+                    if (sb != null) {
+                        val activeUid = authDeferred.await()
+                        scheduleCache.saveBundle(activeUid, sb)
+                        withContext(Dispatchers.Main) { scheduleBundle = sb }
+                        CourseLedgerWidgetProvider.updateAllWidgets(context)
+                    }
+                }
             }
         }
         isLoadingOverview = false
+    }
+
+    // 同步当前月净支出、隐私打码状态到 2×2 桌面小组件离线快照并实时刷新桌面视图
+    LaunchedEffect(overview, selectedYm, selectedOwner, hideAmounts, scheduleBundle) {
+        if (selectedYm == OverviewParser.currentYm() && selectedOwner == "me") {
+            overview?.summary?.let { s ->
+                scheduleCache.saveLedgerSnapshot(s.netExpenseCents, hideAmounts)
+            }
+        } else {
+            scheduleCache.saveLedgerSnapshot(scheduleCache.loadLedgerSnapshot().monthNetExpenseCents, hideAmounts)
+        }
+        withContext(Dispatchers.IO) {
+            CourseLedgerWidgetProvider.updateAllWidgets(context)
+        }
     }
 
     LaunchedEffect(commitmentYm, selectedOwner, refreshTrigger) {
@@ -953,12 +1111,12 @@ fun AutoLedgerMainScreen(
     var showOwnerDropdown by remember { mutableStateOf(false) }
     val triggerManualRefresh = {
         if (pendingCount > 0) {
-            SyncWorker.enqueueNow(context, forceAllAwaiting = true)
+            SyncWorker.enqueueNow(context)
         }
         refreshTrigger++
         Toast.makeText(
             context,
-            if (pendingCount > 0) "已触发上传并刷新账单" else "正在刷新最新账单",
+            if (pendingCount > 0) "已触发补传并刷新账单" else "正在刷新最新账单",
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -1492,16 +1650,123 @@ fun AutoLedgerMainScreen(
                         onOpenBudgetDialog = { showBudgetDialog = true },
                         onOpenMyBalanceDialog = { showMyBalanceDialog = true },
                         onOpenBudgetPlanner = {
-                            requestedCalendarSubTab = 1
+                            requestedCalendarSubTab = 2
                             scope.launch { pagerState.animateScrollToPage(1) }
                         },
                         onOpenPlannedExpenses = {
-                            requestedCalendarSubTab = 2
+                            requestedCalendarSubTab = 3
                             scope.launch { pagerState.animateScrollToPage(1) }
                         },
                         onQuickDepositCustody = { showManualAddMode = "custody_deposit" },
                         onGoToSubscriptions = { scope.launch { pagerState.animateScrollToPage(2) } },
                         onClickTransaction = { editingTx = it },
+                        onConfirmPendingTx = { pendingTx ->
+                            scope.launch(Dispatchers.IO) {
+                                if (pendingTx.clientEventId.isNotBlank()) {
+                                    LedgerNotificationHelper.cancelNotification(context, pendingTx.clientEventId)
+                                }
+                                val ok = if (pendingTx.serverId != null) {
+                                    val (confirmed, subCal) = BackendClient(prefs).confirmServerTransaction(pendingTx.serverId)
+                                    if (confirmed) {
+                                        if (pendingTx.clientEventId.isNotBlank()) {
+                                            db.markConfirmedFromServer(pendingTx.clientEventId, pendingTx.serverId)
+                                        }
+                                        subCal?.let { calInfo ->
+                                            LedgerNotificationHelper.showSubscriptionCalibratedNotification(
+                                                context = context,
+                                                name = calInfo.name,
+                                                newAmountCents = calInfo.newAmountCents,
+                                                newExpireDate = calInfo.newExpireDate,
+                                                wasEstimated = calInfo.wasEstimated
+                                            )
+                                        }
+                                    }
+                                    confirmed
+                                } else if (pendingTx.clientEventId.isNotBlank()) {
+                                    db.confirmTransaction(pendingTx.clientEventId)
+                                    SyncWorker.syncImmediateOrEnqueue(context, pendingTx.clientEventId)
+                                    true
+                                } else {
+                                    false
+                                }
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已确认并合并入账本" else "确认失败，请检查网络连接",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    refreshTrigger++
+                                }
+                            }
+                        },
+                        onDismissPendingTx = { pendingTx ->
+                            scope.launch(Dispatchers.IO) {
+                                if (pendingTx.clientEventId.isNotBlank()) {
+                                    LedgerNotificationHelper.cancelNotification(context, pendingTx.clientEventId)
+                                }
+                                val ok = if (pendingTx.serverId != null) {
+                                    val deleted = BackendClient(prefs).deleteServerTransaction(pendingTx.serverId)
+                                    if (pendingTx.clientEventId.isNotBlank()) {
+                                        db.markDeleted(pendingTx.clientEventId, serverAlreadyDeleted = deleted)
+                                    }
+                                    deleted
+                                } else if (pendingTx.clientEventId.isNotBlank()) {
+                                    db.markDeleted(pendingTx.clientEventId)
+                                    SyncWorker.syncImmediateOrEnqueue(context, pendingTx.clientEventId)
+                                    true
+                                } else {
+                                    false
+                                }
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已忽略并撤销该笔待确认账单" else "已在本机撤销，联网后同步删除",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    refreshTrigger++
+                                }
+                            }
+                        },
+                        onConfirmAllPending = {
+                            scope.launch(Dispatchers.IO) {
+                                val currentItems = overview?.pendingConfirmItems.orEmpty()
+                                currentItems.forEach { item ->
+                                    if (item.clientEventId.isNotBlank()) {
+                                        LedgerNotificationHelper.cancelNotification(context, item.clientEventId)
+                                    }
+                                }
+                                val (batchOk, confirmedCount) = BackendClient(prefs).confirmBatchTransactions()
+                                val localPending = db.listAllUnsyncedPendingConfirm()
+                                var localConfirmed = 0
+                                localPending.forEach { loc ->
+                                    db.confirmTransaction(loc.clientEventId)
+                                    SyncWorker.syncImmediateOrEnqueue(context, loc.clientEventId)
+                                    localConfirmed++
+                                }
+                                if (batchOk) {
+                                    currentItems.forEach { item ->
+                                        if (item.serverId != null && item.clientEventId.isNotBlank()) {
+                                            db.markConfirmedFromServer(item.clientEventId, item.serverId)
+                                        }
+                                    }
+                                }
+                                val totalMerged = confirmedCount + localConfirmed
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        context,
+                                        if (batchOk || localConfirmed > 0) "已将 $totalMerged 笔账单合并入账本" else "批量确认失败，请检查网络",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    refreshTrigger++
+                                }
+                            }
+                        },
+                        onOpenGlobalSearch = { showGlobalSearchDialog = true },
+                        multiMonthTrend = multiMonthTrend,
+                        multiMonthMonths = multiMonthMonths,
+                        isLoadingMultiMonth = isLoadingMultiMonth,
+                        onChangeMultiMonthWindow = { multiMonthMonths = it },
+                        onJumpToYm = { targetYm -> selectedYm = targetYm },
                         onTogglePickupPicked = { item, nextPicked ->
                             val now = System.currentTimeMillis()
                             // 1. 乐观更新首页状态，点完立刻响应零卡顿
@@ -1572,6 +1837,14 @@ fun AutoLedgerMainScreen(
                         budgetPlan = budgetPlan,
                         budgetPlanYm = budgetPlanYm,
                         plannedExpenses = plannedExpenses,
+                        scheduleBundle = scheduleBundle,
+                        prefs = prefs,
+                        onScheduleChanged = { refreshTrigger++ },
+                        onOpenWidgetConfig = {
+                            context.startActivity(Intent(context, WidgetConfigActivity::class.java))
+                        },
+                        incomingScheduleImportUris = incomingScheduleImportUris,
+                        onConsumeIncomingScheduleImportUris = { incomingScheduleImportUris = emptyList() },
                         requestedSubTab = requestedCalendarSubTab,
                         onConsumeRequestedSubTab = { requestedCalendarSubTab = null },
                         onShiftMonth = { delta -> selectedYm = OverviewParser.shiftYm(selectedYm, delta) },
@@ -1676,6 +1949,22 @@ fun AutoLedgerMainScreen(
                                 }
                             }
                         },
+                        onSettleReimburseBatch = { txIds ->
+                            scope.launch(Dispatchers.IO) {
+                                val (ok, count, totalCents) = BackendClient(prefs).settleReimburseBatch(txIds)
+                                withContext(Dispatchers.Main) {
+                                    val msg = if (ok && count > 0) {
+                                        "已批量核销 $count 笔（共 ¥${fmtCents(totalCents)}）"
+                                    } else if (ok) {
+                                        "没有需要核销的待报销账单"
+                                    } else {
+                                        "批量核销失败（请检查服务器连接）"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    if (ok && count > 0) refreshTrigger++
+                                }
+                            }
+                        },
                         onAddRecurring = { name, cents, day, cat, owner ->
                             scope.launch(Dispatchers.IO) {
                                 val ok = BackendClient(prefs).createRecurringRule(name, cents, day, cat, owner)
@@ -1718,6 +2007,9 @@ fun AutoLedgerMainScreen(
                                     if (ok) refreshTrigger++
                                 }
                             }
+                        },
+                        onGoToSubscriptions = {
+                            scope.launch { pagerState.animateScrollToPage(2) }
                         }
                     )
 
@@ -2184,6 +2476,7 @@ fun AutoLedgerMainScreen(
                             commitmentSummary = null
                             plannedExpenses = emptyList()
                             budgetPlan = null
+                            scheduleBundle = scheduleCache.loadBundle(u.id)
                             refreshTrigger++
                             Toast.makeText(
                                 context,
@@ -2205,6 +2498,7 @@ fun AutoLedgerMainScreen(
                         onRefreshOtpStatus = { otpRefreshTrigger++ },
                         onOpenBudgetDialog = { showBudgetDialog = true },
                         onOpenHistoryImport = { showHistoryImportDialog = true },
+                        onOpenMerchantMemories = { showMerchantMemoryDialog = true },
                         onOpenUpdateDialog = { upd ->
                             availableUpdate = upd
                             showUpdateDialog = true
@@ -2321,17 +2615,27 @@ fun AutoLedgerMainScreen(
                 editingTx = null
                 scope.launch(Dispatchers.IO) {
                     if (tx.clientEventId.isNotBlank()) {
-                        db.markDeleted(tx.clientEventId)
                         LedgerNotificationHelper.cancelNotification(context, tx.clientEventId)
                     }
                     val ok = if (tx.serverId != null) {
-                        BackendClient(prefs).deleteServerTransaction(tx.serverId)
+                        val deleted = BackendClient(prefs).deleteServerTransaction(tx.serverId)
+                        if (tx.clientEventId.isNotBlank()) {
+                            db.markDeleted(tx.clientEventId, serverAlreadyDeleted = deleted)
+                        }
+                        deleted
                     } else {
-                        SyncWorker.enqueueNow(context)
+                        if (tx.clientEventId.isNotBlank()) {
+                            db.markDeleted(tx.clientEventId)
+                            SyncWorker.syncImmediateOrEnqueue(context, tx.clientEventId)
+                        }
                         true
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, if (ok) "已删除账单" else "本地已删除，联网后同步", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (ok) (if (tx.isPendingConfirm) "已忽略并撤销" else "已删除账单") else "本地已删除，联网后同步",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         refreshTrigger++
                     }
                 }
@@ -2348,40 +2652,100 @@ fun AutoLedgerMainScreen(
                     }
                 }
             } else null,
-            onSave = { purpose, cat, owner, reimbStatus, reimbCents, reimbNote ->
+            onSave = { patch ->
                 editingTx = null
                 scope.launch(Dispatchers.IO) {
                     if (tx.clientEventId.isNotBlank()) {
                         db.updatePurposeByUser(
                             clientEventId = tx.clientEventId,
-                            newPurpose = purpose,
-                            newCategory = cat,
-                            newOwner = owner,
-                            newReimburseStatus = reimbStatus,
-                            newReimburseAmountCents = reimbCents
+                            newPurpose = patch.purpose,
+                            newCategory = patch.category,
+                            newOwner = patch.owner,
+                            newReimburseStatus = patch.reimburseStatus,
+                            newReimburseAmountCents = patch.reimburseAmountCents,
+                            newAmountCents = patch.amountCents,
+                            newMerchant = patch.merchant,
+                            newOccurredAt = patch.occurredAt
                         )
                         LedgerNotificationHelper.cancelNotification(context, tx.clientEventId)
                     }
                     val ok = if (tx.serverId != null) {
-                        BackendClient(prefs).updateServerTransaction(
-                            txId = tx.serverId,
-                            purpose = purpose,
-                            category = cat,
-                            owner = owner,
-                            reimburseStatus = reimbStatus,
-                            reimburseAmountCents = reimbCents,
-                            reimburseNote = reimbNote
-                        )
+                        if (tx.isPendingConfirm) {
+                            val (confirmed, subCal) = BackendClient(prefs).confirmServerTransaction(
+                                txId = tx.serverId,
+                                purpose = patch.purpose,
+                                category = patch.category,
+                                owner = patch.owner,
+                                reimburseStatus = patch.reimburseStatus,
+                                reimburseAmountCents = patch.reimburseAmountCents,
+                                reimburseNote = patch.reimburseNote,
+                                amountCents = patch.amountCents,
+                                merchant = patch.merchant,
+                                occurredAt = patch.occurredAt
+                            )
+                            if (confirmed) {
+                                if (tx.clientEventId.isNotBlank()) {
+                                    db.markConfirmedFromServer(tx.clientEventId, tx.serverId)
+                                }
+                                subCal?.let { calInfo ->
+                                    LedgerNotificationHelper.showSubscriptionCalibratedNotification(
+                                        context = context,
+                                        name = calInfo.name,
+                                        newAmountCents = calInfo.newAmountCents,
+                                        newExpireDate = calInfo.newExpireDate,
+                                        wasEstimated = calInfo.wasEstimated
+                                    )
+                                }
+                            }
+                            confirmed
+                        } else {
+                            BackendClient(prefs).updateServerTransaction(
+                                txId = tx.serverId,
+                                purpose = patch.purpose,
+                                category = patch.category,
+                                owner = patch.owner,
+                                reimburseStatus = patch.reimburseStatus,
+                                reimburseAmountCents = patch.reimburseAmountCents,
+                                reimburseNote = patch.reimburseNote,
+                                amountCents = patch.amountCents,
+                                merchant = patch.merchant,
+                                occurredAt = patch.occurredAt
+                            )
+                        }
                     } else {
                         SyncWorker.syncImmediateOrEnqueue(context, tx.clientEventId)
                         true
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, if (ok) "已保存更新" else "已保存本地，联网后同步", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (ok) (if (tx.isPendingConfirm) "已确认并合并入账本" else "已保存更新") else "已保存本地，联网后同步",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         refreshTrigger++
                     }
                 }
             }
+        )
+    }
+
+    if (showGlobalSearchDialog) {
+        GlobalTransactionSearchDialog(
+            prefs = prefs,
+            defaultOwner = selectedOwner,
+            custodyName = overview?.custodySummary?.name ?: "亲属卡/代管",
+            onDismiss = { showGlobalSearchDialog = false },
+            onSelectTransaction = { hit ->
+                showGlobalSearchDialog = false
+                editingTx = hit
+            }
+        )
+    }
+
+    if (showMerchantMemoryDialog) {
+        MerchantMemoryManagerDialog(
+            prefs = prefs,
+            onDismiss = { showMerchantMemoryDialog = false }
         )
     }
 

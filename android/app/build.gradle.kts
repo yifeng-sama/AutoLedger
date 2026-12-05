@@ -14,8 +14,8 @@ android {
         applicationId = "cn.personal.autoledger"
         minSdk = 29
         targetSdk = 36
-        versionCode = 45
-        versionName = "2.2.11"
+        versionCode = 59
+        versionName = "2.2.25"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -90,6 +90,7 @@ dependencies {
 
     // 网络与离线补传队列
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
