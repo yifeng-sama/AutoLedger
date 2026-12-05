@@ -6,9 +6,16 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from .auth import generate_session_token, hash_password
+from .db_crypto import (
+    atomic_write_vault,
+    decrypt_db_bytes,
+    load_plain_sqlite_bytes,
+    secure_shred_file,
+)
 
 DEFAULT_ADMIN_USERNAME = os.environ.get("DEFAULT_ADMIN_USERNAME", "admin")
 DEFAULT_ADMIN_INITIAL_PASSWORD = os.environ.get("DEFAULT_ADMIN_PASSWORD", "changeme123456")
@@ -37,11 +44,82 @@ DEFAULT_SETTINGS: Dict[str, str] = {
 
 
 class Database:
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        encryption_key: Optional[bytes] = None,
+        flush_delay_seconds: float = 0.0,
+    ) -> None:
         self.db_path = db_path
+        self._encryption_key = encryption_key
+        self.is_encrypted = encryption_key is not None
+        self.vault_path = f"{db_path}.enc"
+        self._flush_delay_seconds = max(0.0, float(flush_delay_seconds))
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        self._conn_depth = 0
+        self._dirty = False
+        self._flush_timer: Optional[threading.Timer] = None
+        self._closed = False
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._lock = threading.RLock()
+        if self.is_encrypted:
+            self._load_or_migrate_vault()
         self._init_schema()
+
+    def _load_or_migrate_vault(self) -> None:
+        assert self._encryption_key is not None
+        mem = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
+        mem.row_factory = sqlite3.Row
+        if os.path.exists(self.vault_path):
+            blob = Path(self.vault_path).read_bytes()
+            raw = decrypt_db_bytes(self._encryption_key, blob)
+            mem.deserialize(raw)
+            self._mem_conn = mem
+            return
+        if os.path.exists(self.db_path):
+            raw = load_plain_sqlite_bytes(self.db_path)
+            mem.deserialize(raw)
+            atomic_write_vault(self.vault_path, self._encryption_key, raw)
+            # 回读校验加密文件完整无损后，彻底粉碎旧明文库及 WAL 日志
+            decrypt_db_bytes(self._encryption_key, Path(self.vault_path).read_bytes())
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                secure_shred_file(f"{self.db_path}{suffix}")
+            self._mem_conn = mem
+            return
+        self._mem_conn = mem
+
+    def _cancel_flush_timer_locked(self) -> None:
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+
+    def flush(self) -> bool:
+        """将待落盘的加密内存库立即序列化并原子写入 .enc 文件。"""
+        with self._lock:
+            self._cancel_flush_timer_locked()
+            if not self.is_encrypted or self._encryption_key is None or self._mem_conn is None:
+                return False
+            if not self._dirty and os.path.exists(self.vault_path):
+                return False
+            self._mem_conn.commit()
+            atomic_write_vault(self.vault_path, self._encryption_key, self._mem_conn.serialize())
+            self._dirty = False
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_flush_timer_locked()
+            if self._mem_conn is not None:
+                try:
+                    self._mem_conn.commit()
+                    if self.is_encrypted and self._encryption_key is not None:
+                        if self._dirty or not os.path.exists(self.vault_path):
+                            atomic_write_vault(self.vault_path, self._encryption_key, self._mem_conn.serialize())
+                            self._dirty = False
+                finally:
+                    self._mem_conn.close()
+                    self._mem_conn = None
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
@@ -53,6 +131,44 @@ class Database:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
+        if self.is_encrypted:
+            with self._lock:
+                assert self._mem_conn is not None
+                is_root = self._conn_depth == 0
+                before_changes = self._mem_conn.total_changes if is_root else 0
+                before_schema = (
+                    int(self._mem_conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if is_root
+                    else 0
+                )
+                self._conn_depth += 1
+                try:
+                    yield self._mem_conn
+                    if is_root:
+                        self._mem_conn.commit()
+                        after_changes = self._mem_conn.total_changes
+                        after_schema = int(self._mem_conn.execute("PRAGMA schema_version").fetchone()[0])
+                        if after_changes != before_changes or after_schema != before_schema or not os.path.exists(self.vault_path):
+                            assert self._encryption_key is not None
+                            if self._flush_delay_seconds <= 0.0 or not os.path.exists(self.vault_path):
+                                self._cancel_flush_timer_locked()
+                                atomic_write_vault(self.vault_path, self._encryption_key, self._mem_conn.serialize())
+                                self._dirty = False
+                            else:
+                                self._dirty = True
+                                if self._flush_timer is None and not self._closed:
+                                    t = threading.Timer(self._flush_delay_seconds, self.flush)
+                                    t.daemon = True
+                                    t.start()
+                                    self._flush_timer = t
+                except Exception:
+                    if is_root:
+                        self._mem_conn.rollback()
+                    raise
+                finally:
+                    self._conn_depth -= 1
+            return
+
         with self._lock:
             conn = self._connect()
             try:
@@ -119,6 +235,7 @@ class Database:
                     reimbursed_at INTEGER,
                     merged_sources TEXT NOT NULL DEFAULT '[]',
                     merged_event_ids TEXT NOT NULL DEFAULT '[]',
+                    confirm_status TEXT NOT NULL DEFAULT 'confirmed',
                     is_deleted INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
@@ -316,6 +433,56 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_import_batches_user
                     ON import_batches(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS schedule_settings (
+                    user_id INTEGER PRIMARY KEY,
+                    term_name TEXT NOT NULL DEFAULT '大二上',
+                    term_start_date TEXT NOT NULL DEFAULT '2026-08-31',
+                    total_weeks INTEGER NOT NULL DEFAULT 20,
+                    time_slots_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS course_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    room TEXT NOT NULL DEFAULT '',
+                    teacher TEXT NOT NULL DEFAULT '',
+                    day_of_week INTEGER NOT NULL,
+                    start_node INTEGER NOT NULL,
+                    step INTEGER NOT NULL DEFAULT 2,
+                    start_week INTEGER NOT NULL DEFAULT 1,
+                    end_week INTEGER NOT NULL DEFAULT 16,
+                    week_type TEXT NOT NULL DEFAULT 'all',
+                    color_hex TEXT NOT NULL DEFAULT '#68D9BA',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_course_items_user_day
+                    ON course_items(user_id, day_of_week, start_node);
+
+                CREATE TABLE IF NOT EXISTS study_memos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 1,
+                    kind TEXT NOT NULL DEFAULT 'exam',
+                    course_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    exam_date TEXT NOT NULL,
+                    start_time TEXT NOT NULL DEFAULT '',
+                    end_time TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    seat TEXT NOT NULL DEFAULT '',
+                    remind_days_before INTEGER NOT NULL DEFAULT 3,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    color_hex TEXT NOT NULL DEFAULT '#68D9BA',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_study_memos_user_date
+                    ON study_memos(user_id, is_done, exam_date);
                 """
             )
 
@@ -363,6 +530,7 @@ class Database:
                 ("reimburse_amount_cents", "INTEGER NOT NULL DEFAULT 0"),
                 ("reimburse_note", "TEXT NOT NULL DEFAULT ''"),
                 ("reimbursed_at", "INTEGER"),
+                ("confirm_status", "TEXT NOT NULL DEFAULT 'confirmed'"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -470,6 +638,9 @@ class Database:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tx_reimburse ON transactions(user_id, is_deleted, reimburse_status)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tx_user_confirm ON transactions(user_id, is_deleted, confirm_status, occurred_at DESC)"
+            )
 
     @staticmethod
     def row_to_user(row: sqlite3.Row) -> Dict[str, Any]:
@@ -505,6 +676,7 @@ class Database:
         d["reimburse_amount_cents"] = int(d.get("reimburse_amount_cents") or 0)
         d["reimburse_amount_yuan"] = round(d["reimburse_amount_cents"] / 100.0, 2)
         d["reimburse_note"] = d.get("reimburse_note") or ""
+        d["confirm_status"] = d.get("confirm_status") or "confirmed"
         d["is_deleted"] = bool(d["is_deleted"])
         try:
             d["merged_sources"] = json.loads(d.get("merged_sources") or "[]")
@@ -636,7 +808,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT u.*,
-                       (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.is_deleted = 0) AS tx_count,
+                       (SELECT COUNT(*) FROM transactions t WHERE t.user_id = u.id AND t.is_deleted = 0 AND t.confirm_status = 'confirmed') AS tx_count,
                        (SELECT COUNT(*) FROM subscriptions s WHERE s.user_id = u.id AND s.enabled = 1) AS sub_count
                 FROM users u
                 ORDER BY u.id ASC
@@ -698,6 +870,52 @@ class Database:
                     "DELETE FROM user_sessions WHERE user_id = ?",
                     (user_id,),
                 )
+            return int(cur.rowcount or 0)
+
+    def list_user_sessions(self, user_id: int, current_token: str = "") -> List[Dict[str, Any]]:
+        """列出指定账号下的活跃设备会话（不返回明文 Token）。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, token, device_name, created_at, last_used_at
+                FROM user_sessions
+                WHERE user_id = ?
+                ORDER BY last_used_at DESC, id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            tok = str(r["token"] or "")
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "device_name": str(r["device_name"] or "") or "未命名设备",
+                    "created_at": int(r["created_at"] or 0),
+                    "last_used_at": int(r["last_used_at"] or 0),
+                    "is_current": bool(current_token and tok == current_token),
+                }
+            )
+        return out
+
+    def revoke_session_by_id(self, user_id: int, session_id: int) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM user_sessions WHERE id = ? AND user_id = ?",
+                (session_id, user_id),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def prune_stale_sessions(self, max_idle_days: int = 90) -> int:
+        cutoff = int(time.time() * 1000) - max(1, int(max_idle_days)) * 86_400_000
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM user_sessions WHERE last_used_at < ?", (cutoff,))
+            return int(cur.rowcount or 0)
+
+    def prune_old_import_batches(self, max_age_days: int = 90) -> int:
+        cutoff = int(time.time() * 1000) - max(1, int(max_age_days)) * 86_400_000
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM import_batches WHERE created_at < ?", (cutoff,))
             return int(cur.rowcount or 0)
 
     def get_settings(self) -> Dict[str, Any]:
@@ -1126,11 +1344,146 @@ class Database:
                 row = conn.execute("SELECT * FROM planned_expenses WHERE id = ?", (item_id,)).fetchone()
             return self.row_to_planned_expense(row) if row else None
 
-    def create_atomic_backup(self, dest_path: str) -> str:
-        """使用 SQLite 在线备份 API 生成完全一致的迁移快照（安全兼容 WAL 模式，不锁死线上记账）。"""
+    # --- 课程表与考试/学习备忘（按用户隔离） ---
+
+    def get_schedule_settings(self, user_id: int = 1) -> Dict[str, Any]:
+        from .schedule_vision import (
+            DEFAULT_TERM_NAME,
+            DEFAULT_TERM_START,
+            DEFAULT_TOTAL_WEEKS,
+            normalize_time_slots,
+        )
+
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM schedule_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        if not row:
+            return {
+                "user_id": user_id,
+                "term_name": DEFAULT_TERM_NAME,
+                "term_start_date": DEFAULT_TERM_START,
+                "total_weeks": DEFAULT_TOTAL_WEEKS,
+                "time_slots": normalize_time_slots(None),
+                "updated_at": 0,
+            }
+        try:
+            raw_slots = json.loads(row["time_slots_json"] or "[]")
+        except Exception:
+            raw_slots = []
+        return {
+            "user_id": int(row["user_id"]),
+            "term_name": (row["term_name"] or DEFAULT_TERM_NAME),
+            "term_start_date": (row["term_start_date"] or DEFAULT_TERM_START),
+            "total_weeks": int(row["total_weeks"] or DEFAULT_TOTAL_WEEKS),
+            "time_slots": normalize_time_slots(raw_slots if isinstance(raw_slots, list) else None),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    def upsert_schedule_settings(
+        self,
+        user_id: int,
+        term_name: Optional[str] = None,
+        term_start_date: Optional[str] = None,
+        total_weeks: Optional[int] = None,
+        time_slots: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        from .schedule_vision import normalize_time_slots
+
+        cur = self.get_schedule_settings(user_id=user_id)
+        next_name = term_name.strip() if (term_name is not None and term_name.strip()) else cur["term_name"]
+        next_start = term_start_date.strip() if term_start_date else cur["term_start_date"]
+        next_weeks = max(1, min(30, int(total_weeks))) if total_weeks is not None else cur["total_weeks"]
+        next_slots = normalize_time_slots(time_slots) if time_slots is not None else cur["time_slots"]
+        now_ms = int(time.time() * 1000)
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO schedule_settings(user_id, term_name, term_start_date, total_weeks, time_slots_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    term_name = excluded.term_name,
+                    term_start_date = excluded.term_start_date,
+                    total_weeks = excluded.total_weeks,
+                    time_slots_json = excluded.time_slots_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, next_name, next_start, next_weeks, json.dumps(next_slots, ensure_ascii=False), now_ms),
+            )
+        return self.get_schedule_settings(user_id=user_id)
+
+    @staticmethod
+    def row_to_course(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["id"] = int(d["id"])
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["day_of_week"] = int(d["day_of_week"])
+        d["start_node"] = int(d["start_node"])
+        d["step"] = int(d.get("step") or 2)
+        d["start_week"] = int(d.get("start_week") or 1)
+        d["end_week"] = int(d.get("end_week") or 16)
+        return d
+
+    def list_courses(self, user_id: int = 1) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM course_items WHERE user_id = ? ORDER BY day_of_week ASC, start_node ASC, id ASC",
+                (user_id,),
+            ).fetchall()
+        return [self.row_to_course(r) for r in rows]
+
+    def find_course(self, course_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM course_items WHERE id = ? AND user_id = ?", (course_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM course_items WHERE id = ?", (course_id,)).fetchone()
+        return self.row_to_course(row) if row else None
+
+    @staticmethod
+    def row_to_study_memo(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["id"] = int(d["id"])
+        d["user_id"] = int(d.get("user_id") or 1)
+        d["remind_days_before"] = int(d.get("remind_days_before") or 3)
+        d["is_done"] = bool(d.get("is_done", 0))
+        return d
+
+    def list_study_memos(self, user_id: int = 1) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM study_memos WHERE user_id = ? ORDER BY is_done ASC, exam_date ASC, start_time ASC, id DESC",
+                (user_id,),
+            ).fetchall()
+        return [self.row_to_study_memo(r) for r in rows]
+
+    def find_study_memo(self, memo_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            if user_id is not None:
+                row = conn.execute("SELECT * FROM study_memos WHERE id = ? AND user_id = ?", (memo_id, user_id)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM study_memos WHERE id = ?", (memo_id,)).fetchone()
+        return self.row_to_study_memo(row) if row else None
+
+    def create_atomic_backup(self, dest_path: str, encrypted: Optional[bool] = None) -> str:
+        """
+        生成完全一致的迁移快照：
+        - 启用落盘加密时，直接从受保护内存序列化并以 ALDB1 AES-256-GCM 密文写入（绝不在磁盘落地明文）；
+        - 非加密模式下使用 SQLite 在线备份 API（安全兼容 WAL 模式）。
+        """
         os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         if os.path.exists(dest_path):
             os.remove(dest_path)
+        use_enc = self.is_encrypted if encrypted is None else bool(encrypted)
+        if use_enc:
+            if self._encryption_key is None:
+                raise ValueError("当前数据库未开启落盘加密，无法生成密文保险库备份")
+            with self._lock:
+                with self.connection() as src:
+                    raw = src.serialize()
+                atomic_write_vault(dest_path, self._encryption_key, raw)
+            return dest_path
+
         with self.connection() as src:
             dst = sqlite3.connect(dest_path)
             try:

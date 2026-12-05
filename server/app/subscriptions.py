@@ -512,7 +512,7 @@ def find_recent_candidate_bills_for_subscription(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE user_id = ? AND is_deleted = 0 AND direction = 'expense'
+            WHERE user_id = ? AND is_deleted = 0 AND confirm_status = 'confirmed' AND direction = 'expense'
               AND tx_kind = 'normal' AND owner = ? AND occurred_at >= ?
             ORDER BY occurred_at DESC
             LIMIT 250

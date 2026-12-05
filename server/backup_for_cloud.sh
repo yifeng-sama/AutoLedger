@@ -20,8 +20,12 @@ rsync -a \
   --exclude='.env' \
   "$SCRIPT_DIR/" "$TMP_STAGE/auto-ledger-cloud/"
 
-# 2. 使用 Python sqlite3 online backup 生成零损坏数据库快照（安全兼容 WAL 模式）
-python3 - "$SCRIPT_DIR/data/auto_ledger.db" "$TMP_STAGE/auto-ledger-cloud/data/auto_ledger.db" <<'PY'
+# 2. 若已启用 ALDB1 落盘加密则直接拷贝密文保险库，否则执行 SQLite 在线备份
+if [ -f "$SCRIPT_DIR/data/auto_ledger.db.enc" ]; then
+  cp "$SCRIPT_DIR/data/auto_ledger.db.enc" "$TMP_STAGE/auto-ledger-cloud/data/auto_ledger.db.enc"
+  chmod 600 "$TMP_STAGE/auto-ledger-cloud/data/auto_ledger.db.enc"
+elif [ -f "$SCRIPT_DIR/data/auto_ledger.db" ]; then
+  python3 - "$SCRIPT_DIR/data/auto_ledger.db" "$TMP_STAGE/auto-ledger-cloud/data/auto_ledger.db" <<'PY'
 import sqlite3, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 src = sqlite3.connect(src_path)
@@ -33,6 +37,7 @@ finally:
     dst.close()
     src.close()
 PY
+fi
 
 if [ -f "$SCRIPT_DIR/data/updates/rules.json" ]; then
   cp "$SCRIPT_DIR/data/updates/rules.json" "$TMP_STAGE/auto-ledger-cloud/data/updates/rules.json"

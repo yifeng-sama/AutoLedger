@@ -44,7 +44,7 @@ def _period_range(period: str) -> Tuple[int, int, str]:
 def compute_custody_balance_cents(db: Database, user_id: int = 1) -> int:
     with db.connection() as conn:
         rows = conn.execute(
-            "SELECT amount_cents, direction, tx_kind FROM transactions WHERE is_deleted = 0 AND user_id = ? AND owner = 'custody'",
+            "SELECT amount_cents, direction, tx_kind FROM transactions WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = 'custody'",
             (user_id,),
         ).fetchall()
     bal = 0
@@ -73,7 +73,7 @@ def build_summary_text(db: Database, period: str = "today", owner: str = "me", u
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE is_deleted = 0 AND user_id = ? AND owner = ? AND occurred_at >= ? AND occurred_at < ?
+            WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = ? AND occurred_at >= ? AND occurred_at < ?
             ORDER BY occurred_at DESC
             """,
             (user_id, owner, start_ms, end_ms),

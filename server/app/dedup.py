@@ -9,13 +9,29 @@ from .db import Database
 from .models import TransactionIngest
 
 APP_CHANNELS = {"wechat", "alipay"}
-SMS_CHANNELS = {"sms_icbc", "sms_cmb"}
+SMS_CHANNELS = {
+    "sms_icbc", "sms_cmb", "sms_ccb", "sms_abc", "sms_boc", "sms_comm",
+    "sms_psbc", "sms_citic", "sms_pingan", "sms_spdb", "sms_cib",
+    "sms_ceb", "sms_cmbc", "sms_gdb",
+}
 
 CHANNEL_LABELS = {
     "wechat": "微信",
     "alipay": "支付宝",
     "sms_icbc": "工商银行",
     "sms_cmb": "招商银行",
+    "sms_ccb": "建设银行",
+    "sms_abc": "农业银行",
+    "sms_boc": "中国银行",
+    "sms_comm": "交通银行",
+    "sms_psbc": "邮储银行",
+    "sms_citic": "中信银行",
+    "sms_pingan": "平安银行",
+    "sms_spdb": "浦发银行",
+    "sms_cib": "兴业银行",
+    "sms_ceb": "光大银行",
+    "sms_cmbc": "民生银行",
+    "sms_gdb": "广发银行",
     "manual": "手动",
     "qq_bot": "QQ机器人",
     "recurring": "固定账单",
@@ -24,7 +40,23 @@ CHANNEL_LABELS = {
 BANK_SHORT_LABELS = {
     "sms_icbc": "工行",
     "sms_cmb": "招行",
+    "sms_ccb": "建行",
+    "sms_abc": "农行",
+    "sms_boc": "中行",
+    "sms_comm": "交行",
+    "sms_psbc": "邮储",
+    "sms_citic": "中信",
+    "sms_pingan": "平安",
+    "sms_spdb": "浦发",
+    "sms_cib": "兴业",
+    "sms_ceb": "光大",
+    "sms_cmbc": "民生",
+    "sms_gdb": "广发",
 }
+
+
+def _is_sms_channel(ch: str) -> bool:
+    return ch in SMS_CHANNELS or ch.startswith("sms_")
 
 FAMILY_CARD_HINTS = ("亲属卡", "亲情卡", "亲密付", "家人卡")
 
@@ -84,6 +116,8 @@ def _pick_better_merchant(m1: str, m2: str) -> str:
 
 
 def _has_channel_group(merged_sources: list[dict[str, Any]], group: set[str]) -> bool:
+    if group is SMS_CHANNELS:
+        return any(_is_sms_channel(str(s.get("channel") or "")) for s in merged_sources)
     return any(s.get("channel") in group for s in merged_sources)
 
 
@@ -101,15 +135,60 @@ async def ingest_transaction(
     """
     existing_exact = db.find_tx_by_client_event_id(payload.client_event_id, user_id=user_id)
     if existing_exact is not None:
+        if existing_exact.get("is_deleted"):
+            return "duplicate", len(existing_exact["merged_sources"]) > 1, existing_exact
+        now = int(time.time() * 1000)
+        updates: Dict[str, Any] = {}
+        was_pending = (existing_exact.get("confirm_status") or "confirmed") == "pending"
+        promoted = was_pending and payload.confirm_status == "confirmed"
+        if promoted:
+            updates["confirm_status"] = "confirmed"
         if payload.purpose_source == "user" and payload.purpose.strip() and existing_exact["purpose"] != payload.purpose.strip():
-            now = int(time.time() * 1000)
+            updates["purpose"] = payload.purpose.strip()[:120]
+            updates["purpose_source"] = "user"
+            if payload.category.strip():
+                updates["category"] = payload.category.strip()
+        elif (
+            was_pending
+            and payload.purpose_source == "ai"
+            and existing_exact.get("purpose_source") == "auto"
+            and payload.purpose.strip()
+        ):
+            updates["purpose"] = payload.purpose.strip()[:120]
+            updates["purpose_source"] = "ai"
+            if payload.category.strip():
+                updates["category"] = payload.category.strip()
+        if was_pending and payload.owner in ("me", "custody") and payload.owner != existing_exact["owner"] and payload.purpose_source == "user":
+            updates["owner"] = payload.owner
+        if was_pending and payload.reimburse_status in ("pending", "settled"):
+            updates["reimburse_status"] = payload.reimburse_status
+            updates["reimburse_amount_cents"] = payload.reimburse_amount_cents or existing_exact["amount_cents"]
+            updates["reimburse_note"] = payload.reimburse_note.strip()[:120]
+            if payload.reimburse_status == "settled":
+                updates["reimbursed_at"] = now
+        if updates:
+            updates["updated_at"] = now
+            set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
             with db.connection() as conn:
                 conn.execute(
-                    "UPDATE transactions SET purpose = ?, purpose_source = 'user', updated_at = ? WHERE id = ? AND user_id = ?",
-                    (payload.purpose.strip(), now, existing_exact["id"], user_id),
+                    f"UPDATE transactions SET {set_clause} WHERE id = ? AND user_id = ?",
+                    list(updates.values()) + [existing_exact["id"], user_id],
                 )
             existing_exact = db.find_tx_by_id(existing_exact["id"], user_id=user_id) or existing_exact
-        return "duplicate", len(existing_exact["merged_sources"]) > 1, existing_exact
+            if (
+                existing_exact.get("confirm_status") == "confirmed"
+                and existing_exact.get("tx_kind") == "normal"
+                and existing_exact.get("purpose_source") == "user"
+                and existing_exact.get("merchant")
+                and not is_generic_merchant(existing_exact["merchant"])
+            ):
+                db.upsert_merchant_memory(
+                    existing_exact["merchant"],
+                    existing_exact["category"],
+                    existing_exact["purpose"],
+                    user_id=user_id,
+                )
+        return ("confirmed" if promoted else "duplicate"), len(existing_exact["merged_sources"]) > 1, existing_exact
 
     settings = db.get_settings()
     user_profile = db.find_user_by_id(user_id)
@@ -129,7 +208,7 @@ async def ingest_transaction(
     matched_tx: Dict[str, Any] | None = None
     match_kind: str = ""
 
-    if resolved_tx_kind == "normal" and payload.channel in (APP_CHANNELS | SMS_CHANNELS):
+    if resolved_tx_kind == "normal" and (payload.channel in APP_CHANNELS or _is_sms_channel(payload.channel)):
         min_ts = payload.occurred_at - window_ms
         max_ts = payload.occurred_at + window_ms
         with db.connection() as conn:
@@ -153,7 +232,7 @@ async def ingest_transaction(
             delta_ms = abs(cand["occurred_at"] - payload.occurred_at)
             cand_sources = cand["merged_sources"] or [{"channel": cand["channel"], "device": cand["device_name"]}]
 
-            if payload.channel in SMS_CHANNELS and _has_channel_group(cand_sources, APP_CHANNELS) and not _has_channel_group(cand_sources, SMS_CHANNELS):
+            if _is_sms_channel(payload.channel) and _has_channel_group(cand_sources, APP_CHANNELS) and not _has_channel_group(cand_sources, SMS_CHANNELS):
                 matched_tx = cand
                 match_kind = "cross_app_sms"
                 break
@@ -254,6 +333,9 @@ async def ingest_transaction(
         if payload.raw_text and payload.raw_text not in new_raw:
             new_raw = f"{new_raw}\n---\n{payload.raw_text}".strip()
 
+        prev_confirm = matched_tx.get("confirm_status") or "confirmed"
+        new_confirm = "confirmed" if (prev_confirm == "confirmed" or payload.confirm_status == "confirmed") else "pending"
+
         with db.connection() as conn:
             conn.execute(
                 """
@@ -268,6 +350,7 @@ async def ingest_transaction(
                     device_name = ?,
                     raw_text = ?,
                     owner = ?,
+                    confirm_status = ?,
                     merged_sources = ?,
                     merged_event_ids = ?,
                     updated_at = ?
@@ -284,6 +367,7 @@ async def ingest_transaction(
                     new_device,
                     new_raw[:1000],
                     new_owner,
+                    new_confirm,
                     json.dumps(sources, ensure_ascii=False),
                     json.dumps(event_ids, ensure_ascii=False),
                     now,
@@ -293,6 +377,14 @@ async def ingest_transaction(
             )
         updated = db.find_tx_by_id(matched_tx["id"], user_id=user_id)
         assert updated is not None
+        if (
+            new_confirm == "confirmed"
+            and resolved_tx_kind == "normal"
+            and new_purpose_source == "user"
+            and new_merchant
+            and not is_generic_merchant(new_merchant)
+        ):
+            db.upsert_merchant_memory(new_merchant, new_category, new_purpose, user_id=user_id)
         return "merged", True, updated
 
     # 3. 创建新账单
@@ -343,8 +435,8 @@ async def ingest_transaction(
                 payment_method, card_last4, merchant, category, purpose,
                 purpose_source, device_name, raw_text, owner, tx_kind,
                 reimburse_status, reimburse_amount_cents, reimburse_note, reimbursed_at,
-                merged_sources, merged_event_ids, is_deleted, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                merged_sources, merged_event_ids, confirm_status, is_deleted, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 user_id,
@@ -369,6 +461,7 @@ async def ingest_transaction(
                 reimbursed_at,
                 json.dumps(initial_sources, ensure_ascii=False),
                 json.dumps(initial_event_ids, ensure_ascii=False),
+                payload.confirm_status,
                 now,
                 now,
             ),
@@ -376,7 +469,8 @@ async def ingest_transaction(
         new_id = int(cursor.lastrowid)
 
     if (
-        resolved_tx_kind == "normal"
+        payload.confirm_status == "confirmed"
+        and resolved_tx_kind == "normal"
         and purpose_source == "user"
         and incoming_merchant
         and not is_generic_merchant(incoming_merchant)

@@ -20,27 +20,43 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .auth import verify_password
+from .backup_scheduler import (
+    create_encrypted_snapshot,
+    encrypted_backup_scheduler,
+    list_encrypted_snapshots,
+)
 from .classifier import VALID_CATEGORIES, call_llm_classify, is_generic_merchant
 from .crypto_transport import (
+    PQAuthError,
+    PQKeyExpiredError,
+    PQSessionManager,
     ReplayGuard,
     create_download_ticket,
     decrypt_envelope,
+    decrypt_envelope_v2,
     encrypt_envelope,
+    encrypt_envelope_v2,
     verify_download_ticket,
 )
 from .db import Database
 from .dedup import ingest_transaction
+from .db_crypto import derive_db_master_key
 from .models import (
     BotCommandRequest,
     BudgetApplySuggestionRequest,
     CategoryBudgetBatchUpdate,
     ChangePasswordRequest,
+    ConfirmBatchRequest,
+    ConfirmResponse,
+    CourseBatchImportRequest,
+    CourseItemCreate,
+    CourseItemUpdate,
     CreditBillCreate,
     CreditBillPayRequest,
     CreditBillUpdate,
@@ -52,6 +68,7 @@ from .models import (
     IngestResponse,
     InviteCodeUpdateRequest,
     LoginRequest,
+    MerchantMemoryUpsertRequest,
     OtpPullRequest,
     OtpPushRequest,
     PhonePlanCreate,
@@ -67,8 +84,14 @@ from .models import (
     RecurringRuleCreate,
     RecurringRuleUpdate,
     RegisterRequest,
+    ReimburseBatchSettleRequest,
+    ScheduleScreenshotParseRequest,
+    ScheduleSettingsUpdate,
     ScreenshotParseRequest,
     SettingsUpdate,
+    StudyMemoBatchImportRequest,
+    StudyMemoCreate,
+    StudyMemoUpdate,
     SubscriptionCreate,
     SubscriptionRenewRequest,
     SubscriptionUpdate,
@@ -89,6 +112,7 @@ from .history_import import (
     try_parse_screenshots_with_llm,
 )
 from .otp_relay import OtpRelayStore
+from .rate_limit import AuthRateLimiter
 from .phone_plans import (
     enrich_phone_plan,
     find_recent_candidate_bills_for_phone_plan,
@@ -114,6 +138,11 @@ from .qq_bot import (
     send_onebot_message,
 )
 from .recurring import execute_recurring_rule, recurring_scheduler
+from .schedule_vision import (
+    enrich_study_memo,
+    parse_schedule_screenshot,
+    pick_course_color,
+)
 from .sub_vision import (
     estimate_subscription_price_online,
     parse_subscription_screenshot,
@@ -194,6 +223,10 @@ def create_app(
     transport_secret: Optional[str] = None,
     require_encrypted_transport: Optional[bool] = None,
     disable_legacy_api_token: Optional[bool] = None,
+    db_encryption_key: Optional[str] = None,
+    encrypt_db_at_rest: Optional[bool] = None,
+    require_pq_v2: Optional[bool] = None,
+    flush_delay_seconds: Optional[float] = None,
 ) -> FastAPI:
     resolved_data_dir = os.environ.get("DATA_DIR", "./data")
     resolved_db_path = db_path or os.path.join(resolved_data_dir, "auto_ledger.db")
@@ -213,12 +246,50 @@ def create_app(
         resolved_disable_legacy_token = os.environ.get("DISABLE_LEGACY_API_TOKEN", "false").strip().lower() in (
             "1", "true", "yes", "on"
         )
+    if require_pq_v2 is not None:
+        resolved_require_pq_v2 = bool(require_pq_v2)
+    else:
+        resolved_require_pq_v2 = os.environ.get("REQUIRE_PQ_V2", "false").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
     strict_cloud_mode = bool(resolved_transport_secret and resolved_require_encrypted)
+    resolved_db_key = (
+        db_encryption_key if db_encryption_key is not None else os.environ.get("DB_ENCRYPTION_KEY", "")
+    ).strip()
+    if encrypt_db_at_rest is not None:
+        resolved_encrypt_db = bool(encrypt_db_at_rest)
+    else:
+        env_enc_db = os.environ.get("ENCRYPT_DB_AT_REST", "").strip().lower()
+        if env_enc_db in ("0", "false", "no", "off"):
+            resolved_encrypt_db = False
+        elif env_enc_db in ("1", "true", "yes", "on"):
+            resolved_encrypt_db = True
+        else:
+            # 配置了独立 DB_ENCRYPTION_KEY，或处于严格云端模式且未显式关闭时，自动启用全库落盘加密
+            resolved_encrypt_db = bool(resolved_db_key or strict_cloud_mode)
+
+    db_master_key = (
+        derive_db_master_key(db_encryption_key=resolved_db_key, transport_secret=resolved_transport_secret)
+        if resolved_encrypt_db
+        else None
+    )
+    if flush_delay_seconds is not None:
+        resolved_flush_delay = max(0.0, float(flush_delay_seconds))
+    else:
+        try:
+            resolved_flush_delay = max(0.0, float(os.environ.get("DB_FLUSH_DEBOUNCE_SECONDS", "0")))
+        except ValueError:
+            resolved_flush_delay = 0.0
+
     internal_rpc_secret = secrets.token_hex(32)
     replay_guard = ReplayGuard()
+    pq_manager = PQSessionManager()
     otp_store = OtpRelayStore()
+    auth_limiter = AuthRateLimiter(max_failures=5, window_seconds=300, block_seconds=300)
+    pq_limiter = AuthRateLimiter(max_failures=15, window_seconds=300, block_seconds=300)
 
-    db = Database(resolved_db_path)
+    db = Database(resolved_db_path, encryption_key=db_master_key, flush_delay_seconds=resolved_flush_delay)
+    backups_dir = Path(resolved_db_path).resolve().parent / "backups"
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -226,21 +297,23 @@ def create_app(
         task_daily = asyncio.create_task(daily_report_scheduler(db, stop_event))
         task_rec = asyncio.create_task(recurring_scheduler(db, stop_event))
         task_sub = asyncio.create_task(subscription_reminder_scheduler(db, stop_event))
+        task_backup = asyncio.create_task(encrypted_backup_scheduler(db, stop_event, backups_dir=backups_dir, keep_days=7))
         try:
             yield
         finally:
             stop_event.set()
-            for t in (task_daily, task_rec, task_sub):
+            for t in (task_daily, task_rec, task_sub, task_backup):
                 t.cancel()
                 try:
                     await t
                 except asyncio.CancelledError:
                     pass
+            db.close()
 
     # 公网强制加密托管模式下关闭公开 OpenAPI 文档与旧版 Web 入口，收敛暴露面
     app = FastAPI(
         title="AutoLedger 自动记账后端",
-        version="2.1.0",
+        version="2.2.25",
         lifespan=lifespan,
         docs_url=None if strict_cloud_mode else "/docs",
         redoc_url=None if strict_cloud_mode else "/redoc",
@@ -275,7 +348,11 @@ def create_app(
                 request.url.hostname == "e2e.internal"
                 and hmac.compare_digest(request.headers.get("x-e2e-internal", ""), internal_rpc_secret)
             )
-            if path.startswith("/api/") and path != "/api/e2e/rpc" and not is_internal:
+            if path.startswith("/api/") and path not in (
+                "/api/e2e/rpc",
+                "/api/e2e/pq-init",
+                "/api/e2e/pq-handshake",
+            ) and not is_internal:
                 if path in ("/api/app-update/download", "/api/app-update/download-patch"):
                     dl_ticket = request.query_params.get("dl_ticket", "")
                     if verify_download_ticket(resolved_transport_secret, dl_ticket):
@@ -333,8 +410,22 @@ def create_app(
             raise HTTPException(status_code=403, detail="仅管理员账号可执行此操作")
         return user
 
+    def _extract_client_ip(request: Request) -> str:
+        is_internal = hmac.compare_digest(request.headers.get("x-e2e-internal", ""), internal_rpc_secret)
+        if is_internal:
+            real_ip = (request.headers.get("x-real-client-ip") or "").strip()
+            if real_ip:
+                return real_ip
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+        if request.client and request.client.host:
+            return str(request.client.host)
+        return "unknown"
+
     @app.get("/health")
     async def health() -> Dict[str, Any]:
+        pq_ready = bool(resolved_transport_secret)
         if strict_cloud_mode:
             # 公网强制加密模式隐藏具体版本号指纹，仅保留客户端必需的加密状态探测字段
             return {
@@ -342,28 +433,102 @@ def create_app(
                 "server_time": int(time.time() * 1000),
                 "encrypted_transport_enabled": True,
                 "encrypted_transport_required": True,
+                "pq_hybrid_v2": pq_ready,
+                "pq_v2_required": bool(resolved_require_pq_v2),
+                "db_encrypted_at_rest": bool(db.is_encrypted),
             }
         return {
             "ok": True,
             "service": "auto-ledger",
-            "version": "2.1.5",
+            "version": "2.2.25",
             "server_time": int(time.time() * 1000),
             "encrypted_transport_enabled": bool(resolved_transport_secret),
             "encrypted_transport_required": False,
+            "pq_hybrid_v2": pq_ready,
+            "pq_v2_required": bool(resolved_require_pq_v2),
+            "db_encrypted_at_rest": bool(db.is_encrypted),
         }
 
-    # --- AES-256-GCM 全链路应用层加密 RPC 网关（公网免备案安全传输核心） ---
+    # --- 后量子混合密钥协商 v2（X25519 + NIST FIPS 203 ML-KEM-768 + PSK） ---
+    @app.get("/api/e2e/pq-init")
+    async def pq_init_public_bundle() -> Dict[str, Any]:
+        if not resolved_transport_secret:
+            raise HTTPException(status_code=503, detail="服务端未配置 TRANSPORT_SECRET，暂未开启后量子加密通道")
+        return pq_manager.get_public_bundle(resolved_transport_secret)
+
+    @app.post("/api/e2e/pq-handshake")
+    async def pq_complete_handshake(request: Request, body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        if not resolved_transport_secret:
+            raise HTTPException(status_code=503, detail="服务端未配置 TRANSPORT_SECRET，暂未开启后量子加密通道")
+        client_ip = _extract_client_ip(request)
+        blocked, retry_after = pq_limiter.check_blocked(f"pq:{client_ip}")
+        if blocked:
+            raise HTTPException(
+                status_code=429,
+                detail=f"后量子握手认证失败次数过多，请 {retry_after} 秒后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
+        try:
+            res = pq_manager.complete_handshake(
+                transport_secret=resolved_transport_secret,
+                key_id=str(body.get("key_id") or ""),
+                client_x25519_pub_b64=str(body.get("client_x25519_pub") or ""),
+                mlkem_ct_b64=str(body.get("mlkem_ct") or ""),
+                client_salt_b64=str(body.get("client_salt") or ""),
+                client_mac=str(body.get("client_mac") or ""),
+            )
+            pq_limiter.reset(f"pq:{client_ip}")
+            return res
+        except PQKeyExpiredError as exc:
+            raise HTTPException(status_code=410, detail=str(exc))
+        except PQAuthError as exc:
+            now_blocked, sec = pq_limiter.record_failure(f"pq:{client_ip}")
+            if now_blocked:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"后量子握手认证失败次数过多，请 {sec} 秒后再试",
+                    headers={"Retry-After": str(sec)},
+                )
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # --- AES-256-GCM 全链路应用层加密 RPC 网关（同时兼容 v1 静态密钥与 v2 后量子混合会话） ---
     @app.post("/api/e2e/rpc")
     async def encrypted_rpc_gateway(request: Request) -> JSONResponse:
         if not resolved_transport_secret:
             raise HTTPException(status_code=503, detail="服务端未配置 TRANSPORT_SECRET，暂未开启加密传输通道")
         try:
             envelope = await request.json()
-            inner = decrypt_envelope(resolved_transport_secret, envelope)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            env_ver = int(envelope.get("v") or 0) if isinstance(envelope, dict) else 0
         except Exception:
             raise HTTPException(status_code=400, detail="加密请求体格式异常")
+
+        pq_sid: Optional[str] = None
+        pq_session_key: Optional[bytes] = None
+        if env_ver == 2:
+            sid_candidate = str(envelope.get("sid") or "").strip()
+            pq_session_key = pq_manager.get_session_key(sid_candidate)
+            if pq_session_key is None:
+                return JSONResponse(status_code=440, content={"detail": "PQ_SESSION_EXPIRED"})
+            try:
+                pq_sid, inner = decrypt_envelope_v2(pq_session_key, envelope)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif env_ver == 1:
+            if resolved_require_pq_v2:
+                return JSONResponse(
+                    status_code=426,
+                    content={
+                        "detail": "云服务器已强制启用后量子混合加密 (PQ v2)，请升级 AutoLedger (v2.2.21+) 或 SmsRelay (v1.2.0+)"
+                    },
+                )
+            try:
+                inner = decrypt_envelope(resolved_transport_secret, envelope)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        else:
+            raise HTTPException(status_code=400, detail="不支持的加密信封版本")
 
         ok_replay, replay_err = replay_guard.verify_and_record(
             int(inner.get("ts") or 0),
@@ -381,7 +546,11 @@ def create_app(
 
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise HTTPException(status_code=400, detail="不支持的内部请求方法")
-        if not path.startswith("/api/") or path == "/api/e2e/rpc" or ".." in path:
+        if (
+            not path.startswith("/api/")
+            or path in ("/api/e2e/rpc", "/api/e2e/pq-init", "/api/e2e/pq-handshake")
+            or ".." in path
+        ):
             raise HTTPException(status_code=400, detail="非法的内部请求路径")
 
         try:
@@ -390,7 +559,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="内部请求体 Base64 解码失败")
 
         target_url = f"{path}?{query}" if query else path
-        fwd_headers: Dict[str, str] = {"x-e2e-internal": internal_rpc_secret}
+        client_ip = _extract_client_ip(request)
+        fwd_headers: Dict[str, str] = {
+            "x-e2e-internal": internal_rpc_secret,
+            "x-real-client-ip": client_ip,
+        }
         if auth_header:
             fwd_headers["authorization"] = auth_header
         if content_type:
@@ -410,14 +583,46 @@ def create_app(
             "content_type": inner_resp.headers.get("content-type", "application/json; charset=utf-8"),
             "body_b64": base64.b64encode(inner_resp.content).decode("ascii"),
         }
-        return JSONResponse(status_code=200, content=encrypt_envelope(resolved_transport_secret, resp_payload))
+        if env_ver == 2 and pq_session_key is not None and pq_sid is not None:
+            return JSONResponse(
+                status_code=200,
+                content=encrypt_envelope_v2(pq_session_key, pq_sid, resp_payload),
+                headers={"X-AutoLedger-Cipher": "pq-v2"},
+            )
+        return JSONResponse(
+            status_code=200,
+            content=encrypt_envelope(resolved_transport_secret, resp_payload),
+            headers={"X-AutoLedger-Cipher": "v1"},
+        )
 
     # --- 多账号登录 / 邀请码自助注册 / 密码与成员管理 ---
     @app.post("/api/auth/login")
-    async def auth_login(req: LoginRequest) -> Dict[str, Any]:
+    async def auth_login(req: LoginRequest, request: Request) -> Dict[str, Any]:
+        client_ip = _extract_client_ip(request)
+        uname_key = f"login:{client_ip}:{req.username.strip().lower()}"
+        ip_key = f"login_ip:{client_ip}"
+        for k in (uname_key, ip_key):
+            blocked, retry_after = auth_limiter.check_blocked(k)
+            if blocked:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"登录尝试过多，请 {retry_after} 秒后再试",
+                    headers={"Retry-After": str(retry_after)},
+                )
         u = db.find_user_by_username(req.username)
         if not u or not u["is_active"] or not verify_password(req.password, u["password_hash"]):
+            b1, s1 = auth_limiter.record_failure(uname_key)
+            b2, s2 = auth_limiter.record_failure(ip_key)
+            if b1 or b2:
+                sec = max(s1, s2)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"连续登录失败次数过多，请 {sec} 秒后再试",
+                    headers={"Retry-After": str(sec)},
+                )
             raise HTTPException(status_code=401, detail="账号或密码错误")
+        auth_limiter.reset(uname_key)
+        auth_limiter.reset(ip_key)
         session_token = db.create_session(u["id"], device_name=req.device_name)
         return {
             "ok": True,
@@ -426,18 +631,35 @@ def create_app(
         }
 
     @app.post("/api/auth/register")
-    async def auth_register(req: RegisterRequest) -> Dict[str, Any]:
+    async def auth_register(req: RegisterRequest, request: Request) -> Dict[str, Any]:
+        client_ip = _extract_client_ip(request)
+        reg_key = f"reg:{client_ip}"
+        blocked, retry_after = auth_limiter.check_blocked(reg_key)
+        if blocked:
+            raise HTTPException(
+                status_code=429,
+                detail=f"注册尝试过多，请 {retry_after} 秒后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
         settings = db.get_settings()
         expected_code = str(settings.get("registration_invite_code") or "").strip()
         if not expected_code:
             raise HTTPException(status_code=403, detail="管理员已暂停新账号注册，请联系管理员开启邀请码")
         if not hmac.compare_digest(req.invite_code.strip(), expected_code):
+            now_blocked, sec = auth_limiter.record_failure(reg_key)
+            if now_blocked:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"邀请码尝试次数过多，请 {sec} 秒后再试",
+                    headers={"Retry-After": str(sec)},
+                )
             raise HTTPException(status_code=403, detail="邀请码不正确")
         uname = req.username.strip()
         if len(uname) < 2:
             raise HTTPException(status_code=400, detail="账号名称至少需要 2 个字符")
         if db.find_user_by_username(uname):
             raise HTTPException(status_code=409, detail=f"账号「{uname}」已被注册，请换一个名称或直接登录")
+        auth_limiter.reset(reg_key)
         u = db.create_user(
             username=uname,
             password=req.password,
@@ -520,6 +742,39 @@ def create_app(
     async def auth_list_users(_: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
         return {"users": db.list_users_with_stats()}
 
+    @app.get("/api/auth/sessions")
+    async def auth_list_sessions(
+        authorization: Optional[str] = Header(default=None),
+        x_api_token: Optional[str] = Header(default=None),
+        token: Optional[str] = Query(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        provided = _extract_bearer(authorization, x_api_token, token)
+        current_tok = provided if provided.startswith("alu_") else ""
+        return {"sessions": db.list_user_sessions(int(user["id"]), current_token=current_tok)}
+
+    @app.delete("/api/auth/sessions/{session_id}")
+    async def auth_revoke_session_by_id(
+        session_id: int,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        ok = db.revoke_session_by_id(int(user["id"]), session_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="设备会话不存在或无权操作")
+        return {"ok": True, "id": session_id}
+
+    @app.post("/api/auth/sessions/revoke-others")
+    async def auth_revoke_other_sessions(
+        authorization: Optional[str] = Header(default=None),
+        x_api_token: Optional[str] = Header(default=None),
+        token: Optional[str] = Query(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        provided = _extract_bearer(authorization, x_api_token, token)
+        keep_tok = provided if provided.startswith("alu_") else ""
+        revoked = db.revoke_other_sessions(int(user["id"]), keep_token=keep_tok)
+        return {"ok": True, "revoked": revoked}
+
     # --- 加密短信验证码中继（纯内存零落盘、只存 ChaCha20-Poly1305 密文、仅下发到达信号、手动拉取阅后即焚） ---
     @app.post("/api/otp/push")
     async def otp_push(
@@ -601,16 +856,28 @@ def create_app(
         "expense_categories": list(VALID_CATEGORIES),
     }
 
-    def _load_latest_apk_meta() -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
-        meta_path = updates_dir / "latest.json"
+    def _resolve_updates_dir(app_id: Optional[str]) -> Tuple[str, Path]:
+        clean = (app_id or "autoledger").strip().lower()
+        if clean in ("", "autoledger"):
+            return "autoledger", updates_dir
+        if clean == "sms-relay":
+            sub = updates_dir / "sms-relay"
+            sub.mkdir(parents=True, exist_ok=True)
+            return "sms-relay", sub
+        raise HTTPException(status_code=400, detail="不支持的应用 OTA 标识")
+
+    def _load_latest_apk_meta(app_id: str = "autoledger") -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
+        norm_app, target_dir = _resolve_updates_dir(app_id)
+        meta_path = target_dir / "latest.json"
         if not meta_path.exists():
             return None, None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             return None, None
-        fname = os.path.basename(str(meta.get("file_name") or "AutoLedger-latest.apk"))
-        apk_path = updates_dir / fname
+        default_fname = "SmsRelay-latest.apk" if norm_app == "sms-relay" else "AutoLedger-latest.apk"
+        fname = os.path.basename(str(meta.get("file_name") or default_fname))
+        apk_path = target_dir / fname
         if not apk_path.exists() or not apk_path.is_file():
             return None, None
         size_bytes = apk_path.stat().st_size
@@ -631,7 +898,7 @@ def create_app(
                 pf = os.path.basename(str(entry.get("patch_file") or "")).strip()
                 if not pf or not pf.endswith(".patch"):
                     continue
-                p_path = updates_dir / pf
+                p_path = target_dir / pf
                 if not p_path.exists() or not p_path.is_file():
                     continue
                 b_sha = str(entry.get("base_sha256") or "").strip().lower()
@@ -647,8 +914,10 @@ def create_app(
                     }
                 )
 
+        dl_base = "/api/app-update/download" if norm_app == "autoledger" else f"/api/app-update/download?app={norm_app}"
         return {
             "available": True,
+            "app": norm_app,
             "version_code": int(meta.get("version_code") or 0),
             "version_name": str(meta.get("version_name") or ""),
             "changelog": str(meta.get("changelog") or ""),
@@ -656,25 +925,28 @@ def create_app(
             "size_bytes": size_bytes,
             "sha256": sha256,
             "published_at": int(meta.get("published_at") or int(apk_path.stat().st_mtime * 1000)),
-            "download_path": "/api/app-update/download",
+            "download_path": dl_base,
             "_patches": valid_patches,
         }, apk_path
 
     @app.get("/api/app-update/latest")
     async def get_latest_app_update(
+        app: str = Query(default="autoledger"),
         base_version_code: Optional[int] = Query(default=None),
         base_sha256: Optional[str] = Query(default=None),
         _: Dict[str, Any] = Depends(get_current_user),
     ) -> Dict[str, Any]:
-        meta, _ = _load_latest_apk_meta()
+        norm_app, _ = _resolve_updates_dir(app)
+        meta, _ = _load_latest_apk_meta(norm_app)
         if meta is None:
-            return {"available": False, "version_code": 0, "version_name": "", "patch_available": False}
+            return {"available": False, "app": norm_app, "version_code": 0, "version_name": "", "patch_available": False}
         patches: List[Dict[str, Any]] = meta.pop("_patches", [])
+        app_q = f"app={norm_app}&" if norm_app != "autoledger" else ""
         ticket = ""
         if resolved_transport_secret:
             # 24 小时有效期，避免手机端缓存顶部更新条超过 10 分钟后点击下载触发 HTTP 426
             ticket = create_download_ticket(resolved_transport_secret, ttl_seconds=86400)
-            meta["download_path"] = f"/api/app-update/download?dl_ticket={ticket}"
+            meta["download_path"] = f"/api/app-update/download?{app_q}dl_ticket={ticket}"
 
         matched_patch: Optional[Dict[str, Any]] = None
         norm_base_sha = (base_sha256 or "").strip().lower()
@@ -691,9 +963,9 @@ def create_app(
             meta["patch_sha256"] = matched_patch["patch_sha256"]
             meta["patch_base_sha256"] = matched_patch["base_sha256"]
             meta["patch_download_path"] = (
-                f"/api/app-update/download-patch?file={pf}&dl_ticket={ticket}"
+                f"/api/app-update/download-patch?{app_q}file={pf}&dl_ticket={ticket}"
                 if ticket
-                else f"/api/app-update/download-patch?file={pf}"
+                else f"/api/app-update/download-patch?{app_q}file={pf}"
             )
         else:
             meta["patch_available"] = False
@@ -705,6 +977,7 @@ def create_app(
 
     @app.get("/api/app-update/download")
     async def download_latest_app_update(
+        app: str = Query(default="autoledger"),
         dl_ticket: Optional[str] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
         x_api_token: Optional[str] = Header(default=None),
@@ -717,7 +990,8 @@ def create_app(
         )
         if not ticket_ok:
             get_current_user(authorization=authorization, x_api_token=x_api_token, token=token)
-        meta, apk_path = _load_latest_apk_meta()
+        norm_app, _ = _resolve_updates_dir(app)
+        meta, apk_path = _load_latest_apk_meta(norm_app)
         if meta is None or apk_path is None:
             raise HTTPException(status_code=404, detail="服务器尚未发布更新包")
         return FileResponse(
@@ -729,6 +1003,7 @@ def create_app(
     @app.get("/api/app-update/download-patch")
     async def download_delta_patch(
         file: str = Query(..., min_length=1, max_length=128),
+        app: str = Query(default="autoledger"),
         dl_ticket: Optional[str] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
         x_api_token: Optional[str] = Header(default=None),
@@ -741,10 +1016,11 @@ def create_app(
         )
         if not ticket_ok:
             get_current_user(authorization=authorization, x_api_token=x_api_token, token=token)
+        norm_app, target_dir = _resolve_updates_dir(app)
         safe_name = os.path.basename(file.strip())
         if not safe_name or safe_name != file.strip() or not safe_name.endswith(".patch"):
             raise HTTPException(status_code=400, detail="非法的补丁文件名")
-        patch_path = updates_dir / safe_name
+        patch_path = target_dir / safe_name
         if not patch_path.exists() or not patch_path.is_file():
             raise HTTPException(status_code=404, detail="增量补丁文件不存在或已过期")
         return FileResponse(
@@ -795,6 +1071,51 @@ def create_app(
     async def get_categories(_: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         return {"categories": VALID_CATEGORIES}
 
+    def _trigger_confirmed_side_effects(
+        tx: Dict[str, Any],
+        uid: int,
+        merged: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """仅当账单正式确认入账后，才触发会员续费校准、话费充值匹配与 QQ 通知。"""
+        sub_updated = match_and_auto_update_subscription_on_payment(db, tx)
+        phone_updated: Optional[Dict[str, Any]] = None
+        if sub_updated is None:
+            phone_updated = match_and_auto_recharge_phone_plan_on_payment(db, tx)
+        if uid == 1:
+            asyncio.create_task(notify_transaction_if_enabled(db, tx, merged=merged))
+            if sub_updated:
+                async def _notify_sub_calibrated(info: Dict[str, Any]) -> None:
+                    try:
+                        s = db.get_settings()
+                        if s.get("qq_bot_enabled"):
+                            msg = (
+                                f"🔄 已检测到会员「{info['name']}」实付续费 ¥{info['new_amount_yuan']:.2f}，"
+                                f"已自动校准下次价格并顺延到期日至 {info['new_expire_date']}！"
+                            )
+                            await send_onebot_message(s, msg)
+                    except Exception:
+                        pass
+                asyncio.create_task(_notify_sub_calibrated(sub_updated))
+            if phone_updated:
+                async def _notify_phone_recharged(info: Dict[str, Any]) -> None:
+                    try:
+                        s = db.get_settings()
+                        if s.get("qq_bot_enabled"):
+                            promo_note = (
+                                f"（实付 ¥{info['paid_yuan']:.2f}，按整数面额入账）"
+                                if info["paid_cents"] != info["credited_cents"]
+                                else ""
+                            )
+                            msg = (
+                                f"📱 已检测到话费充值「{info['name']}」+¥{info['credited_yuan']:.2f}{promo_note}，"
+                                f"当前余额 ¥{info['new_balance_yuan']:.2f}！"
+                            )
+                            await send_onebot_message(s, msg)
+                    except Exception:
+                        pass
+                asyncio.create_task(_notify_phone_recharged(phone_updated))
+        return sub_updated, phone_updated
+
     @app.post("/api/transactions", response_model=IngestResponse)
     async def create_transaction(
         payload: TransactionIngest,
@@ -804,43 +1125,8 @@ def create_app(
         status, merged, tx = await ingest_transaction(db, payload, user_id=uid)
         sub_updated: Optional[Dict[str, Any]] = None
         phone_updated: Optional[Dict[str, Any]] = None
-        if status in ("created", "merged"):
-            sub_updated = match_and_auto_update_subscription_on_payment(db, tx)
-            if sub_updated is None:
-                phone_updated = match_and_auto_recharge_phone_plan_on_payment(db, tx)
-            if uid == 1:
-                asyncio.create_task(notify_transaction_if_enabled(db, tx, merged=merged))
-                if sub_updated:
-                    async def _notify_sub_calibrated(info: Dict[str, Any]) -> None:
-                        try:
-                            s = db.get_settings()
-                            if s.get("qq_bot_enabled"):
-                                msg = (
-                                    f"🔄 已检测到会员「{info['name']}」实付续费 ¥{info['new_amount_yuan']:.2f}，"
-                                    f"已自动校准下次价格并顺延到期日至 {info['new_expire_date']}！"
-                                )
-                                await send_onebot_message(s, msg)
-                        except Exception:
-                            pass
-                    asyncio.create_task(_notify_sub_calibrated(sub_updated))
-                if phone_updated:
-                    async def _notify_phone_recharged(info: Dict[str, Any]) -> None:
-                        try:
-                            s = db.get_settings()
-                            if s.get("qq_bot_enabled"):
-                                promo_note = (
-                                    f"（实付 ¥{info['paid_yuan']:.2f}，按整数面额入账）"
-                                    if info["paid_cents"] != info["credited_cents"]
-                                    else ""
-                                )
-                                msg = (
-                                    f"📱 已检测到话费充值「{info['name']}」+¥{info['credited_yuan']:.2f}{promo_note}，"
-                                    f"当前余额 ¥{info['new_balance_yuan']:.2f}！"
-                                )
-                                await send_onebot_message(s, msg)
-                        except Exception:
-                            pass
-                    asyncio.create_task(_notify_phone_recharged(phone_updated))
+        if status in ("created", "merged", "confirmed") and (tx.get("confirm_status") or "confirmed") == "confirmed":
+            sub_updated, phone_updated = _trigger_confirmed_side_effects(tx, uid=uid, merged=merged)
         return IngestResponse(
             status=status,
             merged=merged,
@@ -857,6 +1143,7 @@ def create_app(
         category: Optional[str] = Query(default=None),
         owner: Optional[str] = Query(default=None),
         reimburse_status: Optional[str] = Query(default=None),
+        confirm_status: str = Query(default="confirmed", pattern="^(confirmed|pending|all)$"),
         device: Optional[str] = Query(default=None),
         keyword: Optional[str] = Query(default=None),
         limit: int = Query(default=200, ge=1, le=1000),
@@ -866,6 +1153,9 @@ def create_app(
         uid = int(user["id"])
         where = ["is_deleted = 0", "user_id = ?"]
         params: List[Any] = [uid]
+        if confirm_status in ("confirmed", "pending"):
+            where.append("confirm_status = ?")
+            params.append(confirm_status)
         if start_ms is not None:
             where.append("occurred_at >= ?")
             params.append(start_ms)
@@ -902,17 +1192,49 @@ def create_app(
         items = [db.row_to_tx(r) for r in rows]
         return {"total": total, "items": items}
 
-    def _apply_update(tx: Dict[str, Any], patch: TransactionUpdate, user_id: int) -> Dict[str, Any]:
+    @app.get("/api/transactions/pending-confirm")
+    async def list_pending_confirm_transactions(
+        owner: Optional[str] = Query(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        where = ["is_deleted = 0", "user_id = ?", "confirm_status = 'pending'"]
+        params: List[Any] = [uid]
+        if owner in ("me", "custody"):
+            where.append("owner = ?")
+            params.append(owner)
+        with db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM transactions WHERE {' AND '.join(where)} ORDER BY occurred_at DESC, id DESC",
+                params,
+            ).fetchall()
+        items = [db.row_to_tx(r) for r in rows]
+        total_cents = sum(int(t["amount_cents"]) for t in items if t["direction"] == "expense")
+        return {
+            "count": len(items),
+            "total_cents": total_cents,
+            "total_yuan": round(total_cents / 100.0, 2),
+            "items": items,
+        }
+
+    def _apply_update(tx: Dict[str, Any], patch: TransactionUpdate, user_id: int) -> Tuple[Dict[str, Any], bool]:
         updates: Dict[str, Any] = {}
+        was_pending = (tx.get("confirm_status") or "confirmed") == "pending"
+        # 防止异步 AI 推断在用户已手动编辑或已确认入账后覆盖用户目的
+        ignore_stale_ai = (
+            patch.purpose_source == "ai"
+            and (tx.get("purpose_source") == "user" or not was_pending)
+        )
         if patch.merchant is not None:
             updates["merchant"] = patch.merchant.strip()[:64]
-        if patch.category is not None and patch.category.strip():
-            updates["category"] = patch.category.strip()
-        if patch.purpose is not None:
-            updates["purpose"] = patch.purpose.strip()[:120]
-            updates["purpose_source"] = patch.purpose_source or "user"
-        elif patch.purpose_source is not None:
-            updates["purpose_source"] = patch.purpose_source
+        if not ignore_stale_ai:
+            if patch.category is not None and patch.category.strip():
+                updates["category"] = patch.category.strip()
+            if patch.purpose is not None:
+                updates["purpose"] = patch.purpose.strip()[:120]
+                updates["purpose_source"] = patch.purpose_source or "user"
+            elif patch.purpose_source is not None:
+                updates["purpose_source"] = patch.purpose_source
         if patch.payment_method is not None:
             updates["payment_method"] = patch.payment_method.strip()[:64]
         if patch.amount_cents is not None:
@@ -944,9 +1266,13 @@ def create_app(
             updates["reimburse_amount_cents"] = patch.reimburse_amount_cents
         if patch.reimburse_note is not None:
             updates["reimburse_note"] = patch.reimburse_note.strip()[:120]
+        if patch.confirm_status is not None and not (patch.confirm_status == "pending" and not was_pending):
+            updates["confirm_status"] = patch.confirm_status
+
+        became_confirmed = was_pending and updates.get("confirm_status") == "confirmed"
 
         if not updates:
-            return tx
+            return tx, False
 
         updates["updated_at"] = int(time.time() * 1000)
         set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
@@ -958,8 +1284,12 @@ def create_app(
         assert updated is not None
 
         if (
-            updated["tx_kind"] == "normal"
-            and (patch.purpose is not None or patch.category is not None)
+            updated.get("confirm_status") == "confirmed"
+            and updated["tx_kind"] == "normal"
+            and (
+                (not ignore_stale_ai and (patch.purpose is not None or patch.category is not None))
+                or (became_confirmed and updated.get("purpose_source") == "user")
+            )
             and updated["merchant"]
             and not is_generic_merchant(updated["merchant"])
         ):
@@ -969,7 +1299,105 @@ def create_app(
                 purpose=updated["purpose"],
                 user_id=user_id,
             )
-        return updated
+        return updated, became_confirmed
+
+    @app.post("/api/transactions/confirm-batch")
+    async def confirm_transactions_batch(
+        body: Optional[ConfirmBatchRequest] = Body(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        req = body or ConfirmBatchRequest()
+        where = ["is_deleted = 0", "user_id = ?", "confirm_status = 'pending'"]
+        params: List[Any] = [uid]
+        if req.owner in ("me", "custody"):
+            where.append("owner = ?")
+            params.append(req.owner)
+        if req.tx_ids:
+            placeholders = ",".join("?" for _ in req.tx_ids)
+            where.append(f"id IN ({placeholders})")
+            params.extend([int(x) for x in req.tx_ids])
+        with db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM transactions WHERE {' AND '.join(where)} ORDER BY occurred_at ASC, id ASC",
+                params,
+            ).fetchall()
+        confirmed_items: List[Dict[str, Any]] = []
+        sub_updates: List[Dict[str, Any]] = []
+        phone_updates: List[Dict[str, Any]] = []
+        for r in rows:
+            tx = db.row_to_tx(r)
+            updated, became = _apply_update(tx, TransactionUpdate(confirm_status="confirmed"), user_id=uid)
+            confirmed_items.append(updated)
+            if became:
+                su, pu = _trigger_confirmed_side_effects(
+                    updated, uid=uid, merged=len(updated.get("merged_sources") or []) > 1
+                )
+                if su:
+                    sub_updates.append(su)
+                if pu:
+                    phone_updates.append(pu)
+        return {
+            "ok": True,
+            "confirmed_count": len(confirmed_items),
+            "items": confirmed_items,
+            "subscription_updates": sub_updates,
+            "phone_plan_updates": phone_updates,
+        }
+
+    @app.post("/api/transactions/by-client/{client_event_id}/confirm", response_model=ConfirmResponse)
+    async def confirm_transaction_by_client_id(
+        client_event_id: str,
+        patch: Optional[TransactionUpdate] = Body(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> ConfirmResponse:
+        uid = int(user["id"])
+        tx = db.find_tx_by_client_event_id(client_event_id, user_id=uid)
+        if not tx or tx["is_deleted"]:
+            raise HTTPException(status_code=404, detail="账单不存在")
+        was_confirmed = (tx.get("confirm_status") or "confirmed") == "confirmed"
+        eff_patch = (patch.model_copy(update={"confirm_status": "confirmed"}) if patch is not None else TransactionUpdate(confirm_status="confirmed"))
+        updated, became = _apply_update(tx, eff_patch, user_id=uid)
+        sub_updated: Optional[Dict[str, Any]] = None
+        phone_updated: Optional[Dict[str, Any]] = None
+        if became:
+            sub_updated, phone_updated = _trigger_confirmed_side_effects(
+                updated, uid=uid, merged=len(updated.get("merged_sources") or []) > 1
+            )
+        return ConfirmResponse(
+            ok=True,
+            already_confirmed=was_confirmed,
+            transaction=TransactionOut(**updated),
+            subscription_updated=sub_updated,
+            phone_plan_updated=phone_updated,
+        )
+
+    @app.post("/api/transactions/{tx_id}/confirm", response_model=ConfirmResponse)
+    async def confirm_transaction(
+        tx_id: int,
+        patch: Optional[TransactionUpdate] = Body(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> ConfirmResponse:
+        uid = int(user["id"])
+        tx = db.find_tx_by_id(tx_id, user_id=uid)
+        if not tx or tx["is_deleted"]:
+            raise HTTPException(status_code=404, detail="账单不存在")
+        was_confirmed = (tx.get("confirm_status") or "confirmed") == "confirmed"
+        eff_patch = (patch.model_copy(update={"confirm_status": "confirmed"}) if patch is not None else TransactionUpdate(confirm_status="confirmed"))
+        updated, became = _apply_update(tx, eff_patch, user_id=uid)
+        sub_updated: Optional[Dict[str, Any]] = None
+        phone_updated: Optional[Dict[str, Any]] = None
+        if became:
+            sub_updated, phone_updated = _trigger_confirmed_side_effects(
+                updated, uid=uid, merged=len(updated.get("merged_sources") or []) > 1
+            )
+        return ConfirmResponse(
+            ok=True,
+            already_confirmed=was_confirmed,
+            transaction=TransactionOut(**updated),
+            subscription_updated=sub_updated,
+            phone_plan_updated=phone_updated,
+        )
 
     @app.patch("/api/transactions/{tx_id}", response_model=TransactionOut)
     async def update_transaction(
@@ -981,7 +1409,10 @@ def create_app(
         tx = db.find_tx_by_id(tx_id, user_id=uid)
         if not tx or tx["is_deleted"]:
             raise HTTPException(status_code=404, detail="账单不存在")
-        return TransactionOut(**_apply_update(tx, patch, user_id=uid))
+        updated, became = _apply_update(tx, patch, user_id=uid)
+        if became:
+            _trigger_confirmed_side_effects(updated, uid=uid, merged=len(updated.get("merged_sources") or []) > 1)
+        return TransactionOut(**updated)
 
     @app.patch("/api/transactions/by-client/{client_event_id}", response_model=TransactionOut)
     async def update_transaction_by_client_id(
@@ -993,7 +1424,10 @@ def create_app(
         tx = db.find_tx_by_client_event_id(client_event_id, user_id=uid)
         if not tx or tx["is_deleted"]:
             raise HTTPException(status_code=404, detail="账单不存在")
-        return TransactionOut(**_apply_update(tx, patch, user_id=uid))
+        updated, became = _apply_update(tx, patch, user_id=uid)
+        if became:
+            _trigger_confirmed_side_effects(updated, uid=uid, merged=len(updated.get("merged_sources") or []) > 1)
+        return TransactionOut(**updated)
 
     @app.post("/api/transactions/{tx_id}/reimburse/settle", response_model=TransactionOut)
     async def settle_reimburse(
@@ -1005,12 +1439,42 @@ def create_app(
         if not tx or tx["is_deleted"]:
             raise HTTPException(status_code=404, detail="账单不存在")
         amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
-        updated = _apply_update(
+        updated, _ = _apply_update(
             tx,
             TransactionUpdate(reimburse_status="settled", reimburse_amount_cents=amt),
             user_id=uid,
         )
         return TransactionOut(**updated)
+
+    @app.post("/api/reimburse/settle-batch")
+    async def settle_reimburse_batch(
+        req: ReimburseBatchSettleRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        settled_count = 0
+        total_settled_cents = 0
+        settled_items: List[Dict[str, Any]] = []
+        for tx_id in dict.fromkeys(req.tx_ids):
+            tx = db.find_tx_by_id(int(tx_id), user_id=uid)
+            if not tx or tx["is_deleted"] or tx.get("reimburse_status") != "pending":
+                continue
+            amt = int(tx.get("reimburse_amount_cents") or 0) or int(tx["amount_cents"])
+            updated, _ = _apply_update(
+                tx,
+                TransactionUpdate(reimburse_status="settled", reimburse_amount_cents=amt),
+                user_id=uid,
+            )
+            settled_count += 1
+            total_settled_cents += amt
+            settled_items.append(updated)
+        return {
+            "ok": True,
+            "settled_count": settled_count,
+            "total_settled_cents": total_settled_cents,
+            "total_settled_yuan": round(total_settled_cents / 100.0, 2),
+            "items": settled_items,
+        }
 
     @app.get("/api/reimburse/pending")
     async def list_pending_reimburse(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
@@ -1019,7 +1483,7 @@ def create_app(
             rows = conn.execute(
                 """
                 SELECT * FROM transactions
-                WHERE is_deleted = 0 AND user_id = ? AND reimburse_status = 'pending'
+                WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND reimburse_status = 'pending'
                 ORDER BY occurred_at DESC
                 """,
                 (uid,),
@@ -1075,7 +1539,7 @@ def create_app(
             month_rows = conn.execute(
                 """
                 SELECT * FROM transactions
-                WHERE is_deleted = 0 AND user_id = ? AND occurred_at >= ? AND occurred_at < ?
+                WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND occurred_at >= ? AND occurred_at < ?
                 ORDER BY occurred_at DESC, id DESC
                 """,
                 (uid, start_ms, end_ms),
@@ -1083,7 +1547,7 @@ def create_app(
             prev_rows = conn.execute(
                 """
                 SELECT * FROM transactions
-                WHERE is_deleted = 0 AND user_id = ? AND owner = ? AND tx_kind = 'normal' AND direction = 'expense'
+                WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = ? AND tx_kind = 'normal' AND direction = 'expense'
                   AND occurred_at >= ? AND occurred_at < ?
                 """,
                 (uid, owner, prev_start_ms, prev_end_ms),
@@ -1091,8 +1555,16 @@ def create_app(
             pending_reimb_rows = conn.execute(
                 """
                 SELECT * FROM transactions
-                WHERE is_deleted = 0 AND user_id = ? AND reimburse_status = 'pending'
+                WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND reimburse_status = 'pending'
                 ORDER BY occurred_at DESC
+                """,
+                (uid,),
+            ).fetchall()
+            pending_confirm_rows = conn.execute(
+                """
+                SELECT * FROM transactions
+                WHERE is_deleted = 0 AND confirm_status = 'pending' AND user_id = ?
+                ORDER BY occurred_at DESC, id DESC
                 """,
                 (uid,),
             ).fetchall()
@@ -1102,6 +1574,7 @@ def create_app(
         custody_month_txs = [t for t in all_month_txs if t["owner"] == "custody"]
         prev_txs = [db.row_to_tx(r) for r in prev_rows]
         pending_reimb_txs = [db.row_to_tx(r) for r in pending_reimb_rows]
+        pending_confirm_txs = [db.row_to_tx(r) for r in pending_confirm_rows]
 
         # 统计当月个人或代管账单
         gross_expense_cents = 0
@@ -1192,7 +1665,7 @@ def create_app(
                 """
                 SELECT amount_cents, direction, tx_kind, reimburse_status, reimburse_amount_cents
                 FROM transactions
-                WHERE is_deleted = 0 AND user_id = ? AND owner = 'me' AND tx_kind = 'normal' AND occurred_at > ?
+                WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = 'me' AND tx_kind = 'normal' AND occurred_at > ?
                 """,
                 (uid, my_bal_base_at),
             ).fetchall()
@@ -1274,6 +1747,9 @@ def create_app(
                 "pending_reimburse_count": len(pending_reimb_txs),
                 "pending_reimburse_cents": pending_reimb_cents,
                 "pending_reimburse_yuan": round(pending_reimb_cents / 100.0, 2),
+                "pending_confirm_count": len(pending_confirm_txs),
+                "pending_confirm_cents": sum(int(t["amount_cents"]) for t in pending_confirm_txs if t["direction"] == "expense"),
+                "pending_confirm_yuan": round(sum(int(t["amount_cents"]) for t in pending_confirm_txs if t["direction"] == "expense") / 100.0, 2),
                 "my_balance_configured": my_bal_calibrated,
                 "my_balance_calibrated": my_bal_calibrated,
                 "my_balance_cents": my_bal_cents,
@@ -1295,11 +1771,151 @@ def create_app(
             "by_day": by_day,
             "top_expenses": top_expenses,
             "transactions": owner_txs,
+            "pending_confirm_items": pending_confirm_txs,
             "pending_reimburse_items": pending_reimb_txs,
             "upcoming_precharges": upcoming_precharges,
             "planned_expenses": planned_expenses,
             "budget_groups": budget_plan["groups"],
             "has_category_budget_plan": budget_plan["has_saved_plan"],
+        }
+
+    @app.get("/api/multi-month-trend")
+    async def multi_month_trend(
+        months: int = Query(default=6, ge=2, le=24),
+        end_ym: Optional[str] = Query(default=None, description="截止月份 YYYY-MM，默认当前月"),
+        owner: str = Query(default="me", pattern="^(me|custody)$"),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        """近半年 / 近一年多月收支趋势、月均消费与累计分类/商户复盘（仅统计已确认入账账单）"""
+        uid = int(user["id"])
+        end_ym_str, _, end_ms, _, _, _ = _parse_ym_bounds(end_ym)
+        end_y, end_m = int(end_ym_str[:4]), int(end_ym_str[5:7])
+
+        ym_list: List[str] = []
+        for offset in range(months - 1, -1, -1):
+            total_m = end_y * 12 + (end_m - 1) - offset
+            y_i, m_i = divmod(total_m, 12)
+            ym_list.append(f"{y_i:04d}-{m_i + 1:02d}")
+
+        start_ym_str = ym_list[0]
+        _, start_ms, _, _, _, _ = _parse_ym_bounds(start_ym_str)
+
+        with db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM transactions
+                WHERE is_deleted = 0
+                  AND confirm_status = 'confirmed'
+                  AND user_id = ?
+                  AND owner = ?
+                  AND tx_kind = 'normal'
+                  AND occurred_at >= ?
+                  AND occurred_at < ?
+                ORDER BY occurred_at DESC, id DESC
+                """,
+                (uid, owner, start_ms, end_ms),
+            ).fetchall()
+
+        month_map: Dict[str, Dict[str, int]] = {
+            ym_k: {"net_expense_cents": 0, "income_cents": 0, "expense_count": 0}
+            for ym_k in ym_list
+        }
+        cat_map: Dict[str, Dict[str, int]] = {}
+        merchant_map: Dict[str, Dict[str, int]] = {}
+        total_expense_cents = 0
+        total_income_cents = 0
+        total_count = 0
+
+        for r in rows:
+            t = db.row_to_tx(r)
+            ym_k = dt.datetime.fromtimestamp(t["occurred_at"] / 1000.0, tz=TZ_SHANGHAI).strftime("%Y-%m")
+            bucket = month_map.get(ym_k)
+            if bucket is None:
+                continue
+            if t["direction"] == "expense":
+                eff = _effective_expense_cents(t)
+                bucket["net_expense_cents"] += eff
+                bucket["expense_count"] += 1
+                total_expense_cents += eff
+                total_count += 1
+                if eff > 0:
+                    c_entry = cat_map.setdefault(t["category"], {"amount_cents": 0, "count": 0})
+                    c_entry["amount_cents"] += eff
+                    c_entry["count"] += 1
+                    m_label = (t.get("merchant") or t.get("purpose") or "").strip()
+                    if m_label:
+                        m_entry = merchant_map.setdefault(m_label, {"amount_cents": 0, "count": 0})
+                        m_entry["amount_cents"] += eff
+                        m_entry["count"] += 1
+            elif t["direction"] == "income":
+                amt = int(t["amount_cents"])
+                bucket["income_cents"] += amt
+                total_income_cents += amt
+
+        month_points: List[Dict[str, Any]] = []
+        max_ym = ""
+        max_cents = 0
+        active_months = 0
+        for ym_k in ym_list:
+            info = month_map[ym_k]
+            exp_c = info["net_expense_cents"]
+            inc_c = info["income_cents"]
+            if exp_c > 0:
+                active_months += 1
+            if exp_c > max_cents:
+                max_cents = exp_c
+                max_ym = ym_k
+            month_points.append(
+                {
+                    "ym": ym_k,
+                    "short_label": f"{int(ym_k[5:7])}月",
+                    "net_expense_cents": exp_c,
+                    "net_expense_yuan": round(exp_c / 100.0, 2),
+                    "income_cents": inc_c,
+                    "income_yuan": round(inc_c / 100.0, 2),
+                    "expense_count": info["expense_count"],
+                }
+            )
+
+        avg_cents = round(total_expense_cents / active_months) if active_months > 0 else 0
+        top_categories = [
+            {
+                "category": cat,
+                "amount_cents": info["amount_cents"],
+                "amount_yuan": round(info["amount_cents"] / 100.0, 2),
+                "percent": round(info["amount_cents"] / total_expense_cents * 100.0, 1) if total_expense_cents > 0 else 0.0,
+                "count": info["count"],
+            }
+            for cat, info in sorted(cat_map.items(), key=lambda x: x[1]["amount_cents"], reverse=True)[:6]
+        ]
+        top_merchants = [
+            {
+                "merchant": m,
+                "amount_cents": info["amount_cents"],
+                "amount_yuan": round(info["amount_cents"] / 100.0, 2),
+                "count": info["count"],
+            }
+            for m, info in sorted(merchant_map.items(), key=lambda x: x[1]["amount_cents"], reverse=True)[:5]
+        ]
+
+        return {
+            "owner": owner,
+            "months_requested": months,
+            "start_ym": start_ym_str,
+            "end_ym": end_ym_str,
+            "total_expense_cents": total_expense_cents,
+            "total_expense_yuan": round(total_expense_cents / 100.0, 2),
+            "total_income_cents": total_income_cents,
+            "total_income_yuan": round(total_income_cents / 100.0, 2),
+            "avg_monthly_expense_cents": avg_cents,
+            "avg_monthly_expense_yuan": round(avg_cents / 100.0, 2),
+            "active_months_count": active_months,
+            "total_count": total_count,
+            "max_month_ym": max_ym,
+            "max_month_cents": max_cents,
+            "months": month_points,
+            "top_categories": top_categories,
+            "top_merchants": top_merchants,
         }
 
     # --- 6大类月度预算智能规划（基于上月花费习惯） ---
@@ -1502,7 +2118,8 @@ def create_app(
     @app.get("/api/admin/backup")
     async def download_sqlite_backup(_: Dict[str, Any] = Depends(require_admin)) -> FileResponse:
         stamp = dt.datetime.now(TZ_SHANGHAI).strftime("%Y%m%d-%H%M")
-        fd, tmp_path = tempfile.mkstemp(prefix=f"auto_ledger_backup_{stamp}_", suffix=".db")
+        ext = ".db.enc" if db.is_encrypted else ".db"
+        fd, tmp_path = tempfile.mkstemp(prefix=f"auto_ledger_backup_{stamp}_", suffix=ext)
         os.close(fd)
         os.chmod(tmp_path, 0o600)
         db.create_atomic_backup(tmp_path)
@@ -1510,14 +2127,38 @@ def create_app(
         return FileResponse(
             tmp_path,
             media_type="application/octet-stream",
-            filename=f"auto-ledger-backup-{stamp}.db",
+            filename=f"auto-ledger-backup-{stamp}{ext}",
             background=BackgroundTask(_safe_unlink, tmp_path),
         )
+
+    @app.get("/api/admin/backups")
+    async def admin_list_encrypted_backups(_: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+        return {
+            "encrypted": bool(db.is_encrypted),
+            "backups": list_encrypted_snapshots(backups_dir),
+        }
+
+    @app.post("/api/admin/backups/now")
+    async def admin_trigger_encrypted_backup(_: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+        if not db.is_encrypted:
+            raise HTTPException(status_code=400, detail="当前未开启 ALDB1 全库落盘加密，请使用 /api/admin/backup 导出")
+        dest = create_encrypted_snapshot(db, backups_dir=backups_dir, keep_days=7)
+        if dest is None or not dest.exists():
+            raise HTTPException(status_code=500, detail="加密快照生成失败")
+        st = dest.stat()
+        return {
+            "ok": True,
+            "file_name": dest.name,
+            "size_bytes": int(st.st_size),
+            "modified_at": int(st.st_mtime * 1000),
+            "backups": list_encrypted_snapshots(backups_dir),
+        }
 
     @app.get("/api/admin/export-bundle")
     async def download_cloud_migration_bundle(_: Dict[str, Any] = Depends(require_admin)) -> FileResponse:
         stamp = dt.datetime.now(TZ_SHANGHAI).strftime("%Y%m%d-%H%M")
-        fd_db, tmp_db = tempfile.mkstemp(prefix=f"bundle_db_{stamp}_", suffix=".db")
+        ext = ".db.enc" if db.is_encrypted else ".db"
+        fd_db, tmp_db = tempfile.mkstemp(prefix=f"bundle_db_{stamp}_", suffix=ext)
         os.close(fd_db)
         fd_tar, tmp_tar = tempfile.mkstemp(prefix=f"auto-ledger-cloud-bundle-{stamp}_", suffix=".tar.gz")
         os.close(fd_tar)
@@ -1526,7 +2167,7 @@ def create_app(
             os.chmod(tmp_tar, 0o600)
             db.create_atomic_backup(tmp_db)
             with tarfile.open(tmp_tar, "w:gz") as tar:
-                tar.add(tmp_db, arcname="data/auto_ledger.db")
+                tar.add(tmp_db, arcname=f"data/auto_ledger{ext}")
                 rules_file = updates_dir / "rules.json"
                 if rules_file.exists():
                     tar.add(str(rules_file), arcname="data/updates/rules.json")
@@ -2731,19 +3372,19 @@ def create_app(
 
         with db.connection() as conn:
             today_rows = conn.execute(
-                "SELECT * FROM transactions WHERE is_deleted=0 AND user_id=? AND owner=? AND tx_kind='normal' AND direction='expense' AND occurred_at>=?",
+                "SELECT * FROM transactions WHERE is_deleted=0 AND confirm_status='confirmed' AND user_id=? AND owner=? AND tx_kind='normal' AND direction='expense' AND occurred_at>=?",
                 (uid, owner, today_start),
             ).fetchall()
             week_rows = conn.execute(
-                "SELECT * FROM transactions WHERE is_deleted=0 AND user_id=? AND owner=? AND tx_kind='normal' AND direction='expense' AND occurred_at>=?",
+                "SELECT * FROM transactions WHERE is_deleted=0 AND confirm_status='confirmed' AND user_id=? AND owner=? AND tx_kind='normal' AND direction='expense' AND occurred_at>=?",
                 (uid, owner, week_start),
             ).fetchall()
             month_rows = conn.execute(
-                "SELECT * FROM transactions WHERE is_deleted=0 AND user_id=? AND owner=? AND tx_kind='normal' AND occurred_at>=?",
+                "SELECT * FROM transactions WHERE is_deleted=0 AND confirm_status='confirmed' AND user_id=? AND owner=? AND tx_kind='normal' AND occurred_at>=?",
                 (uid, owner, month_start),
             ).fetchall()
             rows = conn.execute(
-                "SELECT * FROM transactions WHERE is_deleted=0 AND user_id=? AND owner=? AND occurred_at BETWEEN ? AND ?",
+                "SELECT * FROM transactions WHERE is_deleted=0 AND confirm_status='confirmed' AND user_id=? AND owner=? AND occurred_at BETWEEN ? AND ?",
                 (uid, owner, q_start, q_end),
             ).fetchall()
 
@@ -2812,7 +3453,7 @@ def create_app(
         user: Dict[str, Any] = Depends(get_current_user),
     ) -> StreamingResponse:
         uid = int(user["id"])
-        where = ["is_deleted = 0", "user_id = ?"]
+        where = ["is_deleted = 0", "confirm_status = 'confirmed'", "user_id = ?"]
         params: List[Any] = [uid]
         if start_ms is not None:
             where.append("occurred_at >= ?")
@@ -2967,12 +3608,324 @@ def create_app(
     async def list_memories(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         return {"items": db.list_merchant_memories(user_id=int(user["id"]))}
 
-    @app.delete("/api/memories/{merchant_key}")
+    @app.put("/api/memories")
+    async def upsert_memory(
+        req: MerchantMemoryUpsertRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        key = req.merchant_key.strip().lower()
+        cat = req.category.strip() or "其他"
+        purpose = req.purpose.strip()[:120]
+        if len(key) < 2:
+            raise HTTPException(status_code=400, detail="商户关键词至少 2 个字符")
+        now_ms = int(time.time() * 1000)
+        with db.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO merchant_memory(user_id, merchant_key, category, purpose, hit_count, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(user_id, merchant_key) DO UPDATE SET
+                    category = excluded.category,
+                    purpose = excluded.purpose,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, key, cat, purpose, now_ms),
+            )
+        return {"ok": True, "merchant_key": key, "category": cat, "purpose": purpose}
+
+    @app.delete("/api/memories/{merchant_key:path}")
     async def delete_memory(merchant_key: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         uid = int(user["id"])
         with db.connection() as conn:
-            conn.execute("DELETE FROM merchant_memory WHERE user_id = ? AND merchant_key = ?", (uid, merchant_key.lower()))
+            conn.execute("DELETE FROM merchant_memory WHERE user_id = ? AND merchant_key = ?", (uid, merchant_key.strip().lower()))
         return {"ok": True}
+
+    # --- 课程表与考试/学习备忘 CRUD + 教务截图 AI 识别 ---
+
+    @app.get("/api/schedule/bundle")
+    async def get_schedule_bundle(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        uid = int(user["id"])
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        settings = db.get_schedule_settings(user_id=uid)
+        courses = db.list_courses(user_id=uid)
+        memos = [enrich_study_memo(m, today) for m in db.list_study_memos(user_id=uid)]
+        return {"settings": settings, "courses": courses, "memos": memos}
+
+    @app.put("/api/schedule/settings")
+    async def update_schedule_settings_api(
+        payload: ScheduleSettingsUpdate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        updated = db.upsert_schedule_settings(
+            user_id=uid,
+            term_name=payload.term_name,
+            term_start_date=payload.term_start_date,
+            total_weeks=payload.total_weeks,
+            time_slots=[s.model_dump() for s in payload.time_slots] if payload.time_slots else None,
+        )
+        return {"ok": True, "settings": updated}
+
+    def _insert_course_row(uid: int, payload: CourseItemCreate, now_ms: int) -> Dict[str, Any]:
+        ew = max(payload.start_week, payload.end_week)
+        color = payload.color_hex.strip()
+        if not color.startswith("#") or len(color) != 7:
+            color = pick_course_color(payload.name)
+        with db.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO course_items(
+                    user_id, name, room, teacher, day_of_week, start_node, step,
+                    start_week, end_week, week_type, color_hex, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    payload.name.strip(),
+                    payload.room.strip(),
+                    payload.teacher.strip(),
+                    payload.day_of_week,
+                    payload.start_node,
+                    payload.step,
+                    payload.start_week,
+                    ew,
+                    payload.week_type,
+                    color,
+                    payload.note.strip(),
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            cid = int(cur.lastrowid)
+        return db.find_course(cid, user_id=uid)  # type: ignore[return-value]
+
+    @app.post("/api/schedule/courses")
+    async def create_course_api(
+        payload: CourseItemCreate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        created = _insert_course_row(uid, payload, int(time.time() * 1000))
+        return {"ok": True, "course": created}
+
+    @app.put("/api/schedule/courses/{course_id}")
+    async def update_course_api(
+        course_id: int,
+        payload: CourseItemUpdate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_course(course_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="课程不存在")
+        data = payload.model_dump(exclude_none=True)
+        for k in ("name", "room", "teacher", "color_hex", "note"):
+            if k in data and isinstance(data[k], str):
+                data[k] = data[k].strip()
+        sw = int(data.get("start_week", existing["start_week"]))
+        ew = int(data.get("end_week", existing["end_week"]))
+        if ew < sw:
+            data["end_week"] = sw
+        if "color_hex" in data and (not str(data["color_hex"]).startswith("#") or len(str(data["color_hex"])) != 7):
+            data["color_hex"] = pick_course_color(str(data.get("name") or existing["name"]))
+        if not data:
+            return {"ok": True, "course": existing}
+        data["updated_at"] = int(time.time() * 1000)
+        set_sql = ", ".join(f"{k} = ?" for k in data.keys())
+        with db.connection() as conn:
+            conn.execute(
+                f"UPDATE course_items SET {set_sql} WHERE id = ? AND user_id = ?",
+                list(data.values()) + [course_id, uid],
+            )
+        return {"ok": True, "course": db.find_course(course_id, user_id=uid)}
+
+    @app.delete("/api/schedule/courses/{course_id}")
+    async def delete_course_api(course_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        uid = int(user["id"])
+        with db.connection() as conn:
+            cur = conn.execute("DELETE FROM course_items WHERE id = ? AND user_id = ?", (course_id, uid))
+        if cur.rowcount <= 0:
+            raise HTTPException(status_code=404, detail="课程不存在")
+        return {"ok": True}
+
+    @app.post("/api/schedule/courses/import-batch")
+    async def import_courses_batch_api(
+        req: CourseBatchImportRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        now_ms = int(time.time() * 1000)
+        if req.term_name and req.term_name.strip():
+            db.upsert_schedule_settings(user_id=uid, term_name=req.term_name.strip())
+        if req.replace_all:
+            with db.connection() as conn:
+                conn.execute("DELETE FROM course_items WHERE user_id = ?", (uid,))
+            existing_sigs = set()
+        else:
+            existing_sigs = {
+                (
+                    c["name"].strip().lower(),
+                    int(c["day_of_week"]),
+                    int(c["start_node"]),
+                    c["week_type"],
+                    int(c["start_week"]),
+                    int(c["end_week"]),
+                )
+                for c in db.list_courses(user_id=uid)
+            }
+        inserted = 0
+        skipped = 0
+        for item in req.courses:
+            sig = (
+                item.name.strip().lower(),
+                int(item.day_of_week),
+                int(item.start_node),
+                item.week_type,
+                int(item.start_week),
+                int(item.end_week),
+            )
+            if sig in existing_sigs:
+                skipped += 1
+                continue
+            existing_sigs.add(sig)
+            _insert_course_row(uid, item, now_ms)
+            inserted += 1
+        return {
+            "ok": True,
+            "inserted_count": inserted,
+            "skipped_count": skipped,
+            "courses": db.list_courses(user_id=uid),
+        }
+
+    def _insert_memo_row(uid: int, payload: StudyMemoCreate, now_ms: int) -> Dict[str, Any]:
+        color = payload.color_hex.strip()
+        if not color.startswith("#") or len(color) != 7:
+            color = pick_course_color(payload.course_name or payload.title)
+        with db.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO study_memos(
+                    user_id, kind, course_name, title, exam_date, start_time, end_time,
+                    location, seat, remind_days_before, is_done, color_hex, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    payload.kind,
+                    payload.course_name.strip(),
+                    payload.title.strip(),
+                    payload.exam_date.strip(),
+                    payload.start_time.strip(),
+                    payload.end_time.strip(),
+                    payload.location.strip(),
+                    payload.seat.strip(),
+                    payload.remind_days_before,
+                    1 if payload.is_done else 0,
+                    color,
+                    payload.note.strip(),
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            mid = int(cur.lastrowid)
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        return enrich_study_memo(db.find_study_memo(mid, user_id=uid), today)  # type: ignore[arg-type]
+
+    @app.post("/api/schedule/memos")
+    async def create_study_memo_api(
+        payload: StudyMemoCreate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        created = _insert_memo_row(uid, payload, int(time.time() * 1000))
+        return {"ok": True, "memo": created}
+
+    @app.put("/api/schedule/memos/{memo_id}")
+    async def update_study_memo_api(
+        memo_id: int,
+        payload: StudyMemoUpdate,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        existing = db.find_study_memo(memo_id, user_id=uid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="考试或备忘不存在")
+        data = payload.model_dump(exclude_none=True)
+        for k in ("course_name", "title", "exam_date", "start_time", "end_time", "location", "seat", "color_hex", "note"):
+            if k in data and isinstance(data[k], str):
+                data[k] = data[k].strip()
+        if "is_done" in data:
+            data["is_done"] = 1 if data["is_done"] else 0
+        if not data:
+            return {"ok": True, "memo": enrich_study_memo(existing, dt.datetime.now(TZ_SHANGHAI).date())}
+        data["updated_at"] = int(time.time() * 1000)
+        set_sql = ", ".join(f"{k} = ?" for k in data.keys())
+        with db.connection() as conn:
+            conn.execute(
+                f"UPDATE study_memos SET {set_sql} WHERE id = ? AND user_id = ?",
+                list(data.values()) + [memo_id, uid],
+            )
+        updated = db.find_study_memo(memo_id, user_id=uid)
+        return {"ok": True, "memo": enrich_study_memo(updated, dt.datetime.now(TZ_SHANGHAI).date()) if updated else None}
+
+    @app.delete("/api/schedule/memos/{memo_id}")
+    async def delete_study_memo_api(memo_id: int, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        uid = int(user["id"])
+        with db.connection() as conn:
+            cur = conn.execute("DELETE FROM study_memos WHERE id = ? AND user_id = ?", (memo_id, uid))
+        if cur.rowcount <= 0:
+            raise HTTPException(status_code=404, detail="考试或备忘不存在")
+        return {"ok": True}
+
+    @app.post("/api/schedule/memos/import-batch")
+    async def import_study_memos_batch_api(
+        req: StudyMemoBatchImportRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        uid = int(user["id"])
+        now_ms = int(time.time() * 1000)
+        today = dt.datetime.now(TZ_SHANGHAI).date()
+        existing_sigs = {
+            (m["title"].strip().lower(), m["exam_date"].strip(), m["start_time"].strip())
+            for m in db.list_study_memos(user_id=uid)
+        }
+        inserted = 0
+        skipped = 0
+        for item in req.memos:
+            sig = (item.title.strip().lower(), item.exam_date.strip(), item.start_time.strip())
+            if sig in existing_sigs:
+                skipped += 1
+                continue
+            existing_sigs.add(sig)
+            _insert_memo_row(uid, item, now_ms)
+            inserted += 1
+        memos = [enrich_study_memo(m, today) for m in db.list_study_memos(user_id=uid)]
+        return {"ok": True, "inserted_count": inserted, "skipped_count": skipped, "memos": memos}
+
+    @app.post("/api/schedule/parse-screenshot")
+    async def api_parse_schedule_screenshot(
+        payload: ScheduleScreenshotParseRequest,
+        _: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        safe_base_url = ""
+        if payload.client_llm_base_url.strip():
+            try:
+                safe_base_url = validate_public_https_url(payload.client_llm_base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"自定义大模型地址不安全：{exc}")
+        settings = db.get_settings()
+        parsed = await parse_schedule_screenshot(
+            settings=settings,
+            image_base64=payload.image_base64,
+            mime_type=payload.mime_type,
+            ocr_lines=payload.ocr_lines,
+            hint=payload.hint,
+            client_api_key=payload.client_llm_api_key,
+            client_base_url=safe_base_url,
+            client_model=payload.client_llm_model,
+        )
+        return {"ok": True, "result": parsed}
 
     @app.get("/api/bot/summary")
     async def bot_summary(

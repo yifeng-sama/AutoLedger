@@ -136,6 +136,18 @@ while IFS= read -r pf; do
   fi
 done < <(python3 -c 'import json,sys; [print(x["patch_file"]) for x in json.load(open(sys.argv[1]))]' "$PATCH_META_JSON")
 
+# 4. 本地预下载纯 Python kyber-py wheel，避免云端内网 PyPI 镜像超时
+if command -v uv >/dev/null 2>&1; then
+  uv run --with pip python -m pip download --no-deps --only-binary=:all: -q -d "$TMP_DIR" kyber-py==1.2.0 2>/dev/null || true
+fi
+KYBER_WHL="$(ls "$TMP_DIR"/kyber_py-*.whl 2>/dev/null | head -n 1 || true)"
+KYBER_INSTALL_CMD="if ! ${REMOTE_APP}/.venv/bin/python -c 'import kyber_py' 2>/dev/null; then ${REMOTE_APP}/.venv/bin/pip install --no-cache-dir -r ${REMOTE_APP}/requirements.txt; fi"
+if [ -n "$KYBER_WHL" ] && [ -f "$KYBER_WHL" ]; then
+  UPLOAD_FILES+=("$KYBER_WHL")
+  KYBER_WHL_NAME="$(basename "$KYBER_WHL")"
+  KYBER_INSTALL_CMD="if ! ${REMOTE_APP}/.venv/bin/python -c 'import kyber_py' 2>/dev/null; then ${REMOTE_APP}/.venv/bin/pip install --no-cache-dir --no-index --find-links=/tmp kyber-py==1.2.0; fi; rm -f /tmp/${KYBER_WHL_NAME}"
+fi
+
 echo ">>> 1/2 正在上传 v${VER_NAME} 后端代码包 + OTA 全量包 ($SIZE_MB) + ${#PATCH_NAMES[@]} 个增量补丁到 $REMOTE ..."
 scp -o ServerAliveInterval=10 "${UPLOAD_FILES[@]}" "${REMOTE}:/tmp/"
 
@@ -153,6 +165,7 @@ ssh -o ServerAliveInterval=10 "$REMOTE" "set -e
   mv -f /tmp/${FILE_NAME} /tmp/latest.json ${REMOTE_APP}/data/updates/
   ${PATCH_MV_CMD}
   rm -f /tmp/app_code.tar.gz
+  ${KYBER_INSTALL_CMD}
   if ! id -u autoledger >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin autoledger
   fi
@@ -171,6 +184,7 @@ Group=autoledger
 WorkingDirectory=/opt/auto-ledger-cloud
 EnvironmentFile=/opt/auto-ledger-cloud/.env
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DB_FLUSH_DEBOUNCE_SECONDS=0.25
 ExecStart=/opt/auto-ledger-cloud/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8765 --workers 1
 Restart=always
 RestartSec=3

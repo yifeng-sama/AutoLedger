@@ -26,6 +26,7 @@ class TransactionIngest(BaseModel):
     reimburse_status: str = Field(default="none", pattern="^(none|pending|settled)$")
     reimburse_amount_cents: int = Field(default=0, ge=0)
     reimburse_note: str = Field(default="")
+    confirm_status: str = Field(default="confirmed", pattern="^(pending|confirmed)$")
 
 
 class TransactionUpdate(BaseModel):
@@ -42,6 +43,7 @@ class TransactionUpdate(BaseModel):
     reimburse_status: Optional[str] = Field(default=None, pattern="^(none|pending|settled)$")
     reimburse_amount_cents: Optional[int] = Field(default=None, ge=0)
     reimburse_note: Optional[str] = None
+    confirm_status: Optional[str] = Field(default=None, pattern="^(pending|confirmed)$")
 
 
 class TransactionOut(BaseModel):
@@ -70,17 +72,41 @@ class TransactionOut(BaseModel):
     reimbursed_at: Optional[int] = None
     merged_sources: List[dict[str, Any]]
     merged_event_ids: List[str]
+    confirm_status: str = "confirmed"
     is_deleted: bool
     created_at: int
     updated_at: int
 
 
 class IngestResponse(BaseModel):
-    status: str  # created | merged | duplicate
+    status: str  # created | merged | duplicate | confirmed
     merged: bool
     transaction: TransactionOut
     subscription_updated: Optional[Dict[str, Any]] = None
     phone_plan_updated: Optional[Dict[str, Any]] = None
+
+
+class ConfirmResponse(BaseModel):
+    ok: bool = True
+    already_confirmed: bool = False
+    transaction: TransactionOut
+    subscription_updated: Optional[Dict[str, Any]] = None
+    phone_plan_updated: Optional[Dict[str, Any]] = None
+
+
+class ConfirmBatchRequest(BaseModel):
+    tx_ids: Optional[List[int]] = None
+    owner: Optional[str] = Field(default=None, pattern="^(me|custody)$")
+
+
+class ReimburseBatchSettleRequest(BaseModel):
+    tx_ids: List[int] = Field(..., min_length=1, max_length=200)
+
+
+class MerchantMemoryUpsertRequest(BaseModel):
+    merchant_key: str = Field(..., min_length=1, max_length=64)
+    category: str = Field(..., min_length=1, max_length=32)
+    purpose: str = Field(default="", max_length=120)
 
 
 class SettingsUpdate(BaseModel):
@@ -454,3 +480,94 @@ class HistoryImportDecisionItem(BaseModel):
 class HistoryImportCommitRequest(BaseModel):
     owner: str = Field(default="me", pattern="^(me|custody)$")
     decisions: List[HistoryImportDecisionItem] = Field(..., min_length=1, max_length=500)
+
+
+class TimeSlotItem(BaseModel):
+    node: int = Field(..., ge=1, le=16)
+    start: str = Field(..., pattern="^\\d{2}:\\d{2}$")
+    end: str = Field(..., pattern="^\\d{2}:\\d{2}$")
+
+
+class ScheduleSettingsUpdate(BaseModel):
+    term_name: Optional[str] = Field(default=None, max_length=32)
+    term_start_date: Optional[str] = Field(default=None, pattern="^\\d{4}-\\d{2}-\\d{2}$")
+    total_weeks: Optional[int] = Field(default=None, ge=1, le=30)
+    time_slots: Optional[List[TimeSlotItem]] = Field(default=None, min_length=1, max_length=16)
+
+
+class CourseItemCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    room: str = Field(default="", max_length=60)
+    teacher: str = Field(default="", max_length=40)
+    day_of_week: int = Field(..., ge=1, le=7)
+    start_node: int = Field(..., ge=1, le=14)
+    step: int = Field(default=2, ge=1, le=6)
+    start_week: int = Field(default=1, ge=1, le=30)
+    end_week: int = Field(default=16, ge=1, le=30)
+    week_type: str = Field(default="all", pattern="^(all|odd|even)$")
+    color_hex: str = Field(default="", max_length=12)
+    note: str = Field(default="", max_length=160)
+
+
+class CourseItemUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    room: Optional[str] = Field(default=None, max_length=60)
+    teacher: Optional[str] = Field(default=None, max_length=40)
+    day_of_week: Optional[int] = Field(default=None, ge=1, le=7)
+    start_node: Optional[int] = Field(default=None, ge=1, le=14)
+    step: Optional[int] = Field(default=None, ge=1, le=6)
+    start_week: Optional[int] = Field(default=None, ge=1, le=30)
+    end_week: Optional[int] = Field(default=None, ge=1, le=30)
+    week_type: Optional[str] = Field(default=None, pattern="^(all|odd|even)$")
+    color_hex: Optional[str] = Field(default=None, max_length=12)
+    note: Optional[str] = Field(default=None, max_length=160)
+
+
+class CourseBatchImportRequest(BaseModel):
+    replace_all: bool = False
+    term_name: Optional[str] = Field(default=None, max_length=32)
+    courses: List[CourseItemCreate] = Field(default_factory=list, max_length=100)
+
+
+class StudyMemoCreate(BaseModel):
+    kind: str = Field(default="exam", pattern="^(exam|memo)$")
+    course_name: str = Field(default="", max_length=60)
+    title: str = Field(..., min_length=1, max_length=80)
+    exam_date: str = Field(..., pattern="^\\d{4}-\\d{2}-\\d{2}$")
+    start_time: str = Field(default="", max_length=10)
+    end_time: str = Field(default="", max_length=10)
+    location: str = Field(default="", max_length=80)
+    seat: str = Field(default="", max_length=24)
+    remind_days_before: int = Field(default=3, ge=0, le=30)
+    is_done: bool = False
+    color_hex: str = Field(default="", max_length=12)
+    note: str = Field(default="", max_length=160)
+
+
+class StudyMemoUpdate(BaseModel):
+    kind: Optional[str] = Field(default=None, pattern="^(exam|memo)$")
+    course_name: Optional[str] = Field(default=None, max_length=60)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    exam_date: Optional[str] = Field(default=None, pattern="^\\d{4}-\\d{2}-\\d{2}$")
+    start_time: Optional[str] = Field(default=None, max_length=10)
+    end_time: Optional[str] = Field(default=None, max_length=10)
+    location: Optional[str] = Field(default=None, max_length=80)
+    seat: Optional[str] = Field(default=None, max_length=24)
+    remind_days_before: Optional[int] = Field(default=None, ge=0, le=30)
+    is_done: Optional[bool] = None
+    color_hex: Optional[str] = Field(default=None, max_length=12)
+    note: Optional[str] = Field(default=None, max_length=160)
+
+
+class StudyMemoBatchImportRequest(BaseModel):
+    memos: List[StudyMemoCreate] = Field(default_factory=list, max_length=60)
+
+
+class ScheduleScreenshotParseRequest(BaseModel):
+    image_base64: str = Field(default="", max_length=8_000_000)
+    mime_type: str = Field(default="image/jpeg", max_length=32)
+    ocr_lines: List[str] = Field(default_factory=list, max_length=400)
+    hint: str = Field(default="auto", pattern="^(auto|timetable|weekly_only|exam)$")
+    client_llm_api_key: str = Field(default="", max_length=256)
+    client_llm_base_url: str = Field(default="", max_length=256)
+    client_llm_model: str = Field(default="", max_length=64)

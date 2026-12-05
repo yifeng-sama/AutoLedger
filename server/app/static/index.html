@@ -169,6 +169,17 @@
     </div>
   </section>
 
+  <section class="card" id="pending-confirm-card" style="display:none;border-left:4px solid #d97706">
+    <h2>
+      <span>待确认入账（已上云，确认后合并入账本）</span>
+      <span style="display:flex;align-items:center;gap:8px">
+        <span class="muted" id="confirm-card-total"></span>
+        <button class="sm primary" id="btn-confirm-all" onclick="confirmAllPending()">全部确认入账</button>
+      </span>
+    </h2>
+    <div id="pending-confirm-list"></div>
+  </section>
+
   <section class="card" id="pending-reimb-card" style="display:none">
     <h2><span>🧾 待报销 / AA 待收款（一键核销）</span><span class="muted" id="reimb-card-total"></span></h2>
     <div id="pending-reimb-list"></div>
@@ -439,6 +450,7 @@ async function loadOverview() {
 
     renderPie(OVERVIEW.by_category);
     renderDayChart(OVERVIEW.by_day);
+    renderPendingConfirm(OVERVIEW.pending_confirm_items || []);
     renderPendingReimburse(OVERVIEW.pending_reimburse_items || []);
     renderTxTable();
   } catch (e) { if (e.message !== 'Unauthorized') toast('加载失败：' + e.message); }
@@ -492,6 +504,42 @@ function renderDayChart(days) {
       <div class="day-lbl">${d.day}</div>
     </div>`;
   }).join('');
+}
+
+function renderPendingConfirm(items) {
+  const card = document.getElementById('pending-confirm-card');
+  if (!items.length) { card.style.display = 'none'; return; }
+  card.style.display = 'block';
+  const sum = items.reduce((a, b) => a + (b.direction === 'expense' ? b.amount_cents : 0), 0) / 100;
+  document.getElementById('confirm-card-total').textContent = `共 ${items.length} 笔 · ¥${sum.toFixed(2)}`;
+  document.getElementById('btn-confirm-all').style.display = items.length > 1 ? 'inline-block' : 'none';
+  document.getElementById('pending-confirm-list').innerHTML = items.map(t => {
+    const sign = t.direction === 'income' ? '+' : '-';
+    const ownerTag = t.owner === 'custody' ? '<span class="badge b-custody">亲属卡</span>' : '';
+    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid #f1f5f9">
+      <div>
+        <strong>${esc(t.purpose || t.merchant || '未命名')}</strong>${ownerTag}
+        <span class="muted"> · ${esc(t.category)} · ${esc(t.payment_method || t.channel)} · ${fmtTime(t.occurred_at)}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
+        <strong>${sign}¥${t.amount_yuan.toFixed(2)}</strong>
+        <button class="sm primary" onclick="confirmPendingTx(${t.id})">确认入账</button>
+        <button class="sm danger" onclick="delTx(${t.id})">忽略</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function confirmPendingTx(id) {
+  await api(`/api/transactions/${id}/confirm`, { method: 'POST', body: '{}' });
+  toast('已确认并合并入账本');
+  loadOverview();
+}
+
+async function confirmAllPending() {
+  const res = await api('/api/transactions/confirm-batch', { method: 'POST', body: '{}' });
+  toast(`已合并 ${res.confirmed_count || 0} 笔账单入账本`);
+  loadOverview();
 }
 
 function renderPendingReimburse(items) {

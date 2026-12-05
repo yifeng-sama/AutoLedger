@@ -2586,6 +2586,1194 @@ class AutoLedgerServerTests(unittest.TestCase):
         )
         self.assertEqual(r_ssrf2.status_code, 400)
 
+    def test_v2215_pending_confirm_cloud_staging_and_merge(self) -> None:
+        import datetime as dt
+
+        now = int(time.time() * 1000)
+        today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+
+        # 0. 先建一个自动续费会员，验证 pending 阶段绝不提前校准，确认入账后才校准
+        r_sub = self.client.post(
+            "/api/subscriptions",
+            headers=self.headers,
+            json={
+                "name": "测试音乐会员",
+                "amount_cents": 1500,
+                "billing_cycle": "monthly",
+                "expire_date": (today + dt.timedelta(days=2)).strftime("%Y-%m-%d"),
+                "auto_renew": True,
+                "category": "娱乐",
+            },
+        )
+        self.assertEqual(r_sub.status_code, 200)
+        sub_id = r_sub.json()["subscription"]["id"]
+
+        # 1. 设备 A 微信捕获直接上云（confirm_status='pending'）
+        r1 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-wx-1",
+                "occurred_at": now,
+                "amount_cents": 3500,
+                "direction": "expense",
+                "channel": "wechat",
+                "payment_method": "微信支付",
+                "merchant": "霸王茶姬",
+                "category": "餐饮",
+                "purpose": "霸王茶姬",
+                "purpose_source": "auto",
+                "device_name": "PhoneA",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        tx1 = r1.json()["transaction"]
+        self.assertEqual(tx1["confirm_status"], "pending")
+
+        # 2. 跨设备合并：设备 B 工行短信也以 pending 上云 -> 合并为同一条 pending 记录，且仍未入正式账本
+        r2 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-sms-1",
+                "occurred_at": now + 4000,
+                "amount_cents": 3500,
+                "direction": "expense",
+                "channel": "sms_icbc",
+                "payment_method": "工行(8888)",
+                "card_last4": "8888",
+                "merchant": "财付通",
+                "device_name": "PhoneB",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(r2.json()["merged"])
+        self.assertEqual(r2.json()["transaction"]["id"], tx1["id"])
+        self.assertEqual(r2.json()["transaction"]["confirm_status"], "pending")
+        self.assertIn("8888", r2.json()["transaction"]["payment_method"])
+
+        # 3. 正式账本 / 月览 / stats / export.csv / 预算均不包含 pending 记录，仅出现在 pending_confirm_items
+        ov1 = self.client.get("/api/monthly-overview", headers=self.headers).json()
+        self.assertEqual(ov1["summary"]["net_expense_cents"], 0)
+        self.assertEqual(ov1["summary"]["expense_count"], 0)
+        self.assertEqual(ov1["summary"]["pending_confirm_count"], 1)
+        self.assertEqual(ov1["summary"]["pending_confirm_cents"], 3500)
+        self.assertEqual(len(ov1["transactions"]), 0)
+        self.assertEqual(len(ov1["pending_confirm_items"]), 1)
+        self.assertEqual(ov1["pending_confirm_items"][0]["id"], tx1["id"])
+
+        txs_default = self.client.get("/api/transactions", headers=self.headers).json()
+        self.assertEqual(txs_default["total"], 0)
+        txs_pending = self.client.get("/api/transactions?confirm_status=pending", headers=self.headers).json()
+        self.assertEqual(txs_pending["total"], 1)
+        stats1 = self.client.get("/api/stats", headers=self.headers).json()
+        self.assertEqual(stats1["month_expense_yuan"], 0.0)
+        csv1 = self.client.get("/api/export.csv", headers=self.headers).text
+        self.assertNotIn("霸王茶姬", csv1)
+
+        # 4. 通知栏按 client_event_id 确认并修改目的 -> 合并入正式账本
+        r_cf1 = self.client.post(
+            "/api/transactions/by-client/pending-wx-1/confirm",
+            headers=self.headers,
+            json={"purpose": "下午茶请客", "category": "餐饮"},
+        )
+        self.assertEqual(r_cf1.status_code, 200)
+        self.assertFalse(r_cf1.json()["already_confirmed"])
+        self.assertEqual(r_cf1.json()["transaction"]["confirm_status"], "confirmed")
+        self.assertEqual(r_cf1.json()["transaction"]["purpose"], "下午茶请客")
+
+        # 4.5 过期的异步 AI PATCH 绝不可覆盖用户已确认的目的
+        r_stale_ai = self.client.patch(
+            "/api/transactions/by-client/pending-wx-1",
+            headers=self.headers,
+            json={"purpose": "AI误猜", "purpose_source": "ai", "category": "其他"},
+        )
+        self.assertEqual(r_stale_ai.status_code, 200)
+        self.assertEqual(r_stale_ai.json()["purpose"], "下午茶请客")
+        self.assertEqual(r_stale_ai.json()["category"], "餐饮")
+
+        ov2 = self.client.get("/api/monthly-overview", headers=self.headers).json()
+        self.assertEqual(ov2["summary"]["net_expense_cents"], 3500)
+        self.assertEqual(ov2["summary"]["expense_count"], 1)
+        self.assertEqual(ov2["summary"]["pending_confirm_count"], 0)
+        self.assertEqual(len(ov2["transactions"]), 1)
+        self.assertEqual(len(ov2["pending_confirm_items"]), 0)
+        csv2 = self.client.get("/api/export.csv", headers=self.headers).text
+        self.assertIn("下午茶请客", csv2)
+
+        # 5. 待确认的会员续费：pending 阶段不校准会员，批量确认后自动校准会员价格与到期日
+        r_m1 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-sub-1",
+                "occurred_at": now + 60_000,
+                "amount_cents": 1800,
+                "direction": "expense",
+                "channel": "alipay",
+                "merchant": "测试音乐会员",
+                "category": "娱乐",
+                "purpose": "测试音乐会员自动续费",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r_m1.status_code, 200)
+        self.assertIsNone(r_m1.json()["subscription_updated"])
+
+        # 再加一笔待确认的误记账单并直接撤销删除，确保不会进入账本也不能被重复上传复活
+        r_undo = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-undo-1",
+                "occurred_at": now + 90_000,
+                "amount_cents": 9900,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "误记测试",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r_undo.status_code, 200)
+        self.assertEqual(
+            self.client.delete("/api/transactions/by-client/pending-undo-1", headers=self.headers).status_code,
+            200,
+        )
+        r_resurrect = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-undo-1",
+                "occurred_at": now + 90_000,
+                "amount_cents": 9900,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "误记测试",
+                "confirm_status": "confirmed",
+            },
+        )
+        self.assertEqual(r_resurrect.status_code, 200)
+        self.assertTrue(r_resurrect.json()["transaction"]["is_deleted"])
+
+        # 批量确认剩余待确认项 -> 仅合并 pending-sub-1 并校准会员价格为 18.00
+        r_batch = self.client.post("/api/transactions/confirm-batch", headers=self.headers, json={})
+        self.assertEqual(r_batch.status_code, 200)
+        self.assertEqual(r_batch.json()["confirmed_count"], 1)
+        self.assertEqual(len(r_batch.json()["subscription_updates"]), 1)
+        subs = self.client.get("/api/subscriptions", headers=self.headers).json()["items"]
+        target_sub = next(s for s in subs if s["id"] == sub_id)
+        self.assertEqual(target_sub["amount_cents"], 1800)
+
+        # 6. 已确认账单晚到一条 pending 银行短信融合时，必须保持 confirmed 不倒退
+        r_late = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "pending-late-sms",
+                "occurred_at": now + 62_000,
+                "amount_cents": 1800,
+                "direction": "expense",
+                "channel": "sms_cmb",
+                "card_last4": "6666",
+                "merchant": "支付宝",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r_late.status_code, 200)
+        self.assertTrue(r_late.json()["merged"])
+        self.assertEqual(r_late.json()["transaction"]["confirm_status"], "confirmed")
+
+    def test_v2217_multi_month_trend_and_search(self) -> None:
+        import datetime as dt
+
+        tz = dt.timezone(dt.timedelta(hours=8))
+        ts_oct = int(dt.datetime(2026, 10, 12, 12, 0, tzinfo=tz).timestamp() * 1000)
+        ts_nov = int(dt.datetime(2026, 11, 15, 18, 0, tzinfo=tz).timestamp() * 1000)
+        ts_dec = int(dt.datetime(2026, 12, 3, 9, 30, tzinfo=tz).timestamp() * 1000)
+
+        for idx, (ts, amt, cat, mer, status) in enumerate([
+            (ts_oct, 12000, "餐饮", "海底捞", "confirmed"),
+            (ts_nov, 8000, "交通", "滴滴出行", "confirmed"),
+            (ts_dec, 4000, "餐饮", "海底捞", "confirmed"),
+            (ts_dec + 1000, 99999, "购物", "未确认干扰项", "pending"),
+        ]):
+            r = self.client.post(
+                "/api/transactions",
+                headers=self.headers,
+                json={
+                    "client_event_id": f"trend-ev-{idx}",
+                    "occurred_at": ts,
+                    "amount_cents": amt,
+                    "direction": "expense",
+                    "channel": "wechat",
+                    "merchant": mer,
+                    "category": cat,
+                    "purpose": mer,
+                    "confirm_status": status,
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+
+        tr = self.client.get(
+            "/api/multi-month-trend?months=6&end_ym=2026-12&owner=me",
+            headers=self.headers,
+        )
+        self.assertEqual(tr.status_code, 200)
+        data = tr.json()
+        self.assertEqual(len(data["months"]), 6)
+        self.assertEqual(data["start_ym"], "2026-07")
+        self.assertEqual(data["end_ym"], "2026-12")
+        # pending 99999 不应计入多月趋势
+        self.assertEqual(data["total_expense_cents"], 24000)
+        self.assertEqual(data["active_months_count"], 3)
+        self.assertEqual(data["avg_monthly_expense_cents"], 8000)
+        self.assertEqual(data["max_month_ym"], "2026-10")
+        self.assertEqual(data["max_month_cents"], 12000)
+        self.assertEqual(data["top_categories"][0]["category"], "餐饮")
+        self.assertEqual(data["top_categories"][0]["amount_cents"], 16000)
+        self.assertEqual(data["top_merchants"][0]["merchant"], "海底捞")
+        self.assertEqual(data["top_merchants"][0]["count"], 2)
+
+        # 全局搜索只匹配已确认账单
+        sr = self.client.get("/api/transactions?keyword=海底捞&owner=me", headers=self.headers)
+        self.assertEqual(sr.status_code, 200)
+        self.assertEqual(sr.json()["total"], 2)
+
+    def test_v2218_all_banks_memory_and_batch_reimburse(self) -> None:
+        now = int(time.time() * 1000)
+
+        # 1. 新扩充银行（建行 sms_ccb）与微信跨设备融合
+        r_wx = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "ccb-wx-1",
+                "occurred_at": now,
+                "amount_cents": 6600,
+                "direction": "expense",
+                "channel": "wechat",
+                "payment_method": "微信支付",
+                "merchant": "山姆会员商店",
+                "category": "购物",
+                "purpose": "采买日用品",
+                "reimburse_status": "pending",
+                "reimburse_amount_cents": 3300,
+                "confirm_status": "confirmed",
+            },
+        )
+        self.assertEqual(r_wx.status_code, 200)
+        tx1_id = r_wx.json()["transaction"]["id"]
+
+        r_ccb = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "ccb-sms-1",
+                "occurred_at": now + 5000,
+                "amount_cents": 6600,
+                "direction": "expense",
+                "channel": "sms_ccb",
+                "card_last4": "4321",
+                "merchant": "财付通",
+                "confirm_status": "pending",
+            },
+        )
+        self.assertEqual(r_ccb.status_code, 200)
+        self.assertTrue(r_ccb.json()["merged"])
+        self.assertEqual(r_ccb.json()["transaction"]["id"], tx1_id)
+        self.assertIn("建行(4321)", r_ccb.json()["transaction"]["payment_method"])
+
+        # 2. 第二笔待报销账单 + 批量核销接口
+        r_tx2 = self.client.post(
+            "/api/transactions",
+            headers=self.headers,
+            json={
+                "client_event_id": "reimb-batch-2",
+                "occurred_at": now + 60_000,
+                "amount_cents": 10000,
+                "direction": "expense",
+                "channel": "alipay",
+                "merchant": "川菜馆",
+                "category": "餐饮",
+                "purpose": "聚餐AA",
+                "reimburse_status": "pending",
+                "reimburse_amount_cents": 5000,
+                "confirm_status": "confirmed",
+            },
+        )
+        self.assertEqual(r_tx2.status_code, 200)
+        tx2_id = r_tx2.json()["transaction"]["id"]
+
+        r_batch = self.client.post(
+            "/api/reimburse/settle-batch",
+            headers=self.headers,
+            json={"tx_ids": [tx1_id, tx2_id]},
+        )
+        self.assertEqual(r_batch.status_code, 200)
+        self.assertEqual(r_batch.json()["settled_count"], 2)
+        self.assertEqual(r_batch.json()["total_settled_cents"], 8300)
+
+        pend = self.client.get("/api/reimburse/pending", headers=self.headers).json()
+        self.assertEqual(pend["count"], 0)
+
+        # 3. 商户记忆新增/修改/查询/删除全链路
+        r_up = self.client.put(
+            "/api/memories",
+            headers=self.headers,
+            json={"merchant_key": "星巴克", "category": "餐饮", "purpose": "美式咖啡"},
+        )
+        self.assertEqual(r_up.status_code, 200)
+        mems = self.client.get("/api/memories", headers=self.headers).json()["items"]
+        hit = next((m for m in mems if m["merchant_key"] == "星巴克"), None)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["purpose"], "美式咖啡")
+        self.assertEqual(
+            self.client.delete("/api/memories/星巴克", headers=self.headers).status_code,
+            200,
+        )
+        mems2 = self.client.get("/api/memories", headers=self.headers).json()["items"]
+        self.assertFalse(any(m["merchant_key"] == "星巴克" for m in mems2))
+
+    def test_v2219_schedule_courses_memos_and_screenshot_parse(self) -> None:
+        # 1. 默认课表设置含图 1 精确 1~10 节作息
+        b0 = self.client.get("/api/schedule/bundle", headers=self.headers).json()
+        self.assertEqual(b0["settings"]["term_name"], "大二上")
+        self.assertEqual(len(b0["settings"]["time_slots"]), 10)
+        self.assertEqual(b0["settings"]["time_slots"][2]["start"], "10:05")
+        self.assertEqual(b0["settings"]["time_slots"][2]["end"], "10:50")
+
+        # 2. 更新学期设定 + 新增/批量去重导入课程
+        r_set = self.client.put(
+            "/api/schedule/settings",
+            headers=self.headers,
+            json={"term_name": "大二上学期", "term_start_date": "2026-08-31", "total_weeks": 20},
+        )
+        self.assertEqual(r_set.status_code, 200)
+        self.assertEqual(r_set.json()["settings"]["term_name"], "大二上学期")
+
+        c1 = self.client.post(
+            "/api/schedule/courses",
+            headers=self.headers,
+            json={
+                "name": "商法概论",
+                "room": "南教一 111",
+                "teacher": "李老师",
+                "day_of_week": 5,
+                "start_node": 3,
+                "step": 2,
+                "start_week": 1,
+                "end_week": 16,
+                "week_type": "all",
+            },
+        )
+        self.assertEqual(c1.status_code, 200)
+        cid1 = c1.json()["course"]["id"]
+
+        # 增量导入同签名商法应自动跳过，马哲正常导入
+        imp = self.client.post(
+            "/api/schedule/courses/import-batch",
+            headers=self.headers,
+            json={
+                "replace_all": False,
+                "courses": [
+                    {
+                        "name": "商法概论",
+                        "room": "南教一 111",
+                        "day_of_week": 5,
+                        "start_node": 3,
+                        "step": 2,
+                        "week_type": "all",
+                    },
+                    {
+                        "name": "马哲",
+                        "room": "南教四 114",
+                        "day_of_week": 5,
+                        "start_node": 1,
+                        "step": 2,
+                        "week_type": "all",
+                    },
+                ],
+            },
+        ).json()
+        self.assertEqual(imp["inserted_count"], 1)
+        self.assertEqual(imp["skipped_count"], 1)
+        self.assertEqual(len(imp["courses"]), 2)
+
+        # 更新/删除单门课程
+        u1 = self.client.put(
+            f"/api/schedule/courses/{cid1}",
+            headers=self.headers,
+            json={"room": "南教一 112"},
+        )
+        self.assertEqual(u1.status_code, 200)
+        self.assertEqual(u1.json()["course"]["room"], "南教一 112")
+
+        # 3. 考试与备忘 CRUD 及批量导入去重
+        m1 = self.client.post(
+            "/api/schedule/memos",
+            headers=self.headers,
+            json={
+                "kind": "exam",
+                "course_name": "商法概论",
+                "title": "商法概论期末考试",
+                "exam_date": "2026-12-18",
+                "start_time": "09:00",
+                "end_time": "11:00",
+                "location": "南教一 204",
+                "seat": "28",
+                "remind_days_before": 30,
+            },
+        ).json()["memo"]
+        mid1 = m1["id"]
+        self.assertEqual(m1["seat"], "28")
+
+        m_imp = self.client.post(
+            "/api/schedule/memos/import-batch",
+            headers=self.headers,
+            json={
+                "memos": [
+                    {"kind": "exam", "title": "商法概论期末考试", "exam_date": "2026-12-18", "start_time": "09:00"},
+                    {"kind": "exam", "title": "知识产权法闭卷期末", "exam_date": "2026-12-22", "start_time": "14:00"},
+                ]
+            },
+        ).json()
+        self.assertEqual(m_imp["inserted_count"], 1)
+        self.assertEqual(m_imp["skipped_count"], 1)
+
+        m_done = self.client.put(
+            f"/api/schedule/memos/{mid1}",
+            headers=self.headers,
+            json={"is_done": True},
+        ).json()["memo"]
+        self.assertTrue(m_done["is_done"])
+
+        # 4. 多用户隔离检查
+        reg_other = self.client.post(
+            "/api/auth/register",
+            json={"username": "课表隔离测试", "password": "user123456", "invite_code": "changeme-invite"},
+        ).json()
+        other_headers = {"Authorization": f"Bearer {reg_other['token']}"}
+        b_other = self.client.get("/api/schedule/bundle", headers=other_headers).json()
+        self.assertEqual(len(b_other["courses"]), 0)
+        self.assertEqual(len(b_other["memos"]), 0)
+
+        # 5. 教务截图本地 OCR 回退解析课表与考试
+        pr = self.client.post(
+            "/api/schedule/parse-screenshot",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "周五 3-4节 商法概论 @南教一 111 1-16周",
+                    "商法概论期末考试 2026年12月18日 09:00-11:00 南教一204 座位28",
+                ],
+                "hint": "auto",
+            },
+        )
+        self.assertEqual(pr.status_code, 200)
+        parsed = pr.json()["result"]
+        self.assertEqual(parsed["mode"], "mixed")
+        self.assertEqual(parsed["courses"][0]["name"], "商法概论")
+        self.assertEqual(parsed["courses"][0]["day_of_week"], 5)
+        self.assertEqual(parsed["courses"][0]["start_node"], 3)
+        self.assertEqual(parsed["memos"][0]["exam_date"], "2026-12-18")
+        self.assertEqual(parsed["memos"][0]["seat"], "28")
+
+        # 清理检查
+        self.assertEqual(self.client.delete(f"/api/schedule/courses/{cid1}", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/schedule/memos/{mid1}", headers=self.headers).status_code, 200)
+
+    def test_v2220_weekly_only_schedule_parse_and_week_range_dedup(self) -> None:
+        # 1. weekly_only 模式应识别图上「第 14 周」并把课程钳位到仅第 14 周
+        pr = self.client.post(
+            "/api/schedule/parse-screenshot",
+            headers=self.headers,
+            json={
+                "ocr_lines": [
+                    "2026/12/4",
+                    "第 14 周 周五",
+                    "周五 3-4节 商法概论 @南教一 111",
+                ],
+                "hint": "weekly_only",
+            },
+        )
+        self.assertEqual(pr.status_code, 200)
+        parsed = pr.json()["result"]
+        self.assertEqual(parsed["mode"], "timetable")
+        self.assertEqual(len(parsed["courses"]), 1)
+        self.assertEqual(parsed["courses"][0]["start_week"], 14)
+        self.assertEqual(parsed["courses"][0]["end_week"], 14)
+        self.assertEqual(parsed["courses"][0]["week_type"], "all")
+
+        # 2. 先导入第 14 周，再导入第 16 周 + 重复第 14 周 -> 第 16 周正常新增，重复第 14 周跳过
+        imp1 = self.client.post(
+            "/api/schedule/courses/import-batch",
+            headers=self.headers,
+            json={
+                "replace_all": True,
+                "courses": [
+                    {
+                        "name": "商法概论",
+                        "room": "南教一 111",
+                        "day_of_week": 5,
+                        "start_node": 3,
+                        "step": 2,
+                        "start_week": 14,
+                        "end_week": 14,
+                        "week_type": "all",
+                    }
+                ],
+            },
+        ).json()
+        self.assertEqual(imp1["inserted_count"], 1)
+
+        imp2 = self.client.post(
+            "/api/schedule/courses/import-batch",
+            headers=self.headers,
+            json={
+                "replace_all": False,
+                "courses": [
+                    {
+                        "name": "商法概论",
+                        "room": "南教一 111",
+                        "day_of_week": 5,
+                        "start_node": 3,
+                        "step": 2,
+                        "start_week": 14,
+                        "end_week": 14,
+                        "week_type": "all",
+                    },
+                    {
+                        "name": "商法概论",
+                        "room": "南教一 111",
+                        "day_of_week": 5,
+                        "start_node": 3,
+                        "step": 2,
+                        "start_week": 16,
+                        "end_week": 16,
+                        "week_type": "all",
+                    },
+                ],
+            },
+        ).json()
+        self.assertEqual(imp2["inserted_count"], 1)
+        self.assertEqual(imp2["skipped_count"], 1)
+        week_pairs = sorted((c["start_week"], c["end_week"]) for c in imp2["courses"])
+        self.assertEqual(week_pairs, [(14, 14), (16, 16)])
+
+    def test_v2221_pq_hybrid_v2_handshake_rpc_and_sms_relay_ota(self) -> None:
+        import base64
+        import hashlib
+        import hmac
+        import json
+        import uuid
+        from pathlib import Path
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import x25519
+        from kyber_py.ml_kem import ML_KEM_768
+
+        from apk_delta import create_delta_patch
+        from app.crypto_transport import (
+            PQ_HS_C2S_PREFIX,
+            PQ_HS_S2C_PREFIX,
+            PQ_INIT_MAC_PREFIX,
+            decrypt_envelope_v2,
+            derive_pq_session_key,
+            derive_transport_key,
+            encrypt_envelope,
+            encrypt_envelope_v2,
+        )
+
+        sec_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(sec_dir.cleanup)
+        secret = "pq-test-transport-secret-2026"
+        sec_app = create_app(
+            db_path=os.path.join(sec_dir.name, "pq.db"),
+            api_token="pq-admin-tok",
+            transport_secret=secret,
+            require_encrypted_transport=True,
+        )
+        sc = TestClient(sec_app)
+
+        # 1. /health 暴露 pq_hybrid_v2=True
+        hr = sc.get("/health")
+        self.assertEqual(hr.status_code, 200)
+        self.assertTrue(hr.json()["pq_hybrid_v2"])
+
+        # 2. 拉取后量子公钥包并校验防掉包 MAC
+        ir = sc.get("/api/e2e/pq-init")
+        self.assertEqual(ir.status_code, 200)
+        init_data = ir.json()
+        self.assertEqual(init_data["v"], 2)
+        kid = init_data["key_id"]
+        exp = init_data["exp"]
+        srv_x_b64 = init_data["x25519_pub"]
+        srv_ek_b64 = init_data["mlkem_ek"]
+        psk = derive_transport_key(secret)
+        expected_mac = hmac.new(
+            psk,
+            f"{PQ_INIT_MAC_PREFIX}{kid}:{exp}:{srv_x_b64}:{srv_ek_b64}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(init_data["mac"], expected_mac)
+
+        srv_x_bytes = base64.b64decode(srv_x_b64)
+        srv_ek_bytes = base64.b64decode(srv_ek_b64)
+        self.assertEqual(len(srv_x_bytes), 32)
+        self.assertEqual(len(srv_ek_bytes), 1184)
+
+        # 3. 客户端混合封装 X25519 + FIPS 203 ML-KEM-768
+        cli_x_sk = x25519.X25519PrivateKey.generate()
+        cli_x_pk_b64 = base64.b64encode(
+            cli_x_sk.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode("ascii")
+        ss_x = cli_x_sk.exchange(x25519.X25519PublicKey.from_public_bytes(srv_x_bytes))
+        ss_pq, ct_pq = ML_KEM_768.encaps(srv_ek_bytes)
+        self.assertEqual(len(ct_pq), 1088)
+        ct_pq_b64 = base64.b64encode(ct_pq).decode("ascii")
+        client_salt = os.urandom(32)
+        client_salt_b64 = base64.b64encode(client_salt).decode("ascii")
+
+        session_key = derive_pq_session_key(ss_x, ss_pq, secret, client_salt, kid)
+        client_mac = hmac.new(
+            session_key,
+            f"{PQ_HS_C2S_PREFIX}{kid}:{cli_x_pk_b64}:{client_salt_b64}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        hr_hs = sc.post(
+            "/api/e2e/pq-handshake",
+            json={
+                "key_id": kid,
+                "client_x25519_pub": cli_x_pk_b64,
+                "mlkem_ct": ct_pq_b64,
+                "client_salt": client_salt_b64,
+                "client_mac": client_mac,
+            },
+        )
+        self.assertEqual(hr_hs.status_code, 200)
+        hs_data = hr_hs.json()
+        sid = hs_data["sid"]
+        sess_exp = hs_data["exp"]
+        expected_s2c = hmac.new(
+            session_key,
+            f"{PQ_HS_S2C_PREFIX}{sid}:{sess_exp}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(hs_data["server_mac"], expected_s2c)
+
+        # 4. 使用 v=2 后量子会话密钥经 /api/e2e/rpc 调用业务接口
+        env_v2 = encrypt_envelope_v2(
+            session_key,
+            sid,
+            {
+                "method": "GET",
+                "path": "/api/auth/me",
+                "query": "",
+                "auth": "Bearer pq-admin-tok",
+                "ts": int(time.time() * 1000),
+                "nonce": uuid.uuid4().hex,
+            },
+        )
+        rpc_v2 = sc.post("/api/e2e/rpc", json=env_v2)
+        self.assertEqual(rpc_v2.status_code, 200)
+        self.assertEqual(rpc_v2.headers.get("X-AutoLedger-Cipher"), "pq-v2")
+        dec_sid, dec_resp = decrypt_envelope_v2(session_key, rpc_v2.json())
+        self.assertEqual(dec_sid, sid)
+        self.assertEqual(dec_resp["status"], 200)
+
+        # 5. 无效/过期 sid 应返回 HTTP 440（触发客户端自动无感重握手），旧 v=1 仍保持兼容
+        bad_v2 = encrypt_envelope_v2(
+            session_key,
+            "expired_sid_000",
+            {
+                "method": "GET",
+                "path": "/api/auth/me",
+                "auth": "Bearer pq-admin-tok",
+                "ts": int(time.time() * 1000),
+                "nonce": uuid.uuid4().hex,
+            },
+        )
+        self.assertEqual(sc.post("/api/e2e/rpc", json=bad_v2).status_code, 440)
+
+        env_v1 = encrypt_envelope(
+            secret,
+            {
+                "method": "GET",
+                "path": "/api/auth/me",
+                "auth": "Bearer pq-admin-tok",
+                "ts": int(time.time() * 1000),
+                "nonce": uuid.uuid4().hex,
+            },
+        )
+        rpc_v1 = sc.post("/api/e2e/rpc", json=env_v1)
+        self.assertEqual(rpc_v1.status_code, 200)
+        self.assertEqual(rpc_v1.headers.get("X-AutoLedger-Cipher"), "v1")
+
+        # 6. 验证多应用云端 OTA：sms-relay 与 autoledger 独立存储及增量补丁分发
+        upd_root = Path(sec_dir.name) / "updates"
+        sms_dir = upd_root / "sms-relay"
+        sms_dir.mkdir(parents=True, exist_ok=True)
+        shared = b"PK\x03\x04COMPOSE_RES_" + os.urandom(60_000)
+        old_sms = sms_dir / "SmsRelay-v1.1.0.apk"
+        new_sms = sms_dir / "SmsRelay-v1.2.0.apk"
+        sms_patch = sms_dir / "SmsRelay-v1.1.0-to-v1.2.0.patch"
+        old_sms.write_bytes(b"OLD_HDR" + shared + b"OLD_TAIL")
+        new_sms.write_bytes(b"NEW_HDR_PQ" + shared + b"NEW_TAIL_OTA")
+        p_info = create_delta_patch(old_sms, new_sms, sms_patch, verify=True)
+        (sms_dir / "latest.json").write_text(
+            json.dumps(
+                {
+                    "app": "sms-relay",
+                    "version_code": 3,
+                    "version_name": "1.2.0",
+                    "file_name": new_sms.name,
+                    "sha256": p_info["target_sha256"],
+                    "size_bytes": p_info["target_size_bytes"],
+                    "patches": [
+                        {
+                            "base_version_name": "1.1.0",
+                            "base_sha256": p_info["base_sha256"],
+                            "patch_file": sms_patch.name,
+                            "patch_size_bytes": p_info["patch_size_bytes"],
+                            "patch_sha256": p_info["patch_sha256"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 通过 PQ v2 加密信道查询 app=sms-relay 更新（不得与 autoledger 混淆）
+        ota_req_v2 = encrypt_envelope_v2(
+            session_key,
+            sid,
+            {
+                "method": "GET",
+                "path": "/api/app-update/latest",
+                "query": f"app=sms-relay&base_version_code=2&base_sha256={p_info['base_sha256']}",
+                "auth": "Bearer pq-admin-tok",
+                "ts": int(time.time() * 1000),
+                "nonce": uuid.uuid4().hex,
+            },
+        )
+        ota_rpc = sc.post("/api/e2e/rpc", json=ota_req_v2)
+        self.assertEqual(ota_rpc.status_code, 200)
+        _, ota_inner = decrypt_envelope_v2(session_key, ota_rpc.json())
+        self.assertEqual(ota_inner["status"], 200)
+        ota_meta = json.loads(base64.b64decode(ota_inner["body_b64"]).decode("utf-8"))
+        self.assertEqual(ota_meta["app"], "sms-relay")
+        self.assertEqual(ota_meta["version_name"], "1.2.0")
+        self.assertTrue(ota_meta["patch_available"])
+        self.assertIn("app=sms-relay", ota_meta["patch_download_path"])
+        dl_patch = sc.get(ota_meta["patch_download_path"])
+        self.assertEqual(dl_patch.status_code, 200)
+        self.assertEqual(hashlib.sha256(dl_patch.content).hexdigest(), p_info["patch_sha256"])
+
+        # 未发布 autoledger 主应用时，查询 autoledger 应返回 available=False（严格隔离）
+        al_req_v2 = encrypt_envelope_v2(
+            session_key,
+            sid,
+            {
+                "method": "GET",
+                "path": "/api/app-update/latest",
+                "query": "app=autoledger&base_version_code=54",
+                "auth": "Bearer pq-admin-tok",
+                "ts": int(time.time() * 1000),
+                "nonce": uuid.uuid4().hex,
+            },
+        )
+        _, al_inner = decrypt_envelope_v2(session_key, sc.post("/api/e2e/rpc", json=al_req_v2).json())
+        al_meta = json.loads(base64.b64decode(al_inner["body_b64"]).decode("utf-8"))
+        self.assertFalse(al_meta["available"])
+
+    def test_v2223_cloud_db_at_rest_encryption_migration_and_tamper_detection(self) -> None:
+        from pathlib import Path
+
+        from app.db_crypto import DatabaseVaultError, decrypt_db_bytes, derive_db_master_key
+
+        vault_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(vault_dir.cleanup)
+        plain_db = os.path.join(vault_dir.name, "cloud.db")
+        vault_db = f"{plain_db}.enc"
+        admin_tok = "vault-admin-tok"
+        db_key = "independent-db-master-secret-2026"
+
+        # 1. 先以传统明文 SQLite 创建账单、课表与敏感设置
+        plain_app = create_app(db_path=plain_db, api_token=admin_tok, encrypt_db_at_rest=False)
+        pc = TestClient(plain_app)
+        h = {"Authorization": f"Bearer {admin_tok}"}
+        pc.post(
+            "/api/transactions",
+            headers=h,
+            json={
+                "client_event_id": "vault-tx-1",
+                "occurred_at": int(time.time() * 1000),
+                "amount_cents": 8800,
+                "direction": "expense",
+                "channel": "wechat",
+                "merchant": "秘密私房菜",
+                "category": "餐饮",
+                "purpose": "朋友聚餐",
+            },
+        )
+        pc.post(
+            "/api/schedule/courses",
+            headers=h,
+            json={"name": "商法概论", "room": "南教一 111", "day_of_week": 5, "start_node": 3, "step": 2},
+        )
+        pc.put("/api/settings", headers=h, json={"llm_api_key": "sk-secret-key-9999"})
+        plain_app.state.db.close()
+        self.assertTrue(os.path.exists(plain_db))
+
+        # 2. 启用全库落盘加密重启：自动无损迁移为 ALDB1 密文并彻底粉碎明文 .db/.wal/.shm
+        enc_app = create_app(
+            db_path=plain_db,
+            api_token=admin_tok,
+            db_encryption_key=db_key,
+            encrypt_db_at_rest=True,
+        )
+        ec = TestClient(enc_app)
+        self.assertTrue(os.path.exists(vault_db))
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            self.assertFalse(os.path.exists(f"{plain_db}{suffix}"), f"明文残余未清理: {suffix}")
+
+        hr = ec.get("/health")
+        self.assertEqual(hr.status_code, 200)
+        self.assertTrue(hr.json()["db_encrypted_at_rest"])
+
+        # 原有账单、课表、密钥设置 100% 完整保留，再新增一笔并验证重启持久化
+        tx_list = ec.get("/api/transactions", headers=h).json()["items"]
+        self.assertEqual(len(tx_list), 1)
+        self.assertEqual(tx_list[0]["merchant"], "秘密私房菜")
+        courses = ec.get("/api/schedule/bundle", headers=h).json()["courses"]
+        self.assertEqual(courses[0]["name"], "商法概论")
+
+        ec.post(
+            "/api/transactions",
+            headers=h,
+            json={
+                "client_event_id": "vault-tx-2",
+                "occurred_at": int(time.time() * 1000) + 1000,
+                "amount_cents": 1990,
+                "direction": "expense",
+                "channel": "alipay",
+                "merchant": "瑞幸咖啡",
+                "category": "餐饮",
+            },
+        )
+        # 在线加密备份导出（应返回 ALDB1 密文而非明文 SQLite）
+        bk_resp = ec.get("/api/admin/backup", headers=h)
+        self.assertEqual(bk_resp.status_code, 200)
+        self.assertIn(".db.enc", bk_resp.headers.get("content-disposition", ""))
+        self.assertTrue(bk_resp.content.startswith(b"ALDB1\x00"))
+        master = derive_db_master_key(db_encryption_key=db_key)
+        self.assertTrue(decrypt_db_bytes(master, bk_resp.content).startswith(b"SQLite format 3\x00"))
+        enc_app.state.db.close()
+
+        # 3. 扫描磁盘密文：绝不含 SQLite 头部或任何中文账单/API Key 明文
+        disk_blob = Path(vault_db).read_bytes()
+        self.assertTrue(disk_blob.startswith(b"ALDB1\x00"))
+        self.assertNotIn(b"SQLite format 3", disk_blob)
+        self.assertNotIn("秘密私房菜".encode("utf-8"), disk_blob)
+        self.assertNotIn("瑞幸咖啡".encode("utf-8"), disk_blob)
+        self.assertNotIn("商法概论".encode("utf-8"), disk_blob)
+        self.assertNotIn(b"sk-secret-key-9999", disk_blob)
+
+        # 4. 重启新实例仍能完整读取迁移前 + 新增的两笔账单
+        reopened_app = create_app(
+            db_path=plain_db,
+            api_token=admin_tok,
+            db_encryption_key=db_key,
+            encrypt_db_at_rest=True,
+        )
+        rc = TestClient(reopened_app)
+        self.assertEqual(len(rc.get("/api/transactions", headers=h).json()["items"]), 2)
+        reopened_app.state.db.close()
+
+        # 5. 错误密钥拒绝加载；篡改密文任意 1 字节拒绝加载
+        with self.assertRaises(DatabaseVaultError):
+            create_app(db_path=plain_db, api_token=admin_tok, db_encryption_key="wrong-key", encrypt_db_at_rest=True)
+
+        tampered = bytearray(disk_blob)
+        tampered[-20] ^= 0xFF
+        Path(vault_db).write_bytes(bytes(tampered))
+        with self.assertRaises(DatabaseVaultError):
+            create_app(db_path=plain_db, api_token=admin_tok, db_encryption_key=db_key, encrypt_db_at_rest=True)
+
+    def test_auth_rate_limit_blocks_after_five_failures_and_resets(self) -> None:
+        """登录连续失败 5 次触发 429 冷却，成功登录清零；注册邀请码错误 5 次同样限流"""
+        for _ in range(5):
+            r = self.client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "wrong-password", "device_name": "TestPhone"},
+            )
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("Retry-After", r.headers)
+
+        r_blocked = self.client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "changeme123456", "device_name": "TestPhone"},
+        )
+        self.assertEqual(r_blocked.status_code, 429)
+
+        # 换一个用户名（仍用相同 IP 前 5 次失败的 ip_key 已锁），用独立 app 验证成功登录可清零计数
+        with tempfile.TemporaryDirectory() as td:
+            a2 = create_app(db_path=os.path.join(td, "rl.db"), api_token="tok-rl")
+            c2 = TestClient(a2)
+            for _ in range(4):
+                bad = c2.post("/api/auth/login", json={"username": "admin", "password": "bad"})
+                self.assertEqual(bad.status_code, 401)
+            ok = c2.post("/api/auth/login", json={"username": "admin", "password": "changeme123456"})
+            self.assertEqual(ok.status_code, 200)
+            # 计数已清零，再错 1 次仍返回 401 而非 429
+            bad_after = c2.post("/api/auth/login", json={"username": "admin", "password": "bad"})
+            self.assertEqual(bad_after.status_code, 401)
+
+            for _ in range(5):
+                rr = c2.post(
+                    "/api/auth/register",
+                    json={"username": "u_reg", "password": "pw123456", "invite_code": "wrong"},
+                )
+            self.assertEqual(rr.status_code, 429)
+            a2.state.db.close()
+
+    def test_require_pq_v2_blocks_v1_and_allows_v2(self) -> None:
+        """启用 REQUIRE_PQ_V2=true 后，拒绝旧版 v=1 静态密文 (426)，放行 v=2 后量子会话"""
+        import base64
+        import hashlib
+        import hmac
+        import uuid
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import x25519
+        from kyber_py.ml_kem import ML_KEM_768
+        from app.crypto_transport import (
+            PQ_HS_C2S_PREFIX,
+            derive_pq_session_key,
+            encrypt_envelope,
+            encrypt_envelope_v2,
+            decrypt_envelope_v2,
+        )
+
+        secret = "pq-only-secret-xyz"
+        tok = "pq-only-tok"
+        with tempfile.TemporaryDirectory() as td:
+            app_strict = create_app(
+                db_path=os.path.join(td, "pqonly.db"),
+                api_token=tok,
+                transport_secret=secret,
+                require_encrypted_transport=True,
+                require_pq_v2=True,
+            )
+            sc = TestClient(app_strict)
+
+            hr = sc.get("/health")
+            self.assertEqual(hr.status_code, 200)
+            self.assertTrue(hr.json()["pq_v2_required"])
+
+            # 旧 v=1 信封必须被 426 拒绝
+            env_v1 = encrypt_envelope(
+                secret,
+                {
+                    "method": "GET",
+                    "path": "/api/auth/me",
+                    "auth": f"Bearer {tok}",
+                    "ts": int(time.time() * 1000),
+                    "nonce": uuid.uuid4().hex,
+                },
+            )
+            r_v1 = sc.post("/api/e2e/rpc", json=env_v1)
+            self.assertEqual(r_v1.status_code, 426)
+
+            # v=2 后量子握手及调用正常放行
+            init_data = sc.get("/api/e2e/pq-init").json()
+            kid = init_data["key_id"]
+            srv_x_bytes = base64.b64decode(init_data["x25519_pub"])
+            srv_ek_bytes = base64.b64decode(init_data["mlkem_ek"])
+            cli_x_sk = x25519.X25519PrivateKey.generate()
+            cli_x_pk_b64 = base64.b64encode(
+                cli_x_sk.public_key().public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+            ).decode("ascii")
+            ss_x = cli_x_sk.exchange(x25519.X25519PublicKey.from_public_bytes(srv_x_bytes))
+            ss_pq, ct_pq = ML_KEM_768.encaps(srv_ek_bytes)
+            client_salt = os.urandom(32)
+            client_salt_b64 = base64.b64encode(client_salt).decode("ascii")
+            skey = derive_pq_session_key(ss_x, ss_pq, secret, client_salt, kid)
+            cmac = hmac.new(
+                skey,
+                f"{PQ_HS_C2S_PREFIX}{kid}:{cli_x_pk_b64}:{client_salt_b64}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            hs = sc.post(
+                "/api/e2e/pq-handshake",
+                json={
+                    "key_id": kid,
+                    "client_x25519_pub": cli_x_pk_b64,
+                    "mlkem_ct": base64.b64encode(ct_pq).decode("ascii"),
+                    "client_salt": client_salt_b64,
+                    "client_mac": cmac,
+                },
+            ).json()
+            env_v2 = encrypt_envelope_v2(
+                skey,
+                hs["sid"],
+                {
+                    "method": "GET",
+                    "path": "/api/auth/me",
+                    "auth": f"Bearer {tok}",
+                    "ts": int(time.time() * 1000),
+                    "nonce": uuid.uuid4().hex,
+                },
+            )
+            r_v2 = sc.post("/api/e2e/rpc", json=env_v2)
+            self.assertEqual(r_v2.status_code, 200)
+            _, dec_resp = decrypt_envelope_v2(skey, r_v2.json())
+            self.assertEqual(dec_resp["status"], 200)
+            app_strict.state.db.close()
+
+    def test_auth_sessions_list_revoke_single_and_others(self) -> None:
+        """多设备会话查询、单台吊销（含跨账号隔离）及下线其他设备"""
+        t1 = self.client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "changeme123456", "device_name": "主力机"},
+        ).json()["token"]
+        t2 = self.client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "changeme123456", "device_name": "副机"},
+        ).json()["token"]
+        t3 = self.client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "changeme123456", "device_name": "平板"},
+        ).json()["token"]
+
+        # 注册另一个用户，确保跨用户无法吊销他人会话
+        reg = self.client.post(
+            "/api/auth/register",
+            json={"username": "friend1", "password": "pw123456", "invite_code": "changeme-invite", "device_name": "朋友手机"},
+        ).json()["token"]
+
+        r_list = self.client.get("/api/auth/sessions", headers={"Authorization": f"Bearer {t1}"})
+        self.assertEqual(r_list.status_code, 200)
+        sessions = r_list.json()["sessions"]
+        self.assertEqual(len(sessions), 3)
+        current_items = [s for s in sessions if s["is_current"]]
+        self.assertEqual(len(current_items), 1)
+        self.assertEqual(current_items[0]["device_name"], "主力机")
+
+        # 另一用户尝试删 admin 的会话 -> 404
+        target_other_id = next(s["id"] for s in sessions if s["device_name"] == "平板")
+        r_cross = self.client.delete(
+            f"/api/auth/sessions/{target_other_id}",
+            headers={"Authorization": f"Bearer {reg}"},
+        )
+        self.assertEqual(r_cross.status_code, 404)
+
+        # 本人吊销「平板」会话 -> 平板 Token 立刻失效 401
+        r_del = self.client.delete(
+            f"/api/auth/sessions/{target_other_id}",
+            headers={"Authorization": f"Bearer {t1}"},
+        )
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {t3}"}).status_code, 401)
+
+        # 下线其他全部设备 -> t2 失效，t1 保留
+        r_rev_others = self.client.post("/api/auth/sessions/revoke-others", headers={"Authorization": f"Bearer {t1}"})
+        self.assertEqual(r_rev_others.status_code, 200)
+        self.assertEqual(r_rev_others.json()["revoked"], 1)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {t2}"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {t1}"}).status_code, 200)
+
+    def test_encrypted_vault_debounce_flush_and_close_persistence(self) -> None:
+        """验证 ALDB1 防抖刷盘：写入后由 flush()/close() 无损落盘持久化"""
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "debounce.db")
+            vault_path = f"{db_path}.enc"
+            db_key = "debounce-test-key"
+            app_deb = create_app(
+                db_path=db_path,
+                api_token="tok-deb",
+                db_encryption_key=db_key,
+                encrypt_db_at_rest=True,
+                flush_delay_seconds=5.0,
+            )
+            dc = TestClient(app_deb)
+            dc.post(
+                "/api/transactions",
+                headers={"Authorization": "Bearer tok-deb"},
+                json={
+                    "client_event_id": "deb-tx-1",
+                    "occurred_at": int(time.time() * 1000),
+                    "amount_cents": 2500,
+                    "direction": "expense",
+                    "channel": "wechat",
+                    "merchant": "防抖咖啡",
+                    "category": "餐饮",
+                },
+            )
+            self.assertTrue(app_deb.state.db._dirty)
+            # close() 必须无条件取消定时器并立刻把未落盘修改写入 .enc
+            app_deb.state.db.close()
+            self.assertTrue(Path(vault_path).read_bytes().startswith(b"ALDB1\x00"))
+
+            app_reopen = create_app(
+                db_path=db_path,
+                api_token="tok-deb",
+                db_encryption_key=db_key,
+                encrypt_db_at_rest=True,
+                flush_delay_seconds=0.0,
+            )
+            rc = TestClient(app_reopen)
+            items = rc.get("/api/transactions", headers={"Authorization": "Bearer tok-deb"}).json()["items"]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["merchant"], "防抖咖啡")
+            app_reopen.state.db.close()
+
+    def test_encrypted_backup_snapshot_and_retention(self) -> None:
+        """验证每日 ALDB1 加密快照生成及按 keep_days 轮转清理"""
+        from pathlib import Path
+        from app.backup_scheduler import create_encrypted_snapshot, list_encrypted_snapshots
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "snap.db")
+            bdir = Path(td) / "backups"
+            app_snap = create_app(
+                db_path=db_path,
+                api_token="tok-snap",
+                db_encryption_key="snap-key-123",
+                encrypt_db_at_rest=True,
+            )
+            sc = TestClient(app_snap)
+            h = {"Authorization": "Bearer tok-snap"}
+
+            for idx, day_tag in enumerate(["20261201", "20261202", "20261203", "20261204"]):
+                p = create_encrypted_snapshot(app_snap.state.db, bdir, keep_days=2, date_tag=day_tag)
+                self.assertIsNotNone(p)
+                ts_val = 1_700_000_000 + idx * 10
+                os.utime(p, (ts_val, ts_val))
+
+            snaps = list_encrypted_snapshots(bdir)
+            self.assertEqual(len(snaps), 2)
+            self.assertEqual(snaps[0]["file_name"], "auto_ledger-20261204.db.enc")
+            self.assertTrue((bdir / "auto_ledger-20261204.db.enc").read_bytes().startswith(b"ALDB1\x00"))
+
+            r_now = sc.post("/api/admin/backups/now", headers=h)
+            self.assertEqual(r_now.status_code, 200)
+            self.assertTrue(r_now.json()["ok"])
+            r_list = sc.get("/api/admin/backups", headers=h)
+            self.assertEqual(r_list.status_code, 200)
+            self.assertTrue(r_list.json()["encrypted"])
+            app_snap.state.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

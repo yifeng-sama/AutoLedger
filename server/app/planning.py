@@ -199,7 +199,7 @@ def _sum_expenses_by_group(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE is_deleted = 0 AND user_id = ? AND owner = ? AND tx_kind = 'normal'
+            WHERE is_deleted = 0 AND confirm_status = 'confirmed' AND user_id = ? AND owner = ? AND tx_kind = 'normal'
               AND direction = 'expense' AND occurred_at >= ? AND occurred_at < ?
             """,
             (user_id, owner, start_ms, end_ms),

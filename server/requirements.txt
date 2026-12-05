@@ -3,3 +3,4 @@ uvicorn==0.34.0
 httpx==0.28.1
 pydantic==2.10.4
 cryptography==44.0.1
+kyber-py==1.2.0
