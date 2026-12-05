@@ -4,7 +4,28 @@
 
 ---
 
-## [v2.2.11] - 2026-12-02（推荐 · Latest）
+## [v2.2.25] - 2026-12-05（推荐 · Latest）
+### 全栈安全加固（PQ 混合加密 + ALDB1 全库加密 + Keystore 凭据）+ WakeUp 课表与可滑动节次小组件（含 v2.2.12~v2.2.25 合并发布）
+- **后量子混合传输加密（v2）+ 防降级通道**：
+  - 全应用与独立短信端 `SmsRelay v1.2.0` 升级至 `X25519 + NIST FIPS 203 ML-KEM-768 + PSK + AES-256-GCM` 混合前向安全会话协议（`/api/e2e/pq-init`、`/api/e2e/pq-handshake`、`/api/e2e/rpc v=2`），握手双向 HMAC-SHA256 鉴权、短周期轮换临时公钥及到期无感重握手；
+  - 服务端新增 `REQUIRE_PQ_V2=true` 防降级开关（开启后拒绝 `v=1` 静态密文并返回 HTTP `426`），`/api/auth/login`、`register` 与 `pq-handshake` 接入滑动窗口防爆破限流（连续 5 次失败自动冷却 5 分钟）。
+- **云端全库静态加密（ALDB1）+ 防抖刷盘与自动快照**：
+  - 新增 `db_crypto.py` 与 `db_vault_tool.py`：服务端 SQLite 全库以每笔提交独立随机盐 + Nonce 的 `AES-256-GCM`（`ALDB1` 格式）加密存储为 `auto_ledger.db.enc`，启动自动无损迁移并全零覆写粉碎旧明文 `.db/.wal/.shm`；
+  - 接入短窗口写合并防抖刷盘（`DB_FLUSH_DEBOUNCE_SECONDS`，退出时强制无损落盘）与每日自动 7 天轮转加密快照（`GET /api/admin/backups`、`POST /api/admin/backups/now`、`server/pull_encrypted_backup.sh`）。
+- **Android 硬件级凭据加固 & 多设备会话管理**：
+  - `AndroidManifest.xml` 关闭 `allowBackup`，新增 `SecurePrefsCrypto` 使用 **Android Keystore AES-256-GCM** 加密存储 `apiToken`、`transportSecret`、`otpExtraPassphrase`、`authToken`、`llmApiKey`（自动兼容迁移旧版明文）；
+  - 服务端与客户端设置页新增 **已登录设备管理**（`GET /api/auth/sessions`、`DELETE /api/auth/sessions/{id}`、`POST /api/auth/sessions/revoke-others`），支持查看各端活跃时间并一键踢下线，后台定期清理 90 天以上失效会话与旧导入批次。
+- **WakeUp 风格课表 + 多截图批量上传 + 2×2 可滑动节次准点刷新桌面小组件**：
+  - 全新引入学期课表与考试/学业备忘模块（`schedule_vision.py`、`TimetableSection.kt`、`ScheduleModels.kt`）：支持教务系统整学期/按周截图多图批量上传（最多 12 张，跨图周次智能合并与非连续单周隔离）、日历当日课程展示与临期考试提醒；
+  - 新增 2×2 极简透明桌面小组件（`CourseLedgerWidgetProvider` + `CourseLedgerWidgetService`）：顶部日期与周几、中部课程名称自动拼接节次前缀（如 `3-4节 商法概论`），今日 ≤ 2 节完整展示、超过 2 节支持上下滑动浏览全部课程，底部直连本月净支出，并加入 **下课后 +1 分钟 / 次日 00:01 准点刷新调度（`WidgetRefreshScheduler`）**。
+- **14 家银行动账与退款识别 + 云端待确认队列 + 多月趋势与全局检索**：
+  - 支持 14 家主流银行及退款短信解析，新增商户记忆管理、多条件明细筛选与报销批量核销；
+  - 捕获账单直连云端待确认暂存队列并支持合并确认；新增多月支出趋势统计接口（`/api/stats/trends`）、全账本检索与完整日期补录；多图导入弹窗适配屏幕高度约束与吸底固定提交栏。
+- **双端 OTA 扩展**：新增多应用云端 OTA 支持，统一调度 `AutoLedger`（v2.2.25 全量与 ALDP1 增量补丁）及配套收短信端 `SmsRelay`。
+
+---
+
+## [v2.2.11] - 2026-12-02
 ### 自适应四场景截图识别 + 非阻塞顶部扫描横条 + 全应用苹果弹簧动效体系
 - **分享截图自适应四场景智能识别（账本 / 动账短信 / 快递取件码 / 会员订阅）**：
   - 后端新增 `POST /api/vision/smart-parse`（`sub_vision.py`），自动分辨单张截图类型并提取对应结构化字段；未标续费价的会员截图自动联网核对官方参考价，多图分享自动路由至多截图历史账本批量导入，并修复历史导入开启 DeepSeek 时的客户端超时与自带 Key 透传；

@@ -124,8 +124,9 @@ sequenceDiagram
 
 | 文件 | 职责说明 |
 | --- | --- |
-| `app/main.py` | FastAPI 应用装配、E2EE 中间件与 `/api/e2e/rpc` 路由分发、多账号鉴权、全量 REST API 与短效下载票据 |
-| `app/db.py` | SQLite WAL 连接管理、表结构自动无损迁移与全表 CRUD |
+| `app/main.py` | FastAPI 应用装配、PQ `v2` / AES-GCM 网关、防降级/防爆破限流、全量 REST API 与多设备会话管理 |
+| `app/db.py` & `app/db_crypto.py` | SQLite（与 `ALDB1` 内存态 AES-256-GCM 静态加密库）、写防抖刷盘、无损迁移与全表 CRUD |
+| `app/rate_limit.py` & `app/backup_scheduler.py` | 登录/注册/握手滑动窗口限流器，每日 7 天轮转 `ALDB1` 加密快照与过期会话清理调度 |
 | `app/models.py` | Pydantic v2 请求与响应 Schema 校验 |
 | `app/crypto_transport.py` | AES-256-GCM 端到端信封加解密（PBKDF2/SHA-256 密钥派生与 Android 端字节级一致） |
 | `app/auth.py` | 多账号密码哈希（PBKDF2-HMAC-SHA256）、`alu_` 会话令牌与管理员权限隔离 |
@@ -139,10 +140,10 @@ sequenceDiagram
 | `app/friend_loans.py` | 朋友借账单期管理、已还/未还双向切换与选填还款月汇总联动 |
 | `app/commitments.py` | 聚合 6 类账单（白条、朋友借账、话费、会员、固定账单、近期预付）生成任意月份应付总计 |
 | `app/otp_relay.py` | 纯内存态零知识加密验证码信箱（TTL 自动过期 + 阅后即焚） |
-| `app/sub_vision.py` | 会员截图混合识图与公网 SSRF 防护校验 |
+| `app/sub_vision.py` & `app/schedule_vision.py` | 会员截图 & 教务课表/考试截图混合识图与公网 SSRF 防护校验 |
 | `app/qq_bot.py` & `app/recurring.py` | OneBot v11 机器人指令/日报后台协程、固定账单定时入账协程 |
-| `apk_delta.py` | 纯标准库 ALDP1 二进制增量差分补丁生成器与自检器 |
-| `upgrade_cloud.sh` / `push_hot_update.sh` | 云端无损升级脚本（自动生成并自检近 2 版 `.patch`）与 0KB 极速热更新脚本 |
+| `apk_delta.py` & `db_vault_tool.py` | 纯标准库 ALDP1 二进制增量差分补丁生成器与 `ALDB1` 加密保险库离线迁移/核验工具 |
+| `upgrade_cloud.sh` / `push_hot_update.sh` / `pull_encrypted_backup.sh` | 云端无损升级（双端 OTA + 自动补丁）、0KB 热更新与一键拉取加密备份脚本 |
 
 ---
 
